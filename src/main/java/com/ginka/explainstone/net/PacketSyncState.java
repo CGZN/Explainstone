@@ -2,13 +2,9 @@ package com.ginka.explainstone.net;
 
 import io.netty.buffer.ByteBuf;
 
-import net.minecraft.client.Minecraft;
 import net.minecraft.util.math.BlockPos;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
-import com.ginka.explainstone.client.SpeakerPlayback;
 import com.ginka.explainstone.playback.PlaybackState;
 
 /**
@@ -34,6 +30,8 @@ public class PacketSyncState implements IMessage {
     private long anchorTick;
     /** 回显客户端自报的位置，只用于日志排障。 */
     private long clientPosMs;
+    /** 解析阶段判定为畸形的原因；null = 正常。 */
+    private String malformed;
 
     public PacketSyncState() {
     }
@@ -52,44 +50,51 @@ public class PacketSyncState implements IMessage {
         this.clientPosMs = clientPosMs;
     }
 
-    public BlockPos getPos() {
+    public BlockPos pos() {
         return BlockPos.fromLong(pos);
     }
 
-    public int getSeq() {
+    public int seq() {
         return seq;
     }
 
-    public PlaybackState getState() {
+    public PlaybackState state() {
         return PlaybackState.byOrdinal(state);
     }
 
-    public long getElapsedMs() {
+    public long elapsedMs() {
         return elapsedMs;
     }
 
-    public long getDurationMs() {
+    public long durationMs() {
         return durationMs;
     }
 
-    public int getCurrent() {
-        return current;
+    /** 线上原值，**负数按 0**：它当下标用，调用方不必自己防。 */
+    public int currentIndex() {
+        return Math.max(0, current);
     }
 
-    public long getServerTick() {
+    public long serverTick() {
         return serverTick;
     }
 
-    public long getAnchorTick() {
+    public long anchorTick() {
         return anchorTick;
     }
 
-    public long getClientPosMs() {
+    public long clientPosMs() {
         return clientPosMs;
     }
 
     @Override
     public void fromBytes(ByteBuf buffer) {
+        // pos(8) + seq(4) + state(1) + elapsed(8) + duration(8) + current(4) + 三个 long(24) = 57。
+        // 以前这里没有守卫：截断的包会直接在 Netty 线程上抛，玩家看到的是断线
+        if (buffer.readableBytes() < 57) {
+            malformed = "字段不足（" + buffer.readableBytes() + " 字节）";
+            return;
+        }
         pos = buffer.readLong();
         seq = buffer.readInt();
         state = buffer.readByte();
@@ -99,6 +104,11 @@ public class PacketSyncState implements IMessage {
         serverTick = buffer.readLong();
         anchorTick = buffer.readLong();
         clientPosMs = buffer.readLong();
+    }
+
+    /** 畸形原因；{@code null} = 正常。畸形包由客户端入口丢掉（下一拍 5 秒对账会重来）。 */
+    public String malformed() {
+        return malformed;
     }
 
     @Override
@@ -112,20 +122,5 @@ public class PacketSyncState implements IMessage {
         buffer.writeLong(serverTick);
         buffer.writeLong(anchorTick);
         buffer.writeLong(clientPosMs);
-    }
-
-    public static class Handler implements IMessageHandler<PacketSyncState, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketSyncState message, MessageContext context) {
-            // 对账要碰声源（seek / 重建），必须在客户端主线程
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    SpeakerPlayback.acceptSync(message);
-                }
-            });
-            return null;
-        }
     }
 }

@@ -11,9 +11,11 @@ import java.nio.file.Files;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Test;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.testutil.ConfigDirRule;
 
 /**
  * 4.3.10 的两件东西合在一起验：**"索引读不出内容、store 还有实体"的闸** + **`/es server adopt`**。
@@ -34,18 +36,19 @@ public class StoreAdoptTest {
 
     private static File root;
 
+    /** configDir 指到临时目录，类跑完还原原值并删掉（原来各自置 null + 删目录）。 */
+    @ClassRule
+    public static final ConfigDirRule CONFIG = new ConfigDirRule();
+
     @BeforeClass
     public static void setUp() throws Exception {
-        root = Files.createTempDirectory("explainstone-adopt").toFile();
-        Explainstone.configDir = root;
+        root = CONFIG.root();
     }
 
     @AfterClass
-    public static void tearDown() throws Exception {
+    public static void tearDown() {
+        // 临时目录与 configDir 由 CONFIG 收：它还原成**原值**，而不是置 null
         CatalogStore.reset();
-        Explainstone.configDir = null;
-        deleteTree(new File(root, Explainstone.MODID));
-        root.delete();
     }
 
     /** 每个用例自己开局：清空这个临时目录里的数据文件，再把内存状态归零。 */

@@ -127,7 +127,7 @@ public final class AudioStore {
         if (safe == null || !safe.equals(name) || !safe.toLowerCase(java.util.Locale.ROOT).endsWith(".ogg")) {
             return null;
         }
-        // **内容寻址的实体优先**（b1，决策 AF）：同一份内容只存一份，名字只是别名。
+        // **内容寻址的实体优先**（决策 AF）：同一份内容只存一份，名字只是别名。
         // 投放口里的原件被删掉也不影响已登记的曲目——服务端只从 `store/` 发数据。
         TrackId id = CatalogStore.idOf(safe);
         if (id != null) {

@@ -11,9 +11,11 @@ import java.util.Arrays;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Test;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.testutil.ConfigDirRule;
 
 /**
  * 4.3.14：`store/` 的孤儿清扫——**挪进 `rejected/`，不是删**。
@@ -35,18 +37,19 @@ public class StoreOrphanSweepTest {
 
     private static File root;
 
+    /** configDir 指到临时目录，类跑完还原原值并删掉（原来各自置 null + 删目录）。 */
+    @ClassRule
+    public static final ConfigDirRule CONFIG = new ConfigDirRule();
+
     @BeforeClass
     public static void setUp() throws Exception {
-        root = Files.createTempDirectory("explainstone-sweep").toFile();
-        Explainstone.configDir = root;
+        root = CONFIG.root();
     }
 
     @AfterClass
-    public static void tearDown() throws Exception {
+    public static void tearDown() {
+        // 临时目录与 configDir 由 CONFIG 收：它还原成**原值**，而不是置 null
         CatalogStore.reset();
-        Explainstone.configDir = null;
-        deleteTree(new File(root, Explainstone.MODID));
-        root.delete();
     }
 
     /** 每个用例自己开局：清空这个临时目录里的数据文件，再把内存状态归零。 */

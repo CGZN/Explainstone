@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
+import com.ginka.explainstone.logic.AdminAction;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.server.AdminService;
 import com.ginka.explainstone.server.CatalogStore;
@@ -80,7 +81,12 @@ public class CommandExplainstoneServer implements ICommand {
     public List<String> getTabCompletions(MinecraftServer server, ICommandSender sender,
                                           String[] args, BlockPos pos) {
         if (args.length == 1) {
-            return Arrays.asList("whoami", "usage", "purge", "rescan", "adopt", "del", "server");
+            // 动作名与枚举共用一张表（原来这里手写一份、第二层再手写另一份，两边已经漂过：
+            // 第一层缺 admin、第二层多 delete）。这里只额外补两个"入口词"。
+            List<String> out = new ArrayList<String>(AdminAction.completions());
+            out.add("server");
+            out.add("admin");
+            return out;
         }
         int actionIndex = 0;
         String first = args[0].toLowerCase(Locale.ROOT);
@@ -88,7 +94,7 @@ public class CommandExplainstoneServer implements ICommand {
             actionIndex = 1;
         }
         if (args.length == actionIndex + 1) {
-            return Arrays.asList("whoami", "usage", "purge", "rescan", "adopt", "del", "delete");
+            return AdminAction.completions();
         }
         // delete 的下一个词是曲目名：给出列表里的名字（服务端才是权威，这里只是省打字）
         if (args.length == actionIndex + 2 && isDelete(args[actionIndex])) {

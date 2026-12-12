@@ -19,12 +19,6 @@ import com.ginka.explainstone.audio.PcmSource;
 public final class OpenAlBackend implements AudioBackend {
 
     @Override
-    public boolean isAvailable() {
-        // context 由 Minecraft 建；没有声卡时 Minecraft 自己也起不来，这里不重复探测
-        return true;
-    }
-
-    @Override
     public PcmSource openPcm(File file) throws IOException {
         return OggFile.open(file).newStream();
     }
@@ -39,10 +33,5 @@ public final class OpenAlBackend implements AudioBackend {
             pcm.close();
             throw new AudioException(AudioException.Kind.UNAVAILABLE, "创建音频源失败：" + e, e);
         }
-    }
-
-    @Override
-    public void shutdown() {
-        // 每个 AudioTrack 自己还自己的声源；这里没有全局资源
     }
 }

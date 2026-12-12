@@ -101,6 +101,20 @@ public final class TimelineTicker {
                 }
                 continue;
             }
+            // 正在播的那一首已经从目录里消失（管理员下架 / 实体审计挪走 / adopt 顶替）：
+            // 服务端在这里收口——停止播放、把 playing 落下、推一份 STOPPED 给所有听者。
+            // 不这么做的表现是"界面已经显示『已不在目录』，声音却还在放"（V71 实测）。
+            // **只在目录可信时判**：不可信时表是空的，拿它当"没有这首"会把在播的方块全停掉
+            String playingName = tile.currentTrack();
+            if (!playingName.isEmpty() && CatalogStore.isTrusted()
+                && !CatalogStore.hasTrack(playingName)) {
+                Log.warn("曲目已不在目录，停止播放 pos=" + tile.getPos()
+                    + " name=" + playingName + " reason=catalog-missing");
+                tile.stop(now);
+                world.setBlockState(tile.getPos(),
+                    state.withProperty(SpeakerBlock.PLAYING, Boolean.FALSE), 3);
+                continue;
+            }
             if (tile.anchorTick() <= 0L) {
                 // 在播却没有锚点：同理，清掉 playing，别让它变成"响着但进度算不出来"的僵尸
                 world.setBlockState(tile.getPos(),

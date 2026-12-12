@@ -47,14 +47,49 @@ public final class ServerState {
         } catch (RuntimeException e) {
             Log.error("server reset: catalog store failed", e);
         }
-        // 投放口上限是"每份配置一份"的缓存：换存档 / 换服之后要重新读盘，
-        // 否则上一个世界读到的上限会一直生效到进程结束
-        DropLimit.reset();
-        // 拒收区上限的检查节拍（它会一直数到 150 才查一次）
-        DropStore.reset();
-        TimelineTicker.reset();
-        CatalogTicker.reset();
-        DeletedSync.reset();
+        // 后面几段也各自包一层：它们和上面两段一样会在关停路径上跑，
+        // 一段抛异常就跳过剩下的清理（上一个世界读到的上限、节拍就会一直生效到进程结束）。
+        resetQuietly("drop limit", new Runnable() {
+            @Override
+            public void run() {
+                // 投放口上限是"每份配置一份"的缓存：换存档 / 换服之后要重新读盘
+                DropLimit.reset();
+            }
+        });
+        resetQuietly("drop store", new Runnable() {
+            @Override
+            public void run() {
+                // 拒收区上限的检查节拍（它会一直数到 150 才查一次）
+                DropStore.reset();
+            }
+        });
+        resetQuietly("timeline ticker", new Runnable() {
+            @Override
+            public void run() {
+                TimelineTicker.reset();
+            }
+        });
+        resetQuietly("catalog ticker", new Runnable() {
+            @Override
+            public void run() {
+                CatalogTicker.reset();
+            }
+        });
+        resetQuietly("deleted sync", new Runnable() {
+            @Override
+            public void run() {
+                DeletedSync.reset();
+            }
+        });
         Log.info("server state reset (stopping)");
+    }
+
+    /** 每一段各自收异常：一段失败不该让后面的清理整段跳过。 */
+    private static void resetQuietly(String what, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException e) {
+            Log.error("server reset: " + what + " failed", e);
+        }
     }
 }

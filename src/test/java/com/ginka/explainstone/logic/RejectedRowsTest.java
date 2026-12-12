@@ -15,7 +15,7 @@ import org.junit.Test;
 import com.ginka.explainstone.media.Codec;
 
 /**
- * {@code rejected/} 那几行（4.4.11）：接在投放口之后、原因能从"名字 + 体积"反推、**永远不可点**。
+ * {@code rejected/} 那几行：接在投放口之后、原因能从"名字 + 体积"反推、**永远不可点**。
  *
  * <p>为什么值得单测：这一段的判据与投放口那边是**同源重算**（{@code DropStore} 挪文件时不落
  * "为什么被拒"的清单），算错不会崩，只会把玩家指到错的方向——比如把一份 10 MiB 的文件说成

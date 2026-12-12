@@ -1,18 +1,9 @@
 package com.ginka.explainstone.net;
 
-import com.ginka.explainstone.client.gui.GuiText;
-import com.ginka.explainstone.client.gui.SpeakerScreen;
-import com.ginka.explainstone.util.Log;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.resources.I18n;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.util.text.TextComponentTranslation;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 服务端 → 客户端：**刚才那个包我拒收了**（id 23）。
@@ -119,29 +110,5 @@ public class PacketRejected implements IMessage {
     public void toBytes(ByteBuf buffer) {
         buffer.writeByte(code);
         ByteBufUtils.writeUTF8String(buffer, detail == null ? "" : detail);
-    }
-
-    public static class Handler implements IMessageHandler<PacketRejected, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketRejected message, MessageContext context) {
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    // 聊天栏 + 日志两条都要：玩家得知道"这次操作没生效"，排查的人得能对上服务端那一行
-                    String detail = message.detail.isEmpty() ? "-" : message.detail;
-                    String key = messageKey(message.code);
-                    Log.warn("服务端拒收了这次操作：code=" + message.code
-                        + " detail=" + detail);
-                    EntityPlayer player = Minecraft.getMinecraft().player;
-                    if (player != null) {
-                        player.sendMessage(new TextComponentTranslation(GuiText.key(key), detail));
-                    }
-                    // 界面还开着的话，别让它停在"提交中…"：状态行直接写原因
-                    SpeakerScreen.onRejected(GuiText.format(key, detail));
-                }
-            });
-            return null;
-        }
     }
 }

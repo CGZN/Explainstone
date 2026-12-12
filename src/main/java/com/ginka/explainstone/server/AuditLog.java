@@ -7,7 +7,7 @@ import com.ginka.explainstone.util.Log;
 /**
  * 管理动作的审计出口：**谁、在什么时候、想做什么、结果如何**。
  *
- * <p>为什么必须单独留痕，而不是混在普通 info 里：管理员能删整个投放口、以后还能改全局列表。
+ * <p>为什么必须单独留痕，而不是混在普通 info 里：管理员能删整个投放口、能认领索引、能删条目。
  * 出事后第一个问题是"这是谁干的"，而普通日志会被扫描、上传、播放的记录埋掉。这里的每一行都以
  * {@code admin } 开头，一条 {@code grep "admin "} 就能拉出完整的管理操作史。
  *
@@ -49,12 +49,15 @@ public final class AuditLog {
         if (text == null || text.isEmpty()) {
             return "-";
         }
-        StringBuilder builder = new StringBuilder(Math.min(text.length(), limit));
-        for (int i = 0; i < text.length() && builder.length() < limit; i++) {
+        // 要截断时给省略号**留一位**：原来先写满 limit 再补 '…'，结果长度成了 limit+1
+        boolean truncated = text.length() > limit;
+        int cap = truncated ? Math.max(1, limit - 1) : limit;
+        StringBuilder builder = new StringBuilder(Math.min(text.length(), cap));
+        for (int i = 0; i < text.length() && builder.length() < cap; i++) {
             char c = text.charAt(i);
             builder.append(c < 0x20 || c == 0x7F ? ' ' : c);
         }
-        if (text.length() > limit) {
+        if (truncated) {
             builder.append('…');
         }
         return builder.toString();

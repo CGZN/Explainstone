@@ -125,4 +125,5 @@ public class CatalogAssemblerTest {
         }
         return list;
     }
+
 }

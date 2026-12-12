@@ -1,0 +1,265 @@
+package com.ginka.explainstone.server;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+
+import com.ginka.explainstone.media.Hasher;
+import com.ginka.explainstone.media.TrackId;
+import com.ginka.explainstone.util.Log;
+
+/**
+ * 导入时的哈希调度面：**待算队列、在飞名单、算完的结果、线程池、代次**。
+ *
+ * <p>从 {@code CatalogStore} 里拆出来的理由：那一类同时管"目录是什么"与"新文件怎么被算出来"。
+ * 后者的失败方式是**卡住**（一个结果丢了，队列从此停摆），前者的失败方式是**列表不对**；
+ * 混在一起时，读代码的人分不清某段逻辑在防哪一种。这里只做调度，**不认识目录条目、不写索引**——
+ * 算完的结果交回给 {@code CatalogStore} 的 {@link Sink}（在主线程上执行），由它去登记。
+ *
+ * <p><b>三条不变量</b>（改这里之前先看清）：
+ * <ol>
+ *   <li><b>登记按投出顺序</b>：结果回得来的先后取决于文件大小，但登记次序必须是"目录列举次序"。
+ *       实现是 {@link #submitted}（在飞，按投出顺序）+ {@link #ready}（算完但轮不到），
+ *       只有队头那份才算"轮到"；</li>
+ *   <li><b>代次作废</b>：{@link #reset()} 让 {@link #epoch}+1，之前投出的结果回来时对不上代次，
+ *       一律丢掉——否则它会被登记进**新世界**的列表；</li>
+ *   <li><b>一个结果都不能漏</b>：{@link Task} 里那个 {@code catch (Throwable)} 不能删。
+ *       漏一条，它的名字就永远堵在 {@link #submitted} 里，后面的结果全被它挡住。</li>
+ * </ol>
+ */
+public final class HashPipeline {
+
+    /** 登记落点：由 {@code CatalogStore} 提供，**在主线程、且已经轮到它**时调用。 */
+    public interface Sink {
+        void apply(Result result);
+    }
+
+    /** 一次哈希的结果：名字 + 内容 id 或失败原因。 */
+    public static final class Result {
+        public final String name;
+        public final TrackId id;
+        public final long mtimeMs;
+        public final IOException error;
+        /** 投出时的代次；只有与当前代次相同才认。 */
+        final int epoch;
+
+        Result(String name, TrackId id, long mtimeMs, IOException error, int epoch) {
+            this.name = name;
+            this.id = id;
+            this.mtimeMs = mtimeMs;
+            this.error = error;
+            this.epoch = epoch;
+        }
+    }
+
+    /**
+     * 同时在飞的默认上限：2。
+     *
+     * <p>每个任务是"读一遍源文件 + 写一份实体"，两路刚好喂住 CPU 与磁盘；再多会把机械盘 / 网络盘
+     * 的寻道打散，整批反而更慢。只剩一首时仍只有一路。可用 {@code limit.json} 的
+     * {@code hashThreads} 覆盖，见 {@link #threadLimit}。
+     */
+    private static final int DEFAULT_IN_FLIGHT = 2;
+
+    /**
+     * 线程池的**上限**（不是并发数）：池按 8 建、线程按需创建。
+     *
+     * <p>为什么上限是 8 而不是核数：并发收益的上限在磁盘（同时几路顺序读还能保持吞吐），
+     * 不在 CPU。NVMe 上 4–8 路基本到顶，机械盘 / 网络盘上一路最好；再多的线程只会排队，
+     * 还会跟游戏抢核。
+     */
+    private static final int POOL_MAX = 8;
+
+    /** 后台线程池：常驻 daemon、空闲不做事、优先级比常规低一档。 */
+    private static final ExecutorService HASHER = Executors.newFixedThreadPool(POOL_MAX,
+        new ThreadFactory() {
+            private int index;
+
+            @Override
+            public synchronized Thread newThread(Runnable task) {
+                Thread thread = new Thread(task, "explainstone-hash-" + (++index));
+                thread.setDaemon(true);
+                // 低一档：导入跑满时先让渲染线程与服务端 tick 拿到核（单人下它们同一个 JVM）
+                thread.setPriority(Thread.NORM_PRIORITY - 1);
+                return thread;
+            }
+        });
+
+    /**
+     * 待算的名字。按名字去重（同一份文件"排进去了还没算完"时被再次发现，不该排第二遍），
+     * 但保留插入顺序。
+     *
+     * <p>用 {@link LinkedHashSet} 而不是 {@code ArrayList}：扫描路径每 2 秒会对**每个**条目做一次
+     * "在不在队列里"的询问——{@code List.contains} 是 O(n)，5000 个文件就是每秒数百万次字符串
+     * 比较，纯 CPU 的假风暴。
+     */
+    private final LinkedHashSet<String> pending = new LinkedHashSet<String>();
+
+    /** 已经投出去、还没登记的名字，**按投出顺序**（同时是限流阀：{@code size()} 就是在途数）。 */
+    private final LinkedHashSet<String> submitted = new LinkedHashSet<String>();
+
+    /** 算完但还不能登记的结果（前面还有更早投出的名字没回来）；键集合是 {@link #submitted} 的子集。 */
+    private final Map<String, Result> ready = new HashMap<String, Result>();
+
+    /** 后台算完、等主线程取走的结果。由 {@link #RESULT_LOCK} 保护。 */
+    private final Queue<Result> results = new ArrayDeque<Result>();
+    private final Object RESULT_LOCK = new Object();
+
+    /** 代次：{@link #reset()} 时 +1，用来作废在飞任务的结果。 */
+    private int epoch;
+
+    /** 这一拍允许多少个任务同时跑（0 以下不可能出现，调用方保证）。 */
+    public int threadLimit(boolean allowParallel) {
+        int configured = DropLimit.hashThreads();
+        if (configured > 0) {
+            return Math.min(configured, POOL_MAX);
+        }
+        return allowParallel ? DEFAULT_IN_FLIGHT : 1;
+    }
+
+    /** 这个名字是否"已经在排队或在算"（扫描据此跳过重复发现）。 */
+    public boolean isQueuedOrRunning(String name) {
+        return pending.contains(name) || submitted.contains(name);
+    }
+
+    /** 排进待算队列；已经在里面就不重复排。 */
+    public void enqueue(String name) {
+        pending.add(name);
+    }
+
+    public int pendingSize() {
+        return pending.size();
+    }
+
+    public int inFlight() {
+        return submitted.size();
+    }
+
+    /** 队列跑空且没有在飞任务。 */
+    public boolean idle() {
+        return pending.isEmpty() && submitted.isEmpty();
+    }
+
+    /** 从队头取一个名字（{@link LinkedHashSet} 没有 {@code removeFirst}，用迭代器）。 */
+    public String poll() {
+        Iterator<String> iterator = pending.iterator();
+        if (!iterator.hasNext()) {
+            return null;
+        }
+        String name = iterator.next();
+        iterator.remove();
+        return name;
+    }
+
+    /** 投出一个任务（调用方已确认文件还在、且 {@link #inFlight()} 没到上限）。 */
+    public void start(String name, File source) {
+        submitted.add(name);
+        Log.debug("hash start name=" + name + " inflight=" + submitted.size());
+        HASHER.execute(new Task(name, source, epoch));
+    }
+
+    /**
+     * 把算完的结果**按投出顺序**交给 {@code sink}（主线程调用）。
+     *
+     * <p>先按代次与在飞名单筛一遍，再只放行"队头那份"——中间那些算完了也得等，否则导入次序会
+     * 变成"谁小谁先"。
+     */
+    public void drain(Sink sink) {
+        Result done;
+        while (true) {
+            synchronized (RESULT_LOCK) {
+                done = results.poll();
+            }
+            if (done == null) {
+                break;
+            }
+            if (done.epoch != epoch || !submitted.contains(done.name)) {
+                // 上一个世界/上一次加载的任务，或者已经不在队列里的名字：对新表没有意义
+                Log.debug("hash result dropped name=" + done.name + " epoch=" + done.epoch);
+                continue;
+            }
+            ready.put(done.name, done);
+        }
+        while (!submitted.isEmpty()) {
+            String head = submitted.iterator().next();
+            Result next = ready.remove(head);
+            if (next == null) {
+                // 还在算：它后面的先不登记，等下一拍
+                return;
+            }
+            submitted.remove(head);
+            sink.apply(next);
+        }
+    }
+
+    /** 停服 / 换存档：三个表清空、代次 +1（在飞任务的结果回来时会被丢掉）。 */
+    public void reset() {
+        pending.clear();
+        submitted.clear();
+        ready.clear();
+        synchronized (RESULT_LOCK) {
+            results.clear();
+        }
+        epoch++;
+    }
+
+    /**
+     * 后台任务：算 sha1 + 落实体。**不碰任何共享可变状态**，结果只往 {@link #results} 里放一条。
+     *
+     * <p>异常必须自己吞掉并交一条"失败结果"回去：漏一条，它的名字就永远留在 {@link #submitted}
+     * 里，后面的结果全被它堵住、整个队列从此停摆（而且日志里什么都看不到）。
+     */
+    private final class Task implements Runnable {
+        private final String name;
+        private final File source;
+        private final int epoch;
+
+        Task(String name, File source, int epoch) {
+            this.name = name;
+            this.source = source;
+            this.epoch = epoch;
+        }
+
+        @Override
+        public void run() {
+            TrackId id = null;
+            long mtime = 0L;
+            IOException error = null;
+            File tmp = null;
+            try {
+                mtime = source.lastModified();
+                // **一遍读完**：同时算 sha1 与写副本（原来"算哈希读一遍、复制再读一遍"）
+                tmp = StoreFiles.incoming();
+                id = Hasher.sha1OfWhileCopying(source, tmp);
+                // 目标名要等哈希算完才知道：临时副本在这里落成 store/<id>.ogg（已有同内容就丢掉）
+                StoreFiles.settle(id, tmp);
+                tmp = null;   // 已经落成正式文件（或被判重合丢掉），finally 别再动它
+            } catch (IOException e) {
+                error = e;
+            } catch (RuntimeException e) {
+                // 内存不够、路径非法这类：当成一次失败，队列必须能继续往下走
+                error = new IOException(e.toString(), e);
+            } catch (Throwable e) {
+                // Error（OOM 之类）也兜住：漏一条结果，它的名字就永远堵在 submitted 里
+                error = new IOException(e.toString());
+            } finally {
+                // 中途失败（读到一半 IO 错、内存不够）会留下一份几十兆的临时副本：
+                // 它不以 `.ogg` 结尾，扫描与"放错目录"警告都看不见，只能在这里清
+                if (tmp != null && tmp.isFile() && !tmp.delete()) {
+                    Log.warn("hash temp remove failed file=" + tmp.getAbsolutePath());
+                }
+            }
+            synchronized (RESULT_LOCK) {
+                results.add(new Result(name, id, mtime, error, epoch));
+            }
+        }
+    }
+}

@@ -1,5 +1,8 @@
 package com.ginka.explainstone.logic;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * 管理动作清单：**名字 + 门槛**，仅此两件事。
  *
@@ -59,6 +62,9 @@ public enum AdminAction {
     /** 与 {@code canUseCommand(2, …)} 同口径的 OP 门槛。 */
     public static final int OP_LEVEL = 2;
 
+    /** {@code delete} 的简写：命令补全与 {@link #byId} 都认它，只在这一处定义。 */
+    public static final String ALIAS_DELETE = "del";
+
     private final String id;
 
     AdminAction(String id) {
@@ -102,7 +108,7 @@ public enum AdminAction {
         if (id == null) {
             return null;
         }
-        if ("del".equalsIgnoreCase(id)) {
+        if (ALIAS_DELETE.equalsIgnoreCase(id)) {
             return DELETE_TRACK;
         }
         for (AdminAction action : values()) {
@@ -111,5 +117,23 @@ public enum AdminAction {
             }
         }
         return null;
+    }
+
+    /**
+     * 命令补全用的名字：**每个动作的标识 + 已认下的简写**。
+     *
+     * <p>这张表存在的唯一理由：补全列表原来是手写在命令类里的，与枚举各维护一份——
+     * 加一个动作时最容易忘的就是补全，表现是"命令能敲、Tab 补不出来"。
+     * 现在只有一个来源，加动作不必再改命令类。
+     */
+    public static List<String> completions() {
+        List<String> out = new ArrayList<String>();
+        for (AdminAction action : values()) {
+            out.add(action.id);
+        }
+        if (!out.contains(ALIAS_DELETE)) {
+            out.add(ALIAS_DELETE);
+        }
+        return out;
     }
 }

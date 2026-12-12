@@ -32,7 +32,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraftforge.fml.common.FMLCommonHandler;
 
 /**
- * 上传通道的服务端半边（b3）：一问一答 → 顺序收片 → **复算 sha1** → 落 `store/<id>.ogg` → 登记。
+ * 上传通道的服务端半边：一问一答 → 顺序收片 → **复算 sha1** → 落 `store/<id>.ogg` → 登记。
  *
  * <p><b>为什么要复算 sha1</b>（决策 U）：客户端说"内容 id 是 X"只是一句声明。不复算，
  * 改过的客户端就能往服务端写一份"内容不是 X 却顶着 X 的名字"的文件，之后所有客户端下载都会
@@ -51,13 +51,6 @@ import net.minecraftforge.fml.common.FMLCommonHandler;
  */
 public final class UploadStore {
 
-    /**
-     * 协议层面的单文件上限（{@link TransferLimits#MAX_TRACK_BYTES}）：客户端上传前拿同一个数预检。
-     *
-     * <p>服务端收片时判的是 {@link DropCapacity#singleFileLimit} = min(本值, 投放口总上限)：
-     * 管理员把投放口配得比 32 MiB 还小时，收下来也放不进去，不如在问答阶段就拒（U4）。
-     */
-    public static final long MAX_UPLOAD_BYTES = TransferLimits.MAX_TRACK_BYTES;
     /**
      * 每人累计上限。**数只有一处**（{@link UploadQuota#PER_PLAYER_BYTES}）：客户端排队的准入判定
      * 也用这同一个值，否则"界面说能排队、服务端逐首拒收"。
@@ -114,7 +107,11 @@ public final class UploadStore {
      * 上——一个 `begin()` 会先 `delete()` 对方的文件再 `setLength(0)`，先完成的那次还会把
      * 对方正在写的文件 `move` 走：Windows 上那个 move 会因句柄占用失败（先完成的人拿到莫名其妙的
      * IO_ERROR），Linux 上则让另一方最后收尾时找不到自己的残片（拿到 NOT_OGG）。内容本身不会错
-     * （同一个 id 就是同一份字节），坏的是两个人的回话。每人一份就不可能撞。
+     * （同一个 id 就是同一份字节），坏的是两个人的回话。
+     *
+     * <p>取前 8 位十六进制 = 32 bit：**理论上有碰撞，只是概率低到不值得为它把文件名拉长一倍**
+     * （同一时刻在传的人个位数，生日碰撞在 2^16 量级才需要担心）。真撞上了，最坏也是"两次上传
+     * 互相踩残片"，内容校验仍会把关。
      */
     public static File partFile(TrackId id, UUID owner) {
         String who = owner == null ? "unknown0" : owner.toString().replace("-", "").substring(0, 8);
@@ -136,6 +133,16 @@ public final class UploadStore {
                 + " id=" + job.session.expected().shortHex() + " received="
                 + job.session.received() + "/" + job.session.totalBytes() + " by=" + job.playerName);
             replyRaw(job.uuid, PacketUploadReply.NO_SESSION, job.token);
+        }
+        // 这张表只按"发过残片的 UUID"增长，长期运行的服会一直堆着（一人一个 Long）。
+        // 超阈值时按"上次提示早于 5 分钟"淘汰一遍：那个人现在再发残片，顶多多一句提示。
+        if (NO_SESSION_WARNED.size() > 512) {
+            Iterator<Map.Entry<UUID, Long>> warned = NO_SESSION_WARNED.entrySet().iterator();
+            while (warned.hasNext()) {
+                if (tick - warned.next().getValue().longValue() > 6000L) {
+                    warned.remove();
+                }
+            }
         }
     }
 
@@ -271,6 +278,16 @@ public final class UploadStore {
             Log.debug("upload needs confirm name=" + name + " id=" + id.shortHex()
                 + " by=" + playerName);
             return;
+        }
+        // 全局上限**先判**：服务端爆盘比"你的配额满了"更根本，先回它才不至于让人换个账号再试
+        long storeLimit = DropLimit.storeBytes();
+        if (storeLimit > 0L) {
+            long storeUsed = CatalogStore.storeBytes();
+            if (storeUsed + total > storeLimit) {
+                send(player, new PacketUploadReply(PacketUploadReply.STORE_FULL,
+                    storeUsed + total, storeLimit), token);
+                return;
+            }
         }
         long used = CatalogStore.uploadedBytesOf(uuid.toString());
         if (used + total > PER_PLAYER_BYTES) {

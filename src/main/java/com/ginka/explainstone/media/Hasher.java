@@ -2,8 +2,10 @@ package com.ginka.explainstone.media;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
@@ -39,6 +41,51 @@ public final class Hasher {
     /** 收尾：把摘要器变成 id。调用后摘要器被重置（与 {@link MessageDigest#digest()} 一致）。 */
     public static TrackId finish(MessageDigest digest) {
         return TrackId.fromDigest(digest.digest());
+    }
+
+    /**
+     * **一遍读完，同时算 sha1 并写出副本**：服务端登记新曲目时用这条。
+     *
+     * <p>为什么要有：登记一首新歌原本是"整读一遍算哈希、再整读一遍复制"，同一个文件读两次。
+     * 合并成一次之后只剩"读一遍 + 写一遍"，少掉的那一趟在大曲库（超出页缓存）与冷缓存时最明显；
+     * 文件刚被拷进投放口时第二遍本来就走页缓存，省下的是内存带宽而不是磁盘——所以这条的收益
+     * 取决于缓存命中，别指望它把导入时间砍半。
+     *
+     * <p>**目标文件由调用方给**（临时名），落成正式名要等哈希算完才知道叫什么，见
+     * {@code StoreFiles#settle}。写失败时把 {@code target} 删掉再抛：半截文件留在
+     * `store/` 里会被下一次孤儿清扫当成真身。
+     *
+     * @return 内容的 sha1；{@code target} 里是完整副本
+     * @throws IOException 读源文件或写目标文件失败（目标已被删掉）
+     */
+    public static TrackId sha1OfWhileCopying(File source, File target) throws IOException {
+        MessageDigest digest = newDigest();
+        byte[] buffer = new byte[BUFFER_BYTES];
+        boolean written = false;
+        try {
+            InputStream in = new FileInputStream(source);
+            try {
+                OutputStream out = new FileOutputStream(target);
+                try {
+                    int read;
+                    while ((read = in.read(buffer)) > 0) {
+                        digest.update(buffer, 0, read);
+                        out.write(buffer, 0, read);
+                    }
+                } finally {
+                    out.close();
+                }
+            } finally {
+                in.close();
+            }
+            written = true;
+            return finish(digest);
+        } finally {
+            if (!written) {
+                // 半截副本没有价值，留着只会让下一次清扫把它当"孤儿真身"挪进 rejected/
+                target.delete();
+            }
+        }
     }
 
     /**

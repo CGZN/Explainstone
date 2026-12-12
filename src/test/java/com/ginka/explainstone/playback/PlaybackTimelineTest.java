@@ -305,4 +305,14 @@ public class PlaybackTimelineTest {
         assertTrue(PlaybackState.PAUSED.hasProgress());
         assertFalse(PlaybackState.STOPPED.hasProgress());
     }
+
+    @Test
+    public void playingWithoutAnchorDegradesToStopped() {
+        // 手改 / 损坏的存档：State=PLAYING 但 Anchor=0。放行的话 elapsedAt 会拿
+        // "当前世界时间 - 0" 算出一个必然超过时长的值，一进世界就判曲末换歌。
+        PlaybackTimeline restored = PlaybackTimeline.restore(PlaybackState.PLAYING, 2, 5000L, 0L, 60000L);
+        assertEquals(PlaybackState.STOPPED, restored.state());
+        assertEquals(0L, restored.elapsedAt(123456L));
+        assertFalse(restored.isFinishedAt(123456L));
+    }
 }

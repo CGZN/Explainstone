@@ -100,7 +100,8 @@ public final class TrackCatalog {
             }
             byName.remove(existing.name());
             byName.put(entry.name(), entry.id());
-            // 体积/时长以最新上报为准：改名往往伴随"重新上传了修好的文件"
+            // 只有**改名**这一条路会把条目整份换成新的（体积/时长随之更新）：改名往往伴随
+            // "重新上传了修好的文件"。同 id 同名走上面的 ALREADY_PRESENT，直接返回、**不刷新**这两项。
             byId.put(entry.id(), entry);
             version++;
             return AddResult.RENAMED;

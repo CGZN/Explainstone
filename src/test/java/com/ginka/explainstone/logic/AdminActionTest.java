@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import org.junit.Test;
@@ -89,5 +90,31 @@ public class AdminActionTest {
         assertTrue(AdminResult.BAD_ARG.isFailure());
         assertTrue(AdminResult.FAILED.isFailure());
         assertTrue(AdminResult.UNKNOWN_ACTION.isFailure());
+    }
+
+    // ---- 补全表：唯一来源 ----
+
+    @Test
+    public void completionsCoverEveryIdPlusAlias() {
+        List<String> names = AdminAction.completions();
+        for (AdminAction action : AdminAction.values()) {
+            assertTrue("补全缺 " + action.id(), names.contains(action.id()));
+        }
+        // 简写也要补得出来：玩家敲过 del 就回不去了
+        assertTrue(names.contains(AdminAction.ALIAS_DELETE));
+    }
+
+    @Test
+    public void everyCompletionResolvesToAnAction() {
+        // 补全里出现的每个名字都必须能被 byId 解析，否则 Tab 出来的东西敲回车是"未知动作"
+        for (String name : AdminAction.completions()) {
+            assertTrue("补全里有解析不出的名字：" + name, AdminAction.byId(name) != null);
+        }
+    }
+
+    @Test
+    public void completionsHaveNoDuplicates() {
+        List<String> names = AdminAction.completions();
+        assertEquals(names.size(), new HashSet<String>(names).size());
     }
 }

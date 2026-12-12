@@ -70,6 +70,10 @@ public final class CatalogAssembler {
         if (batch != null) {
             entries.addAll(batch);
         }
+        // **超发也接受**（{@code batchLargerThanTotalStillCompletes} 钉着这条）：total 是服务端
+        // 发这一版时算的，批次按 24KB 预算切，正常不会多给；万一多了几条，按 {@code offset}
+        // 拼接的后续批次仍然对得上，代价只是本地名单比 total 长几首——比"整份作废、从头再要"
+        // （多等一轮往返、界面空一下）小得多。
         if (entries.size() < this.total) {
             return null;
         }

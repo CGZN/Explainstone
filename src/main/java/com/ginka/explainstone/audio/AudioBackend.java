@@ -19,9 +19,6 @@ import java.io.IOException;
  */
 public interface AudioBackend {
 
-    /** 后端现在可用吗（有没有可用的声卡/context）。不可用时上层应当静音但不崩。 */
-    boolean isAvailable();
-
     /**
      * 打开一路解码流（不出声）。调用方负责 {@link PcmSource#close()}。
      *
@@ -40,7 +37,4 @@ public interface AudioBackend {
      * @throws IOException    读盘失败
      */
     AudioTrack openTrack(File file, long startMs) throws IOException;
-
-    /** 进程退出/换设备时收尾。可以重复调用。 */
-    void shutdown();
 }

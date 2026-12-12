@@ -38,7 +38,7 @@ import net.minecraft.util.text.TextFormatting;
 import net.minecraft.util.text.event.ClickEvent;
 
 /**
- * 客户端上传：`/es upload <文件名>` → 问服务端收不收 → 一片片发 → 等收尾回执（b3）。
+ * 客户端上传：`/es upload <文件名>` → 问服务端收不收 → 一片片发 → 等收尾回执。
  *
  * <p><b>为什么先算 sha1 再问</b>：id 就是内容哈希，服务端靠它判"这份是不是已经有了"。
  * 本地算一遍（后台线程，32MB 约几十毫秒）比"传完 32MB 再说已经有"便宜太多。
@@ -74,14 +74,13 @@ public final class Uploader {
      */
     private static final int CONFIRM_TICKS = 1200;
 
-    private static final int PHASE_CHECKING = 0;
-    /** 哈希算完了、账本比对也过了，**可以问服务端收不收**（可能还在排队，等轮到它才问）。 */
-    private static final int PHASE_READY = 1;
-    /** 等玩家回答"删过的这首还要不要传"（可能是队里那一首，不一定是正在传的那首）。 */
-    private static final int PHASE_WAIT_CONFIRM = 2;
-    private static final int PHASE_WAIT_ACCEPT = 3;
-    private static final int PHASE_SENDING = 4;
-    private static final int PHASE_WAIT_DONE = 5;
+    // 六个相位只在 UploadPhases 里定义一次；这里保留同名引用，调用点不用动
+    private static final int PHASE_CHECKING = UploadPhases.CHECKING;
+    private static final int PHASE_READY = UploadPhases.READY;
+    private static final int PHASE_WAIT_CONFIRM = UploadPhases.WAIT_CONFIRM;
+    private static final int PHASE_WAIT_ACCEPT = UploadPhases.WAIT_ACCEPT;
+    private static final int PHASE_SENDING = UploadPhases.SENDING;
+    private static final int PHASE_WAIT_DONE = UploadPhases.WAIT_DONE;
 
     private static final class Job {
         final File file;
@@ -321,18 +320,6 @@ public final class Uploader {
         cancel(pending, GuiText.format("msg.explainstone.upload.deleted_canceled", pending.name));
     }
 
-    /** 排队中的名字，**按轮的顺序**；没有就返回空表（上传界面据此标「等待上传」）。 */
-    public static List<String> queuedNames() {
-        if (queue.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<String> names = new ArrayList<String>(queue.size());
-        for (Job next : queue) {
-            names.add(next.name);
-        }
-        return Collections.unmodifiableList(names);
-    }
-
     /** 排队中还有几首（界面顶部只报这个数，不点名）。 */
     public static int queuedCount() {
         return queue.size();
@@ -400,18 +387,6 @@ public final class Uploader {
         return singleFileLimit;
     }
 
-    /**
-     * 同 {@link #start(File, String)}，但**哈希已经算过**（自动上传在后台算身份时顺手算的）。
-     *
-     * <p>既然已经算过一次，就没道理在 {@code start} 里再读一遍整个文件——32MB 的歌等于白读一次磁盘。
-     */
-    public static void startWithId(File file, String rawName, TrackId knownId) {
-        if (knownId == null) {
-            submit(file, rawName, null, false, false, false);
-            return;
-        }
-        submit(file, rawName, knownId, false, false, false);
-    }
 
     /**
      * 收下一个任务：校验 → 占通道或排队 → **在点击这一瞬开始算哈希、比账本**。
@@ -748,24 +723,31 @@ public final class Uploader {
         if (queue.isEmpty()) {
             return 0;
         }
-        long bytes = sessionBytes;
-        int tracks = sessionTracks;
-        List<Job> keep = new ArrayList<Job>(queue.size());
-        for (Job next : queue) {
-            if (UploadQuota.admit(bytes, tracks, next.size) == UploadQuota.Verdict.FITS) {
-                keep.add(next);
-                bytes += next.size;
-                tracks++;
+        // 判定在 UploadQuota.keepable（贪心：放不下的跳过，后面更小的仍可能留下；
+        // 用"放到第一首放不下就截断"会把一首大文件后面的全挤掉）
+        Job[] all = queue.toArray(new Job[queue.size()]);
+        long[] sizes = new long[all.length];
+        for (int i = 0; i < all.length; i++) {
+            sizes[i] = all[i].size;
+        }
+        int[] keepIndex = UploadQuota.keepable(sizes, sessionBytes, sessionTracks);
+        if (keepIndex.length == all.length) {
+            return 0;
+        }
+        List<Job> keep = new ArrayList<Job>(keepIndex.length);
+        int cursor = 0;
+        for (int i = 0; i < all.length; i++) {
+            if (cursor < keepIndex.length && keepIndex[cursor] == i) {
+                keep.add(all[i]);
+                cursor++;
             } else {
-                Log.info("upload queue dropped name=" + next.name + " size=" + next.size
+                Log.info("upload queue dropped name=" + all[i].name + " size=" + all[i].size
                     + " reason=quota");
             }
         }
-        int dropped = queue.size() - keep.size();
-        if (dropped > 0) {
-            queue.clear();
-            queue.addAll(keep);
-        }
+        int dropped = all.length - keep.size();
+        queue.clear();
+        queue.addAll(keep);
         return dropped;
     }
 
@@ -804,23 +786,24 @@ public final class Uploader {
             }
             return;
         }
-        if (current.phase == PHASE_CHECKING) {
+        UploadPhases.Step step = UploadPhases.stepOf(current.phase);
+        if (step == UploadPhases.Step.WAIT_HASH) {
             // 哈希还在后台跑（或刚点完）：只判它有没有卡死，不重复发起
             if (tick - current.lastTick > TIMEOUT_TICKS) {
                 fail(current, GuiText.format("msg.explainstone.upload.timeout"));
             }
             return;
         }
-        if (current.phase == PHASE_WAIT_CONFIRM) {
+        if (step == UploadPhases.Step.NONE) {
             // 等确认时**不按 10 秒判死**：确认框是给人读的（见 CONFIRM_TICKS）；超时在上面统一处理
             return;
         }
-        if (current.phase == PHASE_READY) {
+        if (step == UploadPhases.Step.ASK_ACCEPT) {
             // 理论上 activate() 已经问过了；这里兜一次，不让任务停在"可以问却没问"的状态
             requestAccept(current);
             return;
         }
-        if (current.phase == PHASE_SENDING) {
+        if (step == UploadPhases.Step.PUMP) {
             // **发片阶段不算"卡住"**：服务端对每一片都不回话（回了就是每 tick 一个包），
             // 所以这段时间的进度只能由本端推进。若也拿 lastTick 判超时，一首 32MB 的歌传到第 10 秒
             // 就会被自己判死（28KB × 4/tick ≈ 2.2MB/s，14 秒才传完）。
@@ -832,7 +815,8 @@ public final class Uploader {
             }
             return;
         }
-        if (tick - current.lastTick > TIMEOUT_TICKS) {
+        // 等回话（受理 / 收尾，以及未知相位的兜底）
+        if (UploadPhases.hasIdleTimeout(step) && tick - current.lastTick > TIMEOUT_TICKS) {
             fail(current, GuiText.format("msg.explainstone.upload.timeout"));
         }
     }
@@ -858,7 +842,7 @@ public final class Uploader {
             return;
         }
         int token = message.token();
-        if (token != 0 && token != current.token) {
+        if (UploadPhases.isStaleReply(token, current.token)) {
             // **不是这一首的回话**：上一首超时之后才到的受理/收尾/拒绝。
             // 照旧套上去的话，`DONE` 会把这一首记成"传成功"（其实一片都没发），
             // `NAME_TAKEN` / `TOO_LARGE` 会拿上一首的理由把它判死。丢掉它，
@@ -897,26 +881,31 @@ public final class Uploader {
             case PacketUploadReply.TOO_LARGE:
                 // 服务端给的是**它自己的**单文件上限（可能小于 32 MiB，见 DropLimit）；记下来，
                 // 界面下次重排就直接标「不可上传」，不必再点一次挨一遍同样的拒绝
-                if (message.a() > 0L) {
-                    singleFileLimit = message.a();
+                if (message.firstNumber() > 0L) {
+                    singleFileLimit = message.firstNumber();
                 }
                 fail(current, GuiText.format("msg.explainstone.upload.too_large", current.name,
-                    mib(message.a())));
+                    mib(message.firstNumber())));
                 return;
             case PacketUploadReply.EMPTY:
                 fail(current, GuiText.format("msg.explainstone.upload.empty", current.name));
                 return;
+            case PacketUploadReply.STORE_FULL:
+                // a = 已用 + 本次，b = 上限：这不是玩家自己的配额，删几首自己的歌也没用
+                fail(current, GuiText.format("msg.explainstone.upload.store_full",
+                    mib(message.firstNumber()), mib(message.secondNumber())));
+                return;
             case PacketUploadReply.QUOTA_BYTES:
                 // a = 已用 + 本次，b = 上限 → 已用 = a - 本次；顺带把队里放不下的摘掉
-                noteServerUsage(Math.max(0L, message.a() - current.size), -1);
+                noteServerUsage(Math.max(0L, message.firstNumber() - current.size), -1);
                 fail(current, GuiText.format("msg.explainstone.upload.quota_bytes",
-                    mib(message.a()), mib(message.b())));
+                    mib(message.firstNumber()), mib(message.secondNumber())));
                 reportPruned(current.quiet);
                 return;
             case PacketUploadReply.QUOTA_TRACKS:
-                noteServerUsage(-1L, (int) Math.min(Integer.MAX_VALUE, Math.max(0L, message.a())));
+                noteServerUsage(-1L, (int) Math.min(Integer.MAX_VALUE, Math.max(0L, message.firstNumber())));
                 fail(current, GuiText.format("msg.explainstone.upload.quota_tracks",
-                    String.valueOf(message.a()), String.valueOf(message.b())));
+                    String.valueOf(message.firstNumber()), String.valueOf(message.secondNumber())));
                 reportPruned(current.quiet);
                 return;
             case PacketUploadReply.BAD_NAME:
@@ -927,7 +916,7 @@ public final class Uploader {
                 return;
             case PacketUploadReply.SHORT:
                 fail(current, GuiText.format("msg.explainstone.upload.short",
-                    String.valueOf(message.a()), String.valueOf(message.b())));
+                    String.valueOf(message.firstNumber()), String.valueOf(message.secondNumber())));
                 return;
             case PacketUploadReply.NO_SESSION:
                 fail(current, GuiText.format("msg.explainstone.upload.no_session"));
@@ -1019,6 +1008,9 @@ public final class Uploader {
     }
 
     private static boolean openInput(Job current) {
+        // 服务端可能重复回 ACCEPT（回话重发 / 客户端重试）：这里会再开一次。先关掉上一个，
+        // 否则那个 RandomAccessFile 再没人关——收尾只关最后这一个（见 closeQuietly）。
+        closeQuietly(current);
         try {
             current.in = new RandomAccessFile(current.file, "r");
             return true;

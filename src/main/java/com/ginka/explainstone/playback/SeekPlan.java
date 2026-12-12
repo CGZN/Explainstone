@@ -138,7 +138,10 @@ public final class SeekPlan {
         return action != Action.NONE;
     }
 
-    /** 估算这次 seek 会让声音停顿多久（毫秒）。用于决定要不要在界面写"正在对齐…"。 */
+    /** 估算这次 seek 会让声音停顿多久（毫秒）。
+     *
+     *  <p>**界面还没接这条提示**（目前只有单测在用）：真要接的时候，判据是
+     *  {@link #isNoticeable()}，别在界面里另算一遍。 */
     public long estimatedSkipMillis() {
         if (skipMs <= 0L) {
             return 0L;

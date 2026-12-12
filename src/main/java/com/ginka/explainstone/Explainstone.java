@@ -3,6 +3,7 @@ package com.ginka.explainstone;
 import com.ginka.explainstone.client.ClientSetup;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.server.CatalogStore;
+import com.ginka.explainstone.server.ServerPackets;
 import com.ginka.explainstone.server.ServerState;
 import com.ginka.explainstone.server.command.CommandExplainstoneServer;
 
@@ -34,22 +35,25 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  * 不写它时 FML 的默认校验要求客户端与服务端的**版本号逐字相同**，握手直接拒收
  * （聊天栏 "Server Mod rejections: Requires version X but client has Y."，连接断开）。
  *
- * <p>当前取 `[4.0.0,5.0.0)`：4.0 是另一条兼容线的起点（决策 BT），**与 3.x 双向都不通**，
- * 两端必须一起升。下限由"两端必须一致的本地资源与判定"决定——外观、碰撞箱与选中框都是
- * **客户端本地**的东西，两端不一致时同一个方块长得不一样、能点到的地方也不一样；与其"能连但
- * 看着不一样"，不如在握手阶段就明确拒掉。**凡改模型、贴图或判定盒，就把下限抬到当版。**
+ * <p>当前取 `[5.0.0,6.0.0)`（决策 BZ），协议号是 4：没有"追加字段 + 读不到取默认"的兜底，
+ * 所以**与 4.4 及更老双向都不通**。
+ * 下限由"两端必须一致的本地资源与判定"决定——外观、碰撞箱与选中框都是**客户端本地**的东西，
+ * 两端不一致时同一个方块长得不一样、能点到的地方也不一样；与其"能连但看着不一样"，不如在
+ * 握手阶段就明确拒掉。**凡改模型、贴图或判定盒，就把下限抬到当版。**
+ *
+ * <p>上限 `[6.0.0)` 目前只是"下一代"的占位：5.0 线还没有 6.x 计划。
  *
  * <p>区间左闭右开，**上限必须高于本版**（否则会把自己拒掉）。这个范围由**客户端与服务端两侧
  * 各自的 jar** 提供，判定时两边都会检查。
  */
 @Mod(modid = Explainstone.MODID, name = Explainstone.NAME, version = Explainstone.VERSION,
-     acceptableRemoteVersions = "[4.0.0,5.0.0)",
+     acceptableRemoteVersions = "[5.0.0,6.0.0)",
      acceptedMinecraftVersions = "[1.12,1.13)")
 public class Explainstone {
 
     public static final String MODID = "explainstone";
-    public static final String NAME = "Explainstone and Songmelyn";
-    public static final String VERSION = "4.4.13";
+    public static final String NAME = "explainstone";
+    public static final String VERSION = "5.2.9";
 
     /** 客户端聊天行首的标识。**不翻译**：它是标识不是句子；放在一处，免得两处各写一遍。 */
     public static final String CHAT_PREFIX = "\u00A7b[Explainstone] \u00A7r";
@@ -60,27 +64,24 @@ public class Explainstone {
     /**
      * 投放口目录名：{@code config/explainstone/music/}。**两端同名**（单人存档里是同一个目录）。
      *
-     * <p>它只负责"发现"：管理员/玩家把 {@code .ogg} 放进去，扫描按名字登记；播放一律按内容 id
-     * 从曲库取（见 {@link com.ginka.explainstone.logic.LibraryFiles}）。**客户端不把它当播放源**：
-     * 那里面是名字，按名字播会让"同名换了内容"播错，也会让"原件删了、库里明明还有"看不见。
+     * <p>它只管"发现"：文件放进去、扫描按名字登记；播放按内容 id 从曲库取（见
+     * {@link com.ginka.explainstone.logic.LibraryFiles}）。**它不是播放源**——里面是名字，不是身份。
      */
     public static final String MUSIC_DIR = "music";
 
     /**
      * 内容实体库目录名：{@code config/explainstone/store/}，文件是 {@code <sha1>.ogg}。
      *
-     * <p>**客户端也会读它**：单人存档里服务端与客户端共用同一个 {@code config/}，那就是本机曲库。
-     * 这个常量放在这里就是为了让两端拼路径只有一处取值——两边各写一个 {@code "store"} 字面量，
-     * 迟早会有一边改名字。
+     * <p>**客户端也读它**：单人存档里两端共用同一个 {@code config/}，它就是本机曲库。两端拼路径
+     * 都从这里取，不能各写一个字面量。
      */
     public static final String STORE_DIR = "store";
 
     /**
      * 下载缓存目录名：{@code config/explainstone/cache/}，文件同样是 {@code <sha1>.ogg}。
      *
-     * <p>它只在客户端有意义（服务端从不读它）：从别人的服取回来的内容先落这里，按 id 校验过
-     * 才留下。{@code /es adoptcache} 会把这些内容收进 {@code store/}——两处拼路径读同一个常量，
-     * 免得命令里的目录名与初始化时建的那个对不上。
+     * <p>只在客户端有意义（服务端从不读）：从别人的服取回来的内容先落这里，按 id 校验过才留下。
+     * {@code /es adoptcache} 会把它收进 {@code store/}。
      */
     public static final String CACHE_DIR = "cache";
 
@@ -90,8 +91,10 @@ public class Explainstone {
         // 触发 CreativeTabs 的构造登记（必须在方块设置 creativeTab 之前）
         ExplainstoneTab.INSTANCE.getClass();
         ModBlocks.register();
-        // 网络通道两个端都要建；具体消息的 Side 在 ModNetwork 里各自声明
+        // 网络通道两个端都要建；判别器与方向在 PacketIds 那张表里，照着注册
         ModNetwork.init();
+        // C→S 的落点表。两端都登记没坏处：服务端的 Side 决定了它只在服务端被调用
+        ServerPackets.register();
     }
 
     @Mod.EventHandler

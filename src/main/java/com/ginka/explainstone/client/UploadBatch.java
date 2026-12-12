@@ -13,7 +13,7 @@ import com.ginka.explainstone.logic.LocalTrackStatus;
  * 都只能算"不知道"，放行等于把刚传完的歌再传一遍）、**点完要数得清几首真的进了队**。
  * 这两条都是业务口径，界面只该拿结论去写状态行。§4.12 的分工也不许界面碰上传队列。
  *
- * <p>为什么按行来而不是自己扫目录：行是 {@link LocalTrackStatus} 按"六态"判好的，
+ * <p>为什么按行来而不是自己扫目录：行是 {@link LocalTrackStatus} 按"七态"判好的，
  * 界面上看到的和传出去必须是同一份——自己再扫一遍，就会出现"这一行写着不可上传，却照样发了包"。
  */
 public final class UploadBatch {

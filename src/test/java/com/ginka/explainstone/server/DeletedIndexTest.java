@@ -10,9 +10,11 @@ import java.nio.file.Files;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Test;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.testutil.ConfigDirRule;
 import com.ginka.explainstone.logic.DeletedTracks;
 import com.ginka.explainstone.media.TrackId;
 
@@ -27,24 +29,18 @@ public class DeletedIndexTest {
 
     private static File root;
 
+    /** configDir 指到临时目录，类跑完还原原值并删掉（原来各自置 null + 删目录）。 */
+    @ClassRule
+    public static final ConfigDirRule CONFIG = new ConfigDirRule();
+
     @BeforeClass
     public static void setUp() throws Exception {
-        root = Files.createTempDirectory("explainstone-deleted").toFile();
-        Explainstone.configDir = root;
+        root = CONFIG.root();
     }
 
     @AfterClass
     public static void tearDown() {
-        File modDir = new File(root, Explainstone.MODID);
-        File[] files = modDir.listFiles();
-        if (files != null) {
-            for (File file : files) {
-                file.delete();
-            }
-        }
-        modDir.delete();
-        root.delete();
-        Explainstone.configDir = null;
+        // 临时目录与 configDir 由 CONFIG 收（还会还原原值）
     }
 
     private static String hex(char c) {

@@ -15,7 +15,7 @@ import net.minecraft.entity.player.EntityPlayerMP;
  * 都要走同一套判定。它们各自实现了 {@code canUseCommand}，直接问来源本身比"是玩家就看 op 列表、
  * 否则一律放行"正确——命令方块该受它自己的等级限制。
  *
- * <p>所有需要权限的地方（命令、以后控制台方块的三道判定）都从这里取等级，不要在各处写
+ * <p>所有需要权限的地方（命令、管理动作）都从这里取等级，不要在各处写
  * {@code player.canUseCommand} 的副本：等级口径一旦分叉，就会出现"命令能跑、方块点不开"。
  */
 public final class Permissions {
@@ -49,11 +49,6 @@ public final class Permissions {
     /** 够不够 OP 门槛。 */
     public static boolean isOp(ICommandSender sender) {
         return level(sender) >= OP_LEVEL;
-    }
-
-    /** 够不够某个具体等级。 */
-    public static boolean can(ICommandSender sender, int requiredLevel) {
-        return level(sender) >= requiredLevel;
     }
 
     /**

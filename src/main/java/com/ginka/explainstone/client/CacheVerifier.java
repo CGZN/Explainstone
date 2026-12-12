@@ -44,10 +44,21 @@ public final class CacheVerifier {
     /** 校验结束的通知（主线程回调）。 */
     public interface Result {
         /**
-         * @param ok {@code true} = 内容与 id 对得上；{@code false} = 对不上或读不了。
-         *           **读不了**时文件不会被删（可能是被占用），调用方不要据此重下。
+         * @param ok {@code true} = 内容与 id 对得上；{@code false} = 内容对不上（文件已删、正在重下）。
          */
         void onVerified(boolean ok);
+
+        /**
+         * **读不了文件**（被占用 / 权限 / 刚被别处改写）：既不是通过，也不是"内容不对"——
+         * 文件还在，重下也还是它。
+         *
+         * <p>默认转成 {@link #onVerified(boolean) onVerified(false)}（老调用方不用改）；
+         * {@code CacheAll} 覆写它，把这一首跳过而**不记次数**——否则杀软恰好在扫文件时，
+         * 三次之后就被记成"放弃"，玩家却什么都没坏。
+         */
+        default void onUnreadable(String reason) {
+            onVerified(false);
+        }
     }
 
     /** 本会话里已确认对得上的 id：同一份文件不重复算。 */
@@ -173,7 +184,7 @@ public final class CacheVerifier {
         if (actual == null) {
             Log.warn("缓存校验读不了文件「" + track + "」：" + error
                 + "（保留原文件，下次再试）");
-            complete(expected, result, false);
+            completeUnreadable(expected, result, error);
             return;
         }
         if (actual.equals(expected)) {
@@ -211,6 +222,23 @@ public final class CacheVerifier {
             for (Result result : waiting) {
                 done(result, ok);
             }
+        }
+    }
+
+    /** 与 {@link #complete} 同一条"每人都要收到"，只是发的是"读不了"。 */
+    private static void completeUnreadable(TrackId id, Result first, String reason) {
+        doneUnreadable(first, reason);
+        List<Result> waiting = WAITERS.remove(id);
+        if (waiting != null) {
+            for (Result result : waiting) {
+                doneUnreadable(result, reason);
+            }
+        }
+    }
+
+    private static void doneUnreadable(Result result, String reason) {
+        if (result != null) {
+            result.onUnreadable(reason);
         }
     }
 }

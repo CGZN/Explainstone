@@ -5,14 +5,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-import com.ginka.explainstone.client.gui.SpeakerScreen;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
 import net.minecraft.util.math.BlockPos;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 服务端 → 客户端：**你提交的列表已经落盘**（`Send` 回执）。
@@ -29,6 +25,8 @@ public class PacketPlaylistCommitted implements IMessage {
 
     private long pos;
     private List<String> tracks = Collections.emptyList();
+    /** 解析阶段判定为畸形（null = 正常）。畸形回执由客户端丢掉——空列表会被界面当成"草稿转正"。 */
+    private String malformed;
 
     public PacketPlaylistCommitted() {
     }
@@ -38,7 +36,7 @@ public class PacketPlaylistCommitted implements IMessage {
         this.tracks = tracks == null ? Collections.<String>emptyList() : new ArrayList<String>(tracks);
     }
 
-    public BlockPos getPos() {
+    public BlockPos pos() {
         return BlockPos.fromLong(pos);
     }
 
@@ -49,16 +47,22 @@ public class PacketPlaylistCommitted implements IMessage {
     private static final int MAX_TRACKS = 512;
     private static final int MAX_NAME_BYTES = 64 * 1024;
 
+    public String malformed() {
+        return malformed;
+    }
+
     @Override
     public void fromBytes(ByteBuf buffer) {
         // 回执是 S→C，客户端造不出来；但线上一份截断的包不该让读端越界（Netty 线程抛异常 = 断线）
         if (buffer.readableBytes() < 12) {
+            malformed = "字段不足（" + buffer.readableBytes() + " 字节）";
             tracks = Collections.emptyList();
             return;
         }
         pos = buffer.readLong();
         int count = buffer.readInt();
         if (count < 0 || count > MAX_TRACKS) {
+            malformed = "条数 " + count;
             tracks = Collections.emptyList();
             return;
         }
@@ -70,6 +74,7 @@ public class PacketPlaylistCommitted implements IMessage {
             }
             int length = buffer.readInt();
             if (length < 0 || length > MAX_NAME_BYTES || !buffer.isReadable(length)) {
+                malformed = "第 " + i + " 条名字长度 " + length;
                 tracks = Collections.emptyList();
                 return;
             }
@@ -88,21 +93,6 @@ public class PacketPlaylistCommitted implements IMessage {
             byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
             buffer.writeInt(bytes.length);
             buffer.writeBytes(bytes);
-        }
-    }
-
-    public static class Handler implements IMessageHandler<PacketPlaylistCommitted, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketPlaylistCommitted message, MessageContext context) {
-            // 换掉勾选要碰界面状态，回主线程
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    SpeakerScreen.onCommitted(message.getPos(), message.tracks());
-                }
-            });
-            return null;
         }
     }
 }

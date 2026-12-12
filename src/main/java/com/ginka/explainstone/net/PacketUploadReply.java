@@ -1,22 +1,18 @@
 package com.ginka.explainstone.net;
 
-import com.ginka.explainstone.client.Uploader;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
- * 服务端 → 客户端：对上传的**唯一一句回话**（id 14，b3）。
+ * 服务端 → 客户端：对上传的**唯一一句回话**（id 14）。
  *
  * <p>为什么要有这个方向：{@code UploadQuery} 之后客户端的每一个动作都取决于服务端的裁决
  * （收 / 已有 / 名字被占 / 超配额）。用聊天栏回话做不到"让客户端停止等待并把状态清干净"，
  * 用包才是一问一答。9/10/11 三个号按规划全是 C→S，所以另开 14。
  *
- * <p>{@link #code} 是机器判定的部分，{@link #text()} 与 {@link #a()}/{@link #b()} 只是给
+ * <p>{@link #code} 是机器判定的部分，{@link #text()} 与 {@link #firstNumber()}/{@link #secondNumber()} 只是给
  * 提示语填参数的自由文本与数字——**判定逻辑不许读 text**，否则两个端会被一句文案绑死。
  */
 public class PacketUploadReply implements IMessage {
@@ -69,21 +65,30 @@ public class PacketUploadReply implements IMessage {
      * "服务端中止了上传：&lt;名字&gt;"——语义偏了，但不会崩、也不会悄悄复活。
      */
     public static final byte NEED_CONFIRM = 16;
+    /**
+     * 服务端的**曲库**满了（`limit.json` 的 `storeLimitBytes`）：a = 已用 + 本次，b = 上限。
+     *
+     * <p>与 {@link #QUOTA_BYTES}（"你自己的配额满了"）分开：两种处置完全不同——前者要找管理员，
+     * 后者自己删几首就行。旧客户端收到不认识的 code 会落到通用"已中止"，不会崩。
+     */
+    public static final byte STORE_FULL = 17;
 
     private byte code;
     private String text = "";
-    private long a;
-    private long b;
+    private long firstNumber;
+    private long secondNumber;
     /**
      * 关联标识：**原样搬回**{@link PacketUploadQuery#token()}（询问阶段）或这次会话的标识（收片之后）。
      *
-     * <p><b>0 的含义</b>：不认这个字段的对端。老服务端回的包没有它 → 0，客户端退回旧行为
-     * （只认当前任务）；老客户端读到 0 也无所谓，它根本不读这个字段。
+     * <p><b>0 表示"还没分配到"</b>（拒绝发生在会话建立之前时，服务端仍把询问里的 token 原样带回）。
+     * 它是**必需字段**：缺了就是畸形包，{@code fromBytes} 整份丢弃。
      *
      * <p>为什么要一路带到**收片之后**：会话是按玩家开的、超时 30 秒，而客户端自己 10 秒就判超时
      * 并接上下一首——`DONE` / `SHORT` / `NAME_TAKEN` 这类迟到的回话必须能分清"说的是哪一次上传"。
      */
     private int token;
+    /** 解析阶段判定为畸形的原因；null = 正常。 */
+    private String malformed;
 
     public PacketUploadReply() {
     }
@@ -97,17 +102,17 @@ public class PacketUploadReply implements IMessage {
         this.text = text == null ? "" : text;
     }
 
-    public PacketUploadReply(byte code, long a, long b) {
+    public PacketUploadReply(byte code, long firstNumber, long secondNumber) {
         this.code = code;
-        this.a = a;
-        this.b = b;
+        this.firstNumber = firstNumber;
+        this.secondNumber = secondNumber;
     }
 
-    public PacketUploadReply(byte code, String text, long a, long b) {
+    public PacketUploadReply(byte code, String text, long firstNumber, long secondNumber) {
         this.code = code;
         this.text = text == null ? "" : text;
-        this.a = a;
-        this.b = b;
+        this.firstNumber = firstNumber;
+        this.secondNumber = secondNumber;
     }
 
     public byte code() {
@@ -118,17 +123,22 @@ public class PacketUploadReply implements IMessage {
         return text;
     }
 
-    public long a() {
-        return a;
+    public long firstNumber() {
+        return firstNumber;
     }
 
-    public long b() {
-        return b;
+    public long secondNumber() {
+        return secondNumber;
     }
 
-    /** 关联标识（见字段注释）；0 = 服务端不认这个字段（4.2.10 及更早）。 */
+    /** 关联标识（见字段注释）；0 = 服务端没有在追踪这次上传。 */
     public int token() {
         return token;
+    }
+
+    /** 畸形原因；{@code null} = 正常。畸形包由客户端入口丢掉并记一行 WARN。 */
+    public String malformed() {
+        return malformed;
     }
 
     /**
@@ -144,35 +154,28 @@ public class PacketUploadReply implements IMessage {
 
     @Override
     public void fromBytes(ByteBuf buffer) {
-        code = buffer.readByte();
-        text = ByteBufUtils.readUTF8String(buffer);
-        a = buffer.readLong();
-        b = buffer.readLong();
-        // 追加字段：**读不满 4 字节就当 0**（4.2.10 及更早的服务端只写到这里）
-        token = buffer.isReadable(4) ? buffer.readInt() : 0;
+        // code(1) + text(4+n) + two longs(16) + token(4)。一个字节都不能少：
+        // 兜底留着只会把畸形包读成"无关联"
+        try {
+            code = buffer.readByte();
+            text = ByteBufUtils.readUTF8String(buffer);
+            firstNumber = buffer.readLong();
+            secondNumber = buffer.readLong();
+            if (!buffer.isReadable(4)) {
+                throw new IndexOutOfBoundsException("token 字段缺失");
+            }
+            token = buffer.readInt();
+        } catch (RuntimeException e) {
+            malformed = "回执读不全";
+        }
     }
 
     @Override
     public void toBytes(ByteBuf buffer) {
         buffer.writeByte(code);
         ByteBufUtils.writeUTF8String(buffer, text);
-        buffer.writeLong(a);
-        buffer.writeLong(b);
+        buffer.writeLong(firstNumber);
+        buffer.writeLong(secondNumber);
         buffer.writeInt(token);
-    }
-
-    public static class Handler implements IMessageHandler<PacketUploadReply, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketUploadReply message, MessageContext context) {
-            // 上传任务的状态只在客户端线程改（与 FileFetcher 同一套约定）
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    Uploader.onReply(message);
-                }
-            });
-            return null;
-        }
     }
 }

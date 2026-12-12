@@ -46,7 +46,7 @@ public class SidebarTest {
 
     @Test
     public void mainColumnEndsAt170() {
-        // 6（页边留白，4.3.5 起顶边不再留标题带）+ 8×16 + 3×7 + 15 = 170
+        // 6（页边留白；顶边没有标题带）+ 8×16 + 3×7 + 15 = 170
         assertEquals(170, mainColumn().bottom());
     }
 
@@ -143,7 +143,7 @@ public class SidebarTest {
 
     @Test
     public void sizesFollowTheChromeScale() {
-        // 4.3.1：整列按 0.75 缩一档，不再手写 86 / 20 / 21 / 9
+        // 整列按 0.75 缩一档，尺寸不手写
         assertEquals(Chrome.px(86), Sidebar.WIDTH);
         assertEquals(Chrome.px(20), Sidebar.BTN_H);
         assertEquals(Sidebar.BTN_H + 1, Sidebar.BTN_STEP);

@@ -33,7 +33,7 @@ import net.minecraft.client.Minecraft;
  * `/es reload` 也没用——reload 只是重扫本地目录，文件根本不在 B 的机器上。
  *
  * <p>流程：引擎发现"这块方块要播的曲目本设备没有" → {@link #request(String)} 排队 →
- * 一片一片要（{@link ChunkPlan} 的 28KB 分片，b2 起按 **id** 要）→ 写进
+ * 一片一片要（{@link ChunkPlan} 的 28KB 分片，按 **id** 要）→ 写进
  * {@code cache/<sha1>.ogg.part} → 收齐后**校验 sha1** → 改名成 {@code cache/<sha1>.ogg} →
  * 清掉解码失败标记、让引擎立刻重扫。
  *
@@ -107,7 +107,13 @@ public final class FileFetcher {
      */
     private static final Map<String, Integer> FAILURES = new HashMap<String, Integer>();
     private static long tick;
-    /** 上一 tick 有没有活动连接：用来抓"刚连上"那一帧，立刻把在途请求补发（决策 AP）。 */
+    /**
+     * 上一 tick 有没有活动连接：用来抓"刚连上"那一帧，立刻把在途请求补发（决策 AP）。
+     *
+     * <p>它只在 {@link #tick()} 里更新，而 tick 只在**世界加载着**的时候被调用。所以
+     * {@code resumed} 分支对应的是"世界还在、连接短暂没了"这一种情形；整段断开（世界卸载）
+     * 走的是 {@link #reset()}——那时候现场直接作废，没有"续要"可言。
+     */
     private static boolean connectionWasPresent;
 
     private FileFetcher() {
@@ -136,7 +142,7 @@ public final class FileFetcher {
             return;
         }
         if (resumed) {
-            // 断线时在途的那片已经丢了，服务端不会补发；不主动重发就得白等 5 秒
+            // 世界还在、连接刚回来：在途的那片已经丢了，服务端不会补发；不主动重发就得白等 5 秒
             for (Job job : JOBS.values()) {
                 sendNext(job);
             }
@@ -213,6 +219,31 @@ public final class FileFetcher {
     /** 这首已经在队列里了吗。 */
     public static boolean isActive(String track) {
         return track != null && JOBS.containsKey(track);
+    }
+
+    /**
+     * 断开 / 换服时收拾现场：关掉在途的句柄、删掉半成品、清掉按 tick 记的冷却。
+     *
+     * <p><b>为什么要单独一个</b>：{@link #clearState()} 是 {@code /es reload} 用的，连"连续失败
+     * 次数"一起清（那是玩家主动要求重来）。这里只收拾现场——失败计数跨会话仍然有效，
+     * 一部始终坏的文件不该靠"退一下世界"把重试预算洗掉。
+     *
+     * <p><b>不收拾会怎样</b>：{@code RandomAccessFile} 与 {@code .part} 只在这里和 {@code fail()}
+     * 里关。整段断开时 world 变 null，{@link #tick()} 不再被调用，于是那个句柄会一直开着、
+     * 半成品一直躺着——玩家退到标题画面就再也等不到超时（超时计时也停了）。
+     */
+    public static void reset() {
+        for (Job job : JOBS.values()) {
+            closeQuietly(job);
+            if (job.part != null) {
+                job.part.delete();
+            }
+        }
+        JOBS.clear();
+        // 这三张表存的都是**世界 tick**：换了世界它们就是一堆未来/过去的绝对数
+        ABSENT_UNTIL.clear();
+        RETRY_AT.clear();
+        ANNOUNCED.clear();
     }
 
     /** `/es reload` 调用：把"服务端没有/失败冷却"这类记忆清掉，允许立刻重试。 */

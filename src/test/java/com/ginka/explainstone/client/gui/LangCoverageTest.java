@@ -22,9 +22,9 @@ import org.junit.Test;
  * lang 的四条一起守住：两种语言的键集合完全一致，占位符（{@code %1$s} 那套）三份一样，
  * 没有重复键，变体不为空。
  *
- * <p>4.4.8 起口径变了：{@code .sp} / {@code .mp} 只在"确实要说另一句"时才写，两侧说法相同的
- * 一律并回兜底键。所以这里不再要求每个键都有两份，反过来查——变体要是和兜底一字不差，就是白写，
- * 该合并掉。兜底键本身既是通用说法，也是多人那侧的说法。
+ * <p>口径：{@code .sp} 只在"确实要说另一句"时才写，两侧说法相同的一律并回兜底键。
+ * 所以这里不要求每个键都有两份，反过来查——变体要是和兜底一字不差，就是白写，该合并掉。
+ * 兜底键本身既是通用说法，也是多人那侧的说法。
  *
  * <p>为什么要一条测试：一个键写了变体却写错一句话，界面上不会崩，只会在某一侧静默换成另一句；
  * 占位符对不上更糟：{@code String.format} 少了参数会抛异常，界面上就是一片空白。
@@ -46,7 +46,7 @@ public class LangCoverageTest {
     /**
      * 两种语言的键必须一一对应：缺一条在中文客户端里就是空白或裸键，而英文那边看着一切正常。
      *
-     * <p>{@code MsgKey} 还靠这条前提工作——服务端发聊天文案前只查 {@code en_us.lang}，
+     * <p>{@code MessageKey} 还靠这条前提工作——服务端发聊天文案前只查 {@code en_us.lang}，
      * 认定中文那份有同样的键。
      */
     @Test
@@ -62,7 +62,7 @@ public class LangCoverageTest {
     }
 
     /**
-     * 变体不许和兜底一字不差——那是白写一行，等于没分叉（4.4.8 之前的"两条永远一样"就是这么来的）。
+     * 变体不许和兜底一字不差——那是白写一行，等于没分叉。
      *
      * <p>按"这一对（两种语言）里至少有一种真的不同"判：中文分了、英文不必分，那条变体就该留着，
      * 英文那份跟着写一样的字属于正常。
@@ -242,6 +242,39 @@ public class LangCoverageTest {
                 }
             }
             assertEquals(lang + " 的 gui 键数变了；删段或加段都该是显式的决定", 91, base);
+        }
+    }
+
+    /**
+     * 键的总数与变体数一起钉住：**287 键 = 225 兜底 + 62 {@code .sp}`**，{@code .mp} 一条不剩。
+     *
+     * <p>**两条文案各只回答一件事**：`edit.list_empty` 是"列表是空的"、`edit.unchanged` 是"列表里
+     * 没有这首"。不要合成一句，也不要加 `edit.now`——它要报的是发送前本地算的数，与紧随其后的
+     * 列表回显必然自相矛盾。
+     *
+     * <p>**曲库那三条只谈"服务端曲库"**：`admin.usage_store` / `admin.usage_store_unlimited` /
+     * `upload.store_full`，不要与每人配额（`upload.quota_*`）混用。
+     *
+     * <p>为什么钉总数：{@link #keySetsMatchAcrossLanguages} 只保证"中英一致"——两边一起删掉
+     * 一段也是绿的，而那就是玩家看到的一整片裸键。变体数单独钉，是因为 {@code .sp} 的取舍
+     * 有明确口径（只在"确实要说另一句"时才写），数量突然变了说明有人按感觉加/删了。
+     */
+    @Test
+    public void keyCountsStayWhatTheScreensUse() throws IOException {
+        for (String lang : LANGS) {
+            Map<String, String> entries = read(lang);
+            int sp = 0;
+            int mp = 0;
+            for (String key : entries.keySet()) {
+                if (key.endsWith(SP)) {
+                    sp++;
+                } else if (key.endsWith(MP)) {
+                    mp++;
+                }
+            }
+            assertEquals(lang + " 的总键数变了", 287, entries.size());
+            assertEquals(lang + " 的 .sp 条数变了", 62, sp);
+            assertEquals(lang + " 出现了 .mp 变体（4.4.8 起并回兜底键）", 0, mp);
         }
     }
 }

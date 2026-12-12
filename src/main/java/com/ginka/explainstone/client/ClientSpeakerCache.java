@@ -52,8 +52,17 @@ public final class ClientSpeakerCache {
         public final boolean playing;
         public final long elapsedMs;
         public final long durationMs;
-        /** 当前曲目在 {@link #tracks} 里的序号（服务端给，已夹在有效范围）。 */
+        /** 当前曲目在 {@link #tracks} 里的序号（已按本地这份名单夹过，给界面与引擎直接用）。 */
         public final int current;
+        /**
+         * 服务端给的**原始**序号，不夹。
+         *
+         * <p>为什么要留原文：快照先于名单到达是常态（进世界 / 换维度时先收状态、再按版本号拉名单），
+         * 那一刻本地名单是空的，若把 {@code current} 夹成 0 并就此存下，名单到齐后
+         * {@link #withTracks} 用这个 0 重算，就永远得到第 1 首——表现是"进服听到的不是大家在听的那首"，
+         * 而且 5 秒对账只校位置、不校曲目，纠正不了。
+         */
+        private final int rawCurrent;
         /** 音量 / 可听范围 / 播放模式也以快照为准：多人下各端的 TE 副本可能不同步。 */
         public final int volume;
         public final int audibleRange;
@@ -86,8 +95,8 @@ public final class ClientSpeakerCache {
             this.audibleRange = audibleRange;
             this.mode = mode == null ? PlayMode.SEQUENCE : mode;
             List<String> safe = tracks == null ? Collections.<String>emptyList() : tracks;
-            this.current = safe.isEmpty()
-                ? 0 : Math.max(0, Math.min(current, safe.size() - 1));
+            this.rawCurrent = Math.max(0, current);
+            this.current = clampCurrent(rawCurrent, safe.size());
             // **拷一份**，不是引用：名单缓存里那张表在重拉 / 换版本时会先清空再逐批填回来，
             // 直接引用的话，界面与引擎会看到"名单突然空了"（状态行显示「正在播放：—」），
             // 引擎还会当成"没有可播曲目"把声源拆掉——听感就是卡一下再恢复。
@@ -166,13 +175,18 @@ public final class ClientSpeakerCache {
             this.audibleRange = base.audibleRange;
             this.mode = base.mode;
             this.tracks = Collections.unmodifiableList(new ArrayList<String>(safe));
-            this.current = safe.isEmpty()
-                ? 0 : Math.max(0, Math.min(base.current, safe.size() - 1));
+            this.rawCurrent = base.rawCurrent;
+            this.current = clampCurrent(rawCurrent, safe.size());
             this.operator = base.operator;
             this.receivedAtTick = base.receivedAtTick;
             this.packetAgeTicks = base.packetAgeTicks;
             this.startDelayMs = base.startDelayMs;
             this.receivedAtWallClock = base.receivedAtWallClock;
+        }
+
+        /** 把原始下标夹进这份名单；空表返回 0（调用方据此显示"—"）。 */
+        private static int clampCurrent(int raw, int size) {
+            return size <= 0 ? 0 : Math.min(Math.max(0, raw), size - 1);
         }
     }
 
@@ -238,16 +252,16 @@ public final class ClientSpeakerCache {
      * {@code ConcurrentHashMap} 不是为跨线程写，而是为：主线程每帧读、tick 里淘汰，不想到处加锁。
      */
     public static void accept(PacketSpeakerState message) {
-        BlockPos key = message.getPos().toImmutable();
+        BlockPos key = message.pos().toImmutable();
         long now = Minecraft.getMinecraft().world == null
             ? 0L
             : Minecraft.getMinecraft().world.getTotalWorldTime();
-        CACHE.put(key, new Snapshot(message.getState(), message.isPlaying(),
-            message.getElapsedMs(), message.getDurationMs(), message.getCurrent(),
-            message.getVolume(), message.getAudibleRange(), PlayMode.byOrdinal(message.getMode()),
-            namesFor(key), now, message.getServerTick(),
-            message.getAnchorTick(), message.getOperator()));
-        requestListIfStale(key, message.getListVersion());
+        CACHE.put(key, new Snapshot(message.state(), message.isPlaying(),
+            message.elapsedMs(), message.durationMs(), message.currentIndex(),
+            message.volume(), message.audibleRange(), PlayMode.byOrdinal(message.mode()),
+            namesFor(key), now, message.serverTick(),
+            message.anchorTick(), message.operator()));
+        requestListIfStale(key, message.listVersion());
         evictIfNeeded();
     }
 
@@ -258,10 +272,10 @@ public final class ClientSpeakerCache {
      * 就把这份作废、清空重来，并立刻重拉一次——否则会一直停在"半个名单"。
      */
     public static void acceptList(PacketSpeakerList message) {
-        if (message == null || message.getPos() == null) {
+        if (message == null || message.pos() == null) {
             return;
         }
-        BlockPos key = message.getPos().toImmutable();
+        BlockPos key = message.pos().toImmutable();
         TrackList list = LISTS.get(key);
         if (list == null || list.version != message.version()) {
             // 换版本时把上一份"能用的名单"带过来：新版本正在分批到达，这期间对外仍是旧名字。

@@ -12,7 +12,7 @@ package com.ginka.explainstone.media;
  * 零依赖，两端共用同一份结论——否则两边判得不一样，过滤就白做了。
  *
  * <p>{@link #UNKNOWN} 只用于"认不出/读不全"，**不是**一种可播的编码：解码层见到它应当报 UNSUPPORTED，
- * 目录侧见到它按"老样子"处理（不隐藏，与 3.0.x 之前一致）。
+ * 目录侧见到它照旧显示、不隐藏。
  */
 public enum Codec {
 

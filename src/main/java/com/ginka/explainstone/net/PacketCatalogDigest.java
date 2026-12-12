@@ -3,7 +3,6 @@ package com.ginka.explainstone.net;
 import java.util.Collections;
 import java.util.List;
 
-import com.ginka.explainstone.client.ClientCatalog;
 import com.ginka.explainstone.media.CatalogBatch;
 import com.ginka.explainstone.media.CatalogFilter;
 import com.ginka.explainstone.media.Capability;
@@ -14,12 +13,9 @@ import com.ginka.explainstone.server.CatalogStore;
 import com.ginka.explainstone.util.Log;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 服务端 → 客户端：音频文件列表（id 5）。一个包干三件事，靠 {@link #total} 的取值区分。
@@ -34,9 +30,9 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
  * <p><b>为什么广播不直接推全量</b>：十几个玩家各推一份几百条的列表，等于每次补歌都发几百 KB；
  * 而真正落后的可能只有一个客户端。所以广播只发一个版本号，落后的自己带着 `knownVersion` 来问。
  *
- * <p><b>为什么分批</b>：1.12.2 单包上限 32767 字节。条目平均 ~60 字节，580 首就会超——真超了不会报错，
- * 而是被拆包丢掉，表现是"客户端列表缺了一截"，最难查。所以按 24KB 预算主动切，客户端用
- * `offset == 已收条数` 拼回去。
+ * <p><b>为什么分批</b>：一包塞几百条会让一次广播变成几百 KB 的突发流量；而 1.12.2 的帧一旦
+ * 超过上限（2 MiB 量级）是**整帧丢弃**、不报错，表现是"客户端列表缺了一截"，最难查。
+ * 所以按 24KB 预算主动切，客户端用 `offset == 已收条数` 拼回去，丢了哪批就重来哪批。
  */
 public class PacketCatalogDigest implements IMessage {
 
@@ -45,7 +41,7 @@ public class PacketCatalogDigest implements IMessage {
     /** 有新版本（服务端广播）：客户端应发一次 `CatalogRequest`。 */
     public static final int ANNOUNCE = -2;
 
-    /** 单包载荷预算（字节），低于 32767 留足包头余量。 */
+    /** 单包载荷预算（字节）：按带宽与反序列化开销定，远低于帧上限。 */
     private static final int MAX_PAYLOAD = 24 * 1024;
     /** 单包条目数硬上限，防止有人构造超长包。 */
     private static final int MAX_ENTRIES_PER_PACKET = 512;
@@ -54,6 +50,8 @@ public class PacketCatalogDigest implements IMessage {
     private int total;
     private int offset;
     private List<TrackEntry> entries = Collections.emptyList();
+    /** 解析阶段判定为畸形的原因；null = 正常。畸形的批次整份丢弃，客户端按版本重新要一次。 */
+    private String malformed;
 
     public PacketCatalogDigest() {
     }
@@ -79,6 +77,11 @@ public class PacketCatalogDigest implements IMessage {
 
     public List<TrackEntry> entries() {
         return entries;
+    }
+
+    /** 畸形原因；{@code null} = 这份包正常。 */
+    public String malformed() {
+        return malformed;
     }
 
     // ------------------------------------------------------------------ 发送端
@@ -165,6 +168,12 @@ public class PacketCatalogDigest implements IMessage {
 
     @Override
     public void fromBytes(ByteBuf buffer) {
+        // 包头 16 字节。读不满就别往下走（抛在 Netty 线程上 = 断线），退化成"来要一次"
+        if (buffer.readableBytes() < 16) {
+            malformed = "包头不足（" + buffer.readableBytes() + " 字节）";
+            total = ANNOUNCE;
+            return;
+        }
         version = buffer.readInt();
         total = buffer.readInt();
         offset = Math.max(0, buffer.readInt());
@@ -174,26 +183,53 @@ public class PacketCatalogDigest implements IMessage {
             // 只有"声称有条目却一个都没给"才是畸形包，退化成"来要一次"。
             entries = Collections.emptyList();
             if (total > 0) {
+                malformed = "声称有 " + total + " 条却一条没给";
                 total = ANNOUNCE;
             }
             return;
         }
         if (count > MAX_ENTRIES_PER_PACKET) {
+            malformed = "条数 " + count;
+            entries = Collections.emptyList();
+            total = ANNOUNCE;
+            return;
+        }
+        // offset / count 必须落在 total 里：否则拼出来的目录永远对不上（后面每一批都会错位），
+        // 而且客户端会一直"差几首"地重问
+        if (total >= 0 && (offset > total || count > total - offset)) {
+            malformed = "offset " + offset + " / count " + count + " 超出 total " + total;
             entries = Collections.emptyList();
             total = ANNOUNCE;
             return;
         }
         List<TrackEntry> read = new java.util.ArrayList<TrackEntry>(count);
         for (int i = 0; i < count; i++) {
-            TrackId id = TrackId.parseOrNull(ByteBufUtils.readUTF8String(buffer));
-            String name = ByteBufUtils.readUTF8String(buffer);
-            long size = buffer.readLong();
-            // 时长：服务端不解码，上传方补报之前恒为 0（之后会把它写进索引）
-            long durationMs = buffer.readLong();
-            // 末尾的可选字节：读不到按 Vorbis（早期曲目都是 Vorbis）
-            Codec codec = buffer.isReadable(1) ? codecOf(buffer.readByte()) : Codec.VORBIS;
+            TrackId id;
+            String name;
+            long size;
+            long durationMs;
+            Codec codec;
+            try {
+                id = TrackId.parseOrNull(ByteBufUtils.readUTF8String(buffer));
+                name = ByteBufUtils.readUTF8String(buffer);
+                size = buffer.readLong();
+                // 时长：服务端不解码，上传方补报之前恒为 0（之后会把它写进索引）
+                durationMs = buffer.readLong();
+                // 这个字节是必需的：读不到就是畸形包
+                if (!buffer.isReadable(1)) {
+                    throw new IndexOutOfBoundsException("codec 字段缺失");
+                }
+                codec = codecOf(buffer.readByte());
+            } catch (RuntimeException e) {
+                // 半条读到底比"整批作废"更危险：一条残缺就让后面全部错位
+                malformed = "第 " + i + " 条读不全";
+                entries = Collections.emptyList();
+                total = ANNOUNCE;
+                return;
+            }
             if (id == null || name == null || name.isEmpty() || size < 0L || durationMs < 0L) {
                 // 任何一条不合法就整批作废：半个列表比没列表更难查（与 CatalogAssembler 同一条原则）
+                malformed = "第 " + i + " 条不合法";
                 entries = Collections.emptyList();
                 total = ANNOUNCE;
                 return;
@@ -215,21 +251,6 @@ public class PacketCatalogDigest implements IMessage {
             buffer.writeLong(entry.sizeBytes());
             buffer.writeLong(entry.durationMs());
             buffer.writeByte(entry.codec().ordinal());
-        }
-    }
-
-    public static class Handler implements IMessageHandler<PacketCatalogDigest, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketCatalogDigest message, MessageContext context) {
-            // 落到客户端主线程再写缓存/触发重扫：接受方要碰引擎与日志
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    ClientCatalog.accept(message);
-                }
-            });
-            return null;
         }
     }
 }

@@ -1,7 +1,7 @@
 package com.ginka.explainstone.media;
 
 /**
- * 一条曲目的**来源记录**：谁上传的、什么时候（b3）。
+ * 一条曲目的**来源记录**：谁上传的、什么时候。
  *
  * <p>为什么需要它：配额按人算（每人 200MB / 50 首），"这个条目是谁的"必须跟着 {@code index.ndjson}
  * 一起过重启，否则重启后所有人又都"没上传过东西"，配额等于不存在。
@@ -47,9 +47,6 @@ public final class TrackOwner {
         return addedAt;
     }
 
-    public boolean isUploaded() {
-        return !uuid.isEmpty();
-    }
 
     /** 归属判定：只认 UUID——名字会改，UUID 不会。 */
     public boolean belongsTo(String playerUuid) {

@@ -29,6 +29,13 @@ public class ConfirmScreen extends GuiScreen {
     private static final int BTN_YES = 0;
     private static final int BTN_NO = 1;
 
+    /**
+     * 最小尺寸：两个按钮在窄窗口下是 90px（加起来 190），再窄就画到屏幕外；
+     * 高度低于 120 时标题会跑到负坐标。低于这个尺寸只画一句「窗口太小」。
+     */
+    private static final int MIN_W = 190;
+    private static final int MIN_H = 120;
+
     private final GuiScreen parent;
     private final String title;
     private final String message;
@@ -59,6 +66,10 @@ public class ConfirmScreen extends GuiScreen {
     @Override
     public void initGui() {
         buttonList.clear();
+        if (!fits()) {
+            // 太小：连按钮都不建。看不见却点得到，比"不显示"更像坏了
+            return;
+        }
         int buttonWidth = width < 260 ? 90 : 150;
         int gap = 10;
         int total = buttonWidth * 2 + gap;
@@ -70,6 +81,10 @@ public class ConfirmScreen extends GuiScreen {
             GuiText.format("gui.explainstone.upload.confirm.yes")));
         buttonList.add(new GuiButton(BTN_NO, left + buttonWidth + gap, y, buttonWidth, 20,
             GuiText.format("gui.explainstone.upload.confirm.no")));
+    }
+
+    private boolean fits() {
+        return width >= MIN_W && height >= MIN_H;
     }
 
     @Override
@@ -115,12 +130,17 @@ public class ConfirmScreen extends GuiScreen {
 
     /** 正文按当前宽度折行（缓存一帧，宽度不变就不重折）。 */
     private List<String> messageLines() {
-        return fontRenderer.listFormattedStringToWidth(message, width - 60);
+        return fontRenderer.listFormattedStringToWidth(message, Math.max(40, width - 60));
     }
 
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         drawDefaultBackground();
+        if (!fits()) {
+            drawCenteredString(fontRenderer, GuiText.format("gui.explainstone.window_too_small"),
+                width / 2, height / 2 - 4, 0xD0D0D0);
+            return;
+        }
         drawCenteredString(fontRenderer, title, width / 2, height / 2 - 60, 0xFF5555);
         List<String> lines = messageLines();
         int y = height / 2 - 44;

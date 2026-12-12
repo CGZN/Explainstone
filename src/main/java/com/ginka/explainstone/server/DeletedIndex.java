@@ -27,7 +27,7 @@ import com.google.gson.GsonBuilder;
  *   {"op":"add","id":"&lt;sha1&gt;","name":"x.ogg"}
  *   {"op":"del","id":"&lt;sha1&gt;"}
  * </pre>
- * 4.2.6 及以前是 `<sha1>\t<名字>` 一行一条的紧凑格式。改成 JSON 行是为了和另外两份用同一套
+ * 旧格式是 `<sha1>\t<名字>` 一行一条（4.2.6 及以前写下的文件仍要读）。用 JSON 行是为了和另外两份共用同一套
  * 解析与压缩（坏行规则、op 语义都一致），代价是每行多几十字节——账本上限 {@link
  * DeletedTracks#MAX_RECORDS} 条，总共差几十 KB，可以接受。
  *

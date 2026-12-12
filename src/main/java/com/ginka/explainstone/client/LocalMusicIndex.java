@@ -32,9 +32,9 @@ import com.ginka.explainstone.media.OggCodec;
  * <p>编码判定按「名字 + 体积 + 修改时间」缓存：同名文件被替换时这三项一定变，判定跟着更新；
  * 内容没变的文件不必每个扫描周期重开一次。
  *
- * <p><b>{@code rejected/} 也在这里扫</b>（4.4.11）：那一格是被投放口挪出来的失败品（格式不对、
- * 超单文件上限）与下架后剩下的实体。它们**不在** {@link #entries()} 里——自动上传与「全部上传」
- * 只看投放口那份快照；上传页多画一段，是为了让"我拖进去的歌不见了"有个看得见的下落。
+ * <p><b>{@code rejected/} 也在这里扫</b>：那一格是被投放口挪出来的失败品（格式不对、超单文件上限）
+ * 与下架后剩下的实体。它们**不在** {@link #entries()} 里——自动上传与「全部上传」只看投放口那份
+ * 快照；上传页多画一段，是为了让"我拖进去的歌不见了"有个看得见的下落。
  */
 public final class LocalMusicIndex {
 
@@ -52,8 +52,7 @@ public final class LocalMusicIndex {
     private static volatile List<LocalFile> rejected = Collections.emptyList();
     /** 拒收区目录；{@code null} = 没有（多人服上本机不会有这一格）。 */
     private static volatile File rejectDir;
-    /** 最近一次扫描完成的墙上时间；界面据此判断"快照换过没有"。 */
-    private static volatile long scannedAtMs;
+
 
     private static final ExecutorService SCANNER =
         Executors.newSingleThreadExecutor(new ThreadFactory() {
@@ -104,10 +103,6 @@ public final class LocalMusicIndex {
     }
 
     /** 最近一次扫描完成的时间（毫秒）；{@code 0} = 还没扫过。 */
-    public static long scannedAtMs() {
-        return scannedAtMs;
-    }
-
     /** 排一次后台重扫（节流 + 合并：同一时刻最多一个任务在跑）。 */
     public static void requestRefresh() {
         long now = System.currentTimeMillis();
@@ -134,7 +129,6 @@ public final class LocalMusicIndex {
     private static void scanNow() {
         scanMusic();
         scanReject();
-        scannedAtMs = System.currentTimeMillis();
     }
 
     /** 投放口：逐份判编码（一次 8KB 页头读），按名字排序。 */

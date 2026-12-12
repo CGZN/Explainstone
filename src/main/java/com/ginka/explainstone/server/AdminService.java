@@ -6,7 +6,7 @@ import com.ginka.explainstone.logic.TrackRef;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.util.Log;
-import com.ginka.explainstone.util.MsgKey;
+import com.ginka.explainstone.util.MessageKey;
 
 import java.util.List;
 import java.util.Locale;
@@ -113,12 +113,25 @@ public final class AdminService {
         DropStore.Usage rejected = DropStore.rejectUsage();
         reply(sender, "msg.explainstone.admin.usage_rejected",
             rejected.files, rejected.mib(), rejected.limitMib(), rejected.freeMib());
+        // 曲库（store/）单独一行：它是唯一"删了就下架"的地方，不到爆盘没人会想起它
+        long storeLimit = DropLimit.storeBytes();
+        int tracks = CatalogStore.trackCount();
+        long storeUsed = CatalogStore.storeBytes();
+        if (storeLimit > 0L) {
+            reply(sender, "msg.explainstone.admin.usage_store",
+                Integer.valueOf(tracks), mib(storeUsed), mib(storeLimit));
+        } else {
+            reply(sender, "msg.explainstone.admin.usage_store_unlimited",
+                Integer.valueOf(tracks), mib(storeUsed));
+        }
         // **只读查询不进审计**：这条对全部玩家开放，一个人来回查十次就是十行 `admin …`，
         // 会把真正的"谁删了什么"埋掉。留 debug 一行，排障时能对上，平时看不见。
         Log.debug("admin usage actor=" + actor + " files=" + usage.files
             + " bytes=" + usage.bytes + " limit=" + usage.limitBytes
             + " reject-files=" + rejected.files + " reject-bytes=" + rejected.bytes
-            + " reject-limit=" + rejected.limitBytes);
+            + " reject-limit=" + rejected.limitBytes
+            + " store-tracks=" + tracks + " store-bytes=" + storeUsed
+            + " store-limit=" + (storeLimit == 0L ? "unlimited" : storeLimit));
     }
 
     /**
@@ -295,6 +308,6 @@ public final class AdminService {
         if (sender == null) {
             return;
         }
-        sender.sendMessage(new TextComponentTranslation(MsgKey.of(sender, key), args));
+        sender.sendMessage(new TextComponentTranslation(MessageKey.of(sender, key), args));
     }
 }

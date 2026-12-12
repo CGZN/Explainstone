@@ -23,6 +23,9 @@ runs/
 PLAN.md
 R5-UI-存档.txt
 
+# 运行时日志（含 .log.gz 轮转包）
+logs/
+
 # 系统垃圾
 .DS_Store
 Thumbs.db

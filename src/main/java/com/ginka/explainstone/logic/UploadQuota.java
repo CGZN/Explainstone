@@ -44,4 +44,38 @@ public final class UploadQuota {
         }
         return Verdict.FITS;
     }
+
+    /**
+     * 队里哪些还排得下：**按顺序贪心**，放得下的留下（并把用量记进去），放不下的跳过。
+     *
+     * <p>为什么不能"放到第一首放不下就截断"：跳过之后用量不涨，后面**更小的那首**可能还放得下。
+     * 截断会让一首大文件把后面全部挤掉，玩家看到的是"点了十首只传了两首"，而配额其实还剩不少。
+     *
+     * <p>调用方（{@code Uploader.pruneQueue}）拿这个结果决定摘哪些，并在摘的时候各记一行日志——
+     * 一次配额失败变成 N 次拒收之前，先把它们从队里去掉。
+     *
+     * @param sizes     队列里各首的字节数，按队列顺序
+     * @param heldBytes 已经占用的字节（含正在传的那一首）
+     * @param heldTracks 已经占用的首数（含正在传的那一首）
+     * @return 可留下者的下标，升序；其余的下标都该摘掉。空队列返回空数组
+     */
+    public static int[] keepable(long[] sizes, long heldBytes, int heldTracks) {
+        if (sizes == null || sizes.length == 0) {
+            return new int[0];
+        }
+        int[] keep = new int[sizes.length];
+        int kept = 0;
+        long bytes = heldBytes;
+        int tracks = heldTracks;
+        for (int i = 0; i < sizes.length; i++) {
+            long size = Math.max(0L, sizes[i]);
+            if (admit(bytes, tracks, size) != Verdict.FITS) {
+                continue;
+            }
+            keep[kept++] = i;
+            bytes += size;
+            tracks++;
+        }
+        return java.util.Arrays.copyOf(keep, kept);
+    }
 }

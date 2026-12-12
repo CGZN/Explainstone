@@ -1,12 +1,8 @@
 package com.ginka.explainstone.net;
 
-import com.ginka.explainstone.server.DeletedSync;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 客户端 → 服务端：**把删除账本再给我一份**（id 28）。
@@ -20,9 +16,8 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
  * <p>**请求本身不阻塞界面**：发送在客户端自己的单线程后台里做（{@code DeletedMirror.request}），
  * 主线程只记一个节流时间戳。
  *
- * <p><b>只在服务端说会这个包时才发</b>：老服务端的判别器表里没有 id 28，发过去不是丢包，
- * 是 FML 的 {@code rejectHandshake}（直接掉线）。判断依据是握手包的能力位，见
- * {@link Protocol#FEATURE_DELETED_LIST}。
+ * <p><b>不必问"对端会不会这个包"</b>：能连上的对端一定是 5.0.0 及以上（FML 的门槛），
+ * 它的判别器表里必有 28（决策 BZ）。
  */
 public class PacketDeletedRequest implements IMessage {
 
@@ -37,21 +32,5 @@ public class PacketDeletedRequest implements IMessage {
     @Override
     public void toBytes(ByteBuf buffer) {
         // 没有字段
-    }
-
-    public static class Handler implements IMessageHandler<PacketDeletedRequest, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketDeletedRequest message, MessageContext context) {
-            final EntityPlayerMP player = context.getServerHandler().player;
-            // 回主线程：要读 CatalogStore 的账本（它会 ensureLoaded，可能碰磁盘）
-            player.getServerWorld().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    DeletedSync.answer(player);
-                }
-            });
-            return null;
-        }
     }
 }

@@ -40,7 +40,7 @@ public final class ClientSetup {
      */
     public static File musicDir;
     /**
-     * 从别的服取回来的曲库：config/explainstone/cache/{@code <sha1>.ogg}（b2）。
+     * 从别的服取回来的曲库：config/explainstone/cache/{@code <sha1>.ogg}。
      *
      * <p>为什么不再下进 {@code music/}：那里是"玩家自己的歌"，混进别人服里下发的东西之后
      * 就分不清哪些是本地曲源、哪些是缓存，`/es reload` 与上传源也会互相污染。
@@ -62,6 +62,8 @@ public final class ClientSetup {
     }
 
     public static void init(File configDir) {
+        // S→C 的落点表：必须在收到任何包之前登记好（init 早于进世界）
+        ClientPackets.register();
         File modDir = new File(configDir, Explainstone.MODID);
         musicDir = new File(modDir, Explainstone.MUSIC_DIR);
         if (!musicDir.exists() && !musicDir.mkdirs()) {
@@ -82,8 +84,7 @@ public final class ClientSetup {
         // 界面列表的数据源（扫目录，不再生成资源包）；缓存目录给它，用来按 id 找已下载的文件
         TrackLibrary.setMusicDir(musicDir);
         TrackLibrary.setCacheDir(cacheDir);
-        // 内容实体库：单人存档里服务端与客户端共用同一个 config，这里的 store/ 就是服务端那份
-        // （客户端只读）。多人下本机也可能有它（同一实例玩过单人），能命中的话省一次下载
+        // 内容实体库：单人里就是服务端那份（共用一个 config，客户端只读）；多人下命中能省一次下载
         TrackLibrary.setStoreDir(new File(modDir, Explainstone.STORE_DIR));
         // 本机目录索引（上传界面 / 自动上传共用的后台扫描）
         LocalMusicIndex.setDir(musicDir);
@@ -161,7 +162,7 @@ public final class ClientSetup {
                 // 先同步服务端列表（可能触发重扫），再让引擎按最新列表建源
                 ClientCatalog.tick(Minecraft.getMinecraft());
                 SpeakerPlayback.tick();
-                // 上传任务：换世界/断线时作废，其余时候推进分片（b3）
+                // 上传任务：换世界/断线时作废，其余时候推进分片
                 if (Minecraft.getMinecraft().world == null || Minecraft.getMinecraft().player == null) {
                     Uploader.reset();
                     // 删除账本只属于**当前这台服务器**：换服/回主菜单即作废（A 服删过不代表 B 服删过）

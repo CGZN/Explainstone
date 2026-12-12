@@ -276,7 +276,7 @@ public final class DropStore {
                 continue;
             }
             String name = file.getName();
-            if (name.toLowerCase(Locale.ROOT).endsWith(CatalogStore.COPY_SUFFIX)) {
+            if (name.toLowerCase(Locale.ROOT).endsWith(StoreFiles.COPY_SUFFIX)) {
                 continue;
             }
             String reason;

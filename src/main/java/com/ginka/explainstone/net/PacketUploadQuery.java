@@ -1,17 +1,13 @@
 package com.ginka.explainstone.net;
 
 import com.ginka.explainstone.media.TrackId;
-import com.ginka.explainstone.server.UploadStore;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
- * 客户端 → 服务端：**"我要传这份内容，收不收？"**（id 9，b3 上传的第一步）。
+ * 客户端 → 服务端：**"我要传这份内容，收不收？"**（id 9，上传的第一步）。
  *
  * <p>为什么先问一句再传：一首 32MB 的歌传一遍要十几秒。服务端这边可能因为"已经有了"
  * "名字被占了""你配额满了"根本不会收——不问就传，等于让玩家白等半分钟再被告知失败。
@@ -28,9 +24,7 @@ public class PacketUploadQuery implements IMessage {
     /**
      * 客户端已经问过玩家"这首服务端删过，还传吗"，玩家说"传"。
      *
-     * <p><b>追加字段</b>：老客户端的包里没有它，读不到就按 {@code false} 处理——
-     * 正是想要的保守默认（宁可多问一次，也不悄悄复活被删的歌）。反过来，新客户端发给
-     * 老服务端时多一个字节在包尾，老服务端的 {@code fromBytes} 读完三个字段就结束，不受影响。
+     * <p>必需字段：没有"老客户端没这一个字节"的兜底。
      */
     private boolean confirmed;
     /**
@@ -42,14 +36,13 @@ public class PacketUploadQuery implements IMessage {
      * 当成 B 的：{@code DONE} 把 B 记成"传成功"（一片都没发），{@code NAME_TAKEN} / {@code TOO_LARGE}
      * 直接把 B 判死并显示 A 的理由。服务端会话是按玩家开的、超时 30 秒，迟到回执在结构上是常态。
      *
-     * <p><b>0 的含义</b>：不认这个字段的对端。老客户端发的包没有它 → 0；新客户端发不出 0（从 1 起）。
-     * 客户端见到 0 就退回旧行为（只认当前任务）——跨版本互通时宁可偶发错配，也不能把老服务端的
-     * 所有回执全丢掉。
-     *
-     * <p><b>追加字段</b>，与 {@link #confirmed} 同一套：老服务端读完 {@code totalBytes} /
-     * {@code confirmed} 就结束，包尾多 4 个字节不影响它。
+     * <p><b>取值从 1 起</b>，0 表示"还没分配"。它是**必需字段**：同代内两端都读得出；缺它或读不满
+     * 就是畸形包，{@code fromBytes} 整份丢弃（不猜、不补默认值），由客户端超时后重问——
+     * 补一个默认值反而会让迟到回执错配到下一首上。
      */
     private int token;
+    /** 解析阶段判定为畸形的原因；null = 正常。 */
+    private String malformed;
 
     public PacketUploadQuery() {
     }
@@ -98,16 +91,35 @@ public class PacketUploadQuery implements IMessage {
         return token;
     }
 
+    /** 畸形原因；{@code null} = 正常。畸形包由服务端入口丢掉并记一行 WARN。 */
+    public String malformed() {
+        return malformed;
+    }
+
     @Override
     public void fromBytes(ByteBuf buffer) {
-        id = ByteBufUtils.readUTF8String(buffer);
-        name = ByteBufUtils.readUTF8String(buffer);
-        totalBytes = buffer.readLong();
-        // 追加字段：老客户端的请求没有它，读不到就当"没确认"
-        confirmed = buffer.isReadable(1) && buffer.readBoolean();
-        // 再一个追加字段：**读不满 4 字节就当 0**（老的 confirmed 之后就没有了）。只读一部分
-        // 长整型会让整个包解析失败——那比"没有关联标识"严重得多
-        token = buffer.isReadable(4) ? buffer.readInt() : 0;
+        // 全部字段都是必需的：读不全就整包拒收（在 Netty 线程上抛异常 = 让玩家断线）。
+        // 整段放在一个 try 里：两个字符串是变长的，先读掉它们之后剩下多少字节算不准
+        try {
+            id = ByteBufUtils.readUTF8String(buffer);
+            name = ByteBufUtils.readUTF8String(buffer);
+            if (!buffer.isReadable(8)) {
+                throw new IndexOutOfBoundsException("totalBytes 字段缺失");
+            }
+            totalBytes = buffer.readLong();
+            // confirmed 与 token 都是必需字段：读不全就整包拒收——兜底只会把畸形包读成
+            // "没确认、无关联"
+            if (!buffer.isReadable(1)) {
+                throw new IndexOutOfBoundsException("confirmed 字段缺失");
+            }
+            confirmed = buffer.readBoolean();
+            if (!buffer.isReadable(4)) {
+                throw new IndexOutOfBoundsException("token 字段缺失");
+            }
+            token = buffer.readInt();
+        } catch (RuntimeException e) {
+            malformed = "询问读不全（" + buffer.readableBytes() + " 字节余量）";
+        }
     }
 
     @Override
@@ -117,21 +129,5 @@ public class PacketUploadQuery implements IMessage {
         buffer.writeLong(totalBytes);
         buffer.writeBoolean(confirmed);
         buffer.writeInt(token);
-    }
-
-    public static class Handler implements IMessageHandler<PacketUploadQuery, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketUploadQuery message, MessageContext context) {
-            final EntityPlayerMP player = context.getServerHandler().player;
-            // 会话表不是线程安全的，而且这里要查索引/建临时文件——一律回主线程
-            player.getServerWorld().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    UploadStore.onQuery(player, message);
-                }
-            });
-            return null;
-        }
     }
 }

@@ -7,10 +7,9 @@ import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 import com.ginka.explainstone.tile.SpeakerTileEntity;
+
 
 /**
  * 客户端 → 服务端：**这块方块现在到底播到哪**（5 秒对账，id 20）。
@@ -35,6 +34,8 @@ public class PacketSyncRequest implements IMessage {
     private long pos;
     private int seq;
     private long clientPosMs;
+    /** 解析阶段判定为畸形（null = 正常）。畸形包由服务端入口丢掉，不补发。 */
+    private String malformed;
 
     public PacketSyncRequest() {
     }
@@ -45,20 +46,30 @@ public class PacketSyncRequest implements IMessage {
         this.clientPosMs = clientPosMs;
     }
 
-    public BlockPos getPos() {
+    public BlockPos pos() {
         return BlockPos.fromLong(pos);
     }
 
-    public int getSeq() {
+    public int seq() {
         return seq;
     }
 
-    public long getClientPosMs() {
+    public long clientPosMs() {
         return clientPosMs;
+    }
+
+    public String malformed() {
+        return malformed;
     }
 
     @Override
     public void fromBytes(ByteBuf buffer) {
+        // pos(8) + seq(4) + clientPosMs(8) = 20。读不满就别往 Netty 线程上抛
+        // （抛在那里 = 整条连接断掉，而这条包每 5 秒就有一条，断了就再也回不来）
+        if (buffer.readableBytes() < 20) {
+            malformed = "字段不足（" + buffer.readableBytes() + " 字节）";
+            return;
+        }
         pos = buffer.readLong();
         seq = buffer.readInt();
         clientPosMs = buffer.readLong();
@@ -71,40 +82,30 @@ public class PacketSyncRequest implements IMessage {
         buffer.writeLong(clientPosMs);
     }
 
-    public static class Handler implements IMessageHandler<PacketSyncRequest, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketSyncRequest message, MessageContext context) {
-            final EntityPlayerMP player = context.getServerHandler().player;
-            // 读方块实体必须在服务端主线程：Netty 线程里读 world 会读到半截状态
-            player.getServerWorld().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    handle(player, message);
-                }
-            });
-            return null;
+    /**
+     * 入口（{@code server.ServerPackets} 已切到服务端主线程后调用）。
+     *
+     * <p>三处"静默丢弃"都是刻意的：方块没加载、超距、不是讲解石——对账失败不该变成一条聊天提示，
+     * 客户端 5 秒后会自己再问一次。
+     */
+    public static void apply(EntityPlayerMP player, PacketSyncRequest message) {
+        World world = player.getServerWorld();
+        BlockPos pos = message.pos();
+        if (!world.isBlockLoaded(pos)) {
+            return;
         }
-
-        private static void handle(EntityPlayerMP player, PacketSyncRequest message) {
-            World world = player.getServerWorld();
-            BlockPos pos = message.getPos();
-            if (!world.isBlockLoaded(pos)) {
-                return;
-            }
-            if (player.getDistanceSq(pos.getX() + 0.5D, pos.getY() + 0.5D, pos.getZ() + 0.5D)
-                > MAX_SYNC_DISTANCE_SQ) {
-                return; // 超出可听范围上限：静默丢弃，不回包（对账失败不该变成一条聊天提示）
-            }
-            TileEntity raw = world.getTileEntity(pos);
-            if (!(raw instanceof SpeakerTileEntity)) {
-                return;
-            }
-            SpeakerTileEntity speaker = (SpeakerTileEntity) raw;
-            long now = world.getTotalWorldTime();
-            ModNetwork.sendTo(player, new PacketSyncState(pos, message.getSeq(), speaker.state(),
-                speaker.elapsedMs(now), speaker.durationMs(), speaker.currentIndex(), now,
-                speaker.anchorTick(), message.getClientPosMs()));
+        if (player.getDistanceSq(pos.getX() + 0.5D, pos.getY() + 0.5D, pos.getZ() + 0.5D)
+            > MAX_SYNC_DISTANCE_SQ) {
+            return;
         }
+        TileEntity raw = world.getTileEntity(pos);
+        if (!(raw instanceof SpeakerTileEntity)) {
+            return;
+        }
+        SpeakerTileEntity speaker = (SpeakerTileEntity) raw;
+        long now = world.getTotalWorldTime();
+        ModNetwork.sendTo(player, new PacketSyncState(pos, message.seq(), speaker.state(),
+            speaker.elapsedMs(now), speaker.durationMs(), speaker.currentIndex(), now,
+            speaker.anchorTick(), message.clientPosMs()));
     }
 }

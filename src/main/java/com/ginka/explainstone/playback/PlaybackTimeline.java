@@ -109,6 +109,14 @@ public final class PlaybackTimeline {
         if (timeline.durationMs > 0L && timeline.baseElapsedMs > timeline.durationMs) {
             timeline.baseElapsedMs = 0L;
         }
+        // **"在播但没有锚点"是坏数据**（正常写盘时 PLAYING 至少写 1）。放行的话
+        // {@code elapsedAt} 会拿"当前世界时间 − 0"去算，得到一个必然超过时长的值，
+        // 于是一进世界就判曲末、立刻换下一首——比"当作停止"糟得多。这里按类注释说的
+        // "坏数据一律当跳过"处理：降级成 STOPPED，由玩家重新点一次播放。
+        if (timeline.state == PlaybackState.PLAYING && timeline.anchorTick <= NO_ANCHOR) {
+            timeline.state = PlaybackState.STOPPED;
+            timeline.baseElapsedMs = 0L;
+        }
         return timeline;
     }
 
@@ -200,7 +208,7 @@ public final class PlaybackTimeline {
      * 停止：进度归零。
      *
      * <p>**不改 {@code currentIndex}**——"回到第一首"是服务端 STOP 动作的职责（5.5 的表），
-     * 状态机只负责"不再播、没有进度"。两件事混在一起，就会出现 0.7.x 那种"点停止跳回第一首，
+     * 状态机只负责"不再播、没有进度"。两件事混在一起，就会出现"点停止跳回第一首，
      * 但列表位置还在第三首"的错位。
      */
     public void stop() {

@@ -3,6 +3,7 @@ package com.ginka.explainstone.client.gui;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.ginka.explainstone.block.SpeakerBlock;
 import com.ginka.explainstone.client.ClientCatalog;
 import com.ginka.explainstone.client.ClientRefresh;
 import com.ginka.explainstone.client.ClientSpeakerCache;
@@ -12,6 +13,8 @@ import com.ginka.explainstone.speaker.PlayMode;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
 
+import net.minecraft.block.Block;
+import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiTextField;
@@ -22,7 +25,7 @@ import net.minecraftforge.fml.relauncher.SideOnly;
 /**
  * **主界面**：左边一列动作，右边服务端目录（勾选 = 草稿）。
  *
- * <p>三条规则撑起整页（0.12 起没变过）：
+ * <p>三条规则撑起整页：
  * <ol>
  *   <li>**列表只显示服务端目录里的曲目**（{@link ClientCatalog#names()}）。本机独有的文件不占这里的行，
  *       它们只在上传页里出现；</li>
@@ -85,9 +88,9 @@ public class SpeakerScreen extends GuiScreen {
     /**
      * 低于这个尺寸不再排版，只画一句「窗口太小」。
      *
-     * <p>左栏 9 个按钮格 + 3 条分隔线的下边界是 186（22 + 8×16 + 3×7 + 15），而底部还要钉两个
-     * 输入框（块高 26，上沿在 {@code height-32}）：222 高时 186 ≤ 190，刚好不叠。这与 1.1.7 起
-     * 一直的口径一致（U13 的硬约束：不放宽下限）。
+     * <p>左栏 8 个按钮格 + 3 条分隔线的下边界是 170（6 + 8×16 + 3×7 + 15，`SidebarTest` 钉着它），
+     * 而底部还要钉两个输入框（块高 26，上沿在 {@code height-32}）：222 高时 170 ≤ 190，余 20px。
+     * 这是 U13 的硬约束：不放宽下限。
      *
      * <p>标题竖排到最左边，左栏整体让出 {@link Layout#TITLE_W} 一列，所以宽度加这一列：
      * 190 + 12 = 202。**高度不变**——标题是竖着排的，多出来的那一列只吃宽度。
@@ -383,10 +386,7 @@ public class SpeakerScreen extends GuiScreen {
         // 目录未知时**不下"缺失"结论**：名字集合空着，勾选项会全部被标成
         // "已不在目录"——而真相是"列表还没到"。等服务端真的给出列表，下一次才判定
         selection.updateCatalog(names, catalogKnown);
-        int maxScroll = Math.max(0, selection.rows().size() - visibleRows());
-        if (scroll > maxScroll) {
-            scroll = maxScroll;
-        }
+        scroll = RowList.clampScroll(scroll, selection.rows().size(), visibleRows());
         // 目录变了，行尾状态跟着作废（新曲目可能刚下好/刚被删）。
         // 作废是 TrackLibrary 那边做的（后台），这里只把新名单排进去查一遍。
         TrackLibrary.requestPlayable(selection.rows());
@@ -562,10 +562,7 @@ public class SpeakerScreen extends GuiScreen {
 
     /** 三个勾选按钮点完：重排一次（缺失项状态会变）、刷新按钮置灰状态、回一句已选几首。 */
     private void selectionChanged() {
-        int maxScroll = Math.max(0, selection.rows().size() - visibleRows());
-        if (scroll > maxScroll) {
-            scroll = maxScroll;
-        }
+        scroll = RowList.clampScroll(scroll, selection.rows().size(), visibleRows());
         sendPlayButton.enabled = !selection.isEmpty();
         setStatus(GuiText.format("gui.explainstone.sidebar.selected",
             String.valueOf(selection.size())));
@@ -664,18 +661,20 @@ public class SpeakerScreen extends GuiScreen {
         if (mouseY < listTop() || mouseY >= listRowsBottom()) {
             return;
         }
-        int index = scroll + (mouseY - listTop()) / ROW_H;
         List<String> rows = selection.rows();
+        int index = RowList.indexAt(mouseY, listTop(), scroll, rows.size());
         if (index < 0 || index >= rows.size()) {
+            return;
+        }
+        // **等回执期间不接受任何勾选**：原来只拦「缺失项」那一下，普通勾选照改，可回执一到
+        // {@code applyCommitted} 会整份覆盖草稿——玩家那一下被静默丢掉，界面上还看不出为什么。
+        // 现在一律不算数、并且直说「还在等回执」，别让人以为是点漏了。
+        if (submitting) {
+            setStatus(GuiText.format("gui.explainstone.simple.submitting"));
             return;
         }
         String name = rows.get(index);
         if (selection.isMissing(name)) {
-            if (submitting) {
-                // 上一份还在等回执：这时再发一条，两份回执会互相覆盖。这一下不算数，行也别勾掉
-                setStatus(GuiText.format("gui.explainstone.simple.submitting"));
-                return;
-            }
             removeMissing(name);
             return;
         }
@@ -702,10 +701,7 @@ public class SpeakerScreen extends GuiScreen {
     private void removeMissing(String name) {
         selection.toggle(name);
         sendPlayButton.enabled = !selection.isEmpty();
-        int maxScroll = Math.max(0, selection.rows().size() - visibleRows());
-        if (scroll > maxScroll) {
-            scroll = maxScroll;
-        }
+        scroll = RowList.clampScroll(scroll, selection.rows().size(), visibleRows());
         send(PacketSpeakerAction.tracks(pos, selection.list()));
         submitting = true;
         submitPlays = false;
@@ -714,15 +710,23 @@ public class SpeakerScreen extends GuiScreen {
         setStatus(GuiText.format("gui.explainstone.simple.removing", name));
     }
 
+    /** 指针是否落在列表矩形里（滚轮用；与 {@link #mouseClicked} 同一套横纵范围）。 */
+    private boolean mouseOverRows() {
+        int mx = org.lwjgl.input.Mouse.getX() * width / Math.max(1, mc.displayWidth);
+        int my = height - org.lwjgl.input.Mouse.getY() * height / Math.max(1, mc.displayHeight) - 1;
+        return mx >= listLeft() && mx <= listLeft() + listWidth()
+            && my >= listTop() && my < listRowsBottom();
+    }
+
     @Override
     public void handleMouseInput() throws java.io.IOException {
         super.handleMouseInput();
         int wheel = org.lwjgl.input.Mouse.getEventDWheel();
-        if (wheel == 0) {
+        // 只在指针落在列表上时滚：左栏那一片也是按钮，停在那儿滚轮却把列表滚走像"页面自己在动"
+        if (wheel == 0 || !mouseOverRows()) {
             return;
         }
-        int maxScroll = Math.max(0, selection.rows().size() - visibleRows());
-        scroll = Math.max(0, Math.min(maxScroll, scroll + (wheel > 0 ? -1 : 1)));
+        scroll = RowList.wheel(scroll, wheel, selection.rows().size(), visibleRows());
     }
 
     @Override
@@ -952,9 +956,9 @@ public class SpeakerScreen extends GuiScreen {
      */
     private String blockTitle() {
         if (mc != null && mc.world != null) {
-            net.minecraft.block.state.IBlockState state = mc.world.getBlockState(pos);
-            net.minecraft.block.Block block = state.getBlock();
-            if (block instanceof com.ginka.explainstone.block.SpeakerBlock) {
+            IBlockState state = mc.world.getBlockState(pos);
+            Block block = state.getBlock();
+            if (block instanceof SpeakerBlock) {
                 String name = block.getLocalizedName();
                 if (name != null && !name.isEmpty()) {
                     return name;

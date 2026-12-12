@@ -46,10 +46,13 @@ public interface AudioTrack {
     void setPosition(double x, double y, double z);
 
     /**
-     * 已经走了多远（毫秒）——**含为了对齐而丢弃的部分**。
+     * **本流内**已经走了多远（毫秒），含为了对齐而丢弃的部分（{@code skipForward} 的那几块）。
      *
-     * <p>这是"听众在这首歌里的位置"，不是"这个源放了多少帧"。对账要拿它跟服务端比，
-     * 所以跳过的时长必须算进来，否则每跳一次就少报一段，服务端会一直认为本机落后。
+     * <p><b>它不含开流时 seek 掉的那一段</b>：那一段是"文件从 0 解到 startMs，扔掉"，不经过这一路
+     * 流的账。所以它不是"听众在这首歌里的位置"——要那个数请用 {@code group.elapsedMs}
+     * （{@code SourceGroup} / {@code SpeakerPlayback} 负责把起始偏移加回去）。
+     *
+     * <p>对账仍要用它：同一个源前后两次相减，跳过的那几块必须算进来，否则每跳一次少报一段。
      */
     long positionMs();
 

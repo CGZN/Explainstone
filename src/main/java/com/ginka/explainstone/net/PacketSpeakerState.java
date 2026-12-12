@@ -2,18 +2,11 @@ package com.ginka.explainstone.net;
 
 import io.netty.buffer.ByteBuf;
 
-import com.ginka.explainstone.client.ClientSpeakerCache;
 import com.ginka.explainstone.playback.PlaybackState;
-import com.ginka.explainstone.util.Log;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.text.TextComponentTranslation;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 服务端 → 客户端的**状态快照**。
@@ -32,13 +25,12 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
  * （见下）——多人下每个客户端都读自己那份 TE 副本时，音量可能各端不同。
  *
  * <p><b>列表不随快照走</b>（{@link PacketSpeakerList}）：快照每次状态变化都广播，
- * 而列表几乎不变；满编 256 首 × 128 字符能到 ~100 KB，跟着每一份快照重发既没有预算
- * （超过 32767 的包在 1.12.2 上就是"客户端列表缺一截"），也没必要。现在只带
+ * 而列表几乎不变；满编 256 首 × 128 字符能到 ~100 KB，跟着每一份快照（每次状态变化都广播）
+ * 重发既浪费带宽，也没必要。现在只带
  * {@code listVersion} + {@code trackCount}，客户端发现版本不同再单独拉。
  *
  * <p>{@code current}：没有它的话，客户端只能假设"播的是第一首"，于是第 2 首以后
  * `/es status` 显示的曲名、以及 Esc 恢复时选的曲目都会错（决策 AC 要求"连曲目名一起要"）。
- * "连曲目名一起要"）。
  *
  * <p>{@code serverTick}（**发包瞬间的服务端世界时间**）。
  * tick"相减，得到**这一包在路上花了多久**，再把起播点往前补这一段——否则客户端总是比服务端"晚出发"，
@@ -106,11 +98,11 @@ public class PacketSpeakerState implements IMessage {
         this.operator = operator == null ? "" : operator;
     }
 
-    public BlockPos getPos() {
+    public BlockPos pos() {
         return BlockPos.fromLong(pos);
     }
 
-    public PlaybackState getState() {
+    public PlaybackState state() {
         return PlaybackState.byOrdinal(state);
     }
 
@@ -118,63 +110,62 @@ public class PacketSpeakerState implements IMessage {
         return playing;
     }
 
-    public long getElapsedMs() {
+    public long elapsedMs() {
         return elapsedMs;
     }
 
-    public long getDurationMs() {
+    public long durationMs() {
         return durationMs;
     }
 
     /** 当前曲目序号（已按列表条数夹过，可以直接当下标用）。 */
-    public int getCurrent() {
+    public int currentIndex() {
         return trackCount <= 0 ? 0 : Math.max(0, Math.min(current, trackCount - 1));
     }
 
     /** 列表版本（见 {@link PacketSpeakerList}）；0 = 服务端还没给过版本。 */
-    public int getListVersion() {
+    public int listVersion() {
         return listVersion;
     }
 
-    /** 列表条数。曲目名本身不在这份包里，由客户端按版本去要。 */
-    public int getTrackCount() {
-        return trackCount;
-    }
 
-    public int getVolume() {
+    public int volume() {
         return volume;
     }
 
-    public int getAudibleRange() {
+    public int audibleRange() {
         return audibleRange;
     }
 
     /** 播放模式的 ordinal；越界由 {@code PlayMode.byOrdinal} 兜底成 SEQUENCE。 */
-    public byte getMode() {
+    public byte mode() {
         return mode;
     }
 
     /** 发包瞬间的服务端世界时间（tick）；0 = 没带。 */
-    public long getServerTick() {
+    public long serverTick() {
         return serverTick;
     }
 
     /** 服务端时间轴的锚点；0 = 没带（旧包，按"立刻起播"处理）。 */
-    public long getAnchorTick() {
+    public long anchorTick() {
         return anchorTick;
     }
 
     /** 最后一个操作者；空串 = 不知道（旧包 / 旧存档）。 */
-    public String getOperator() {
+    public String operator() {
         return operator == null ? "" : operator;
     }
 
     @Override
     public void fromBytes(ByteBuf buffer) {
         // pos(8) + state(1) + playing(1) + elapsed(8) + duration(8) + current/volume/range(12)
-        // + mode(1) + listVersion(4) + trackCount(4) = 47。读不满就别往下读，
-        // 否则抛在 Netty 线程上等于让玩家断线
-        if (buffer.readableBytes() < 47) {
+        // + mode(1) + listVersion(4) + trackCount(4) = 47，再加 serverTick(8) + anchorTick(8) = 63。
+        // operator 用 ByteBufUtils 的 **varint 长度前缀**（1–2 字节：它只允许 2 字节以内的 varint）
+        // + UTF-8 正文，空串也要占 1 字节，
+        // 所以最小合法长度是 **64**。别按 4 字节前缀算成 67——那会把"上一次操作者未知"的
+        // 正常快照整份丢掉。
+        if (buffer.readableBytes() < 64) {
             malformed = "字段不足（" + buffer.readableBytes() + " 字节）";
             return;
         }
@@ -196,22 +187,18 @@ public class PacketSpeakerState implements IMessage {
             trackCount = 0;
             return;
         }
-        serverTick = buffer.isReadable(8) ? buffer.readLong() : 0L;
-        anchorTick = buffer.isReadable(8) ? buffer.readLong() : 0L;
-        // 追加在最后：老包读到这儿没有字节，就当"不知道谁动的"
-        if (buffer.isReadable(1)) {
-            try {
-                operator = ByteBufUtils.readUTF8String(buffer);
-            } catch (RuntimeException e) {
-                // 操作者只是显示用的一个名字：读坏了不值得把整份健康快照丢掉，记成"不知道"
-                operator = "";
-            }
-        } else {
-            operator = "";
+        serverTick = buffer.readLong();
+        anchorTick = buffer.readLong();
+        try {
+            operator = ByteBufUtils.readUTF8String(buffer);
+        } catch (RuntimeException e) {
+            // 长度前缀坏了 = 这份包已经不可信：整份丢掉，等下一拍
+            malformed = "operator 读不出来";
+            return;
         }
     }
 
-    /** 解析阶段判定为畸形的原因；null = 正常。畸形包由 Handler 整份丢弃。 */
+    /** 解析阶段判定为畸形的原因；null = 正常。畸形包由客户端入口（ClientPackets）整份丢弃。 */
     public String malformed() {
         return malformed;
     }
@@ -223,7 +210,7 @@ public class PacketSpeakerState implements IMessage {
         buffer.writeBoolean(playing);
         buffer.writeLong(elapsedMs);
         buffer.writeLong(durationMs);
-        buffer.writeInt(getCurrent());
+        buffer.writeInt(currentIndex());
         buffer.writeInt(volume);
         buffer.writeInt(audibleRange);
         buffer.writeByte(mode);
@@ -231,35 +218,6 @@ public class PacketSpeakerState implements IMessage {
         buffer.writeInt(trackCount);
         buffer.writeLong(serverTick);
         buffer.writeLong(anchorTick);
-        ByteBufUtils.writeUTF8String(buffer, getOperator());
-    }
-
-    public static class Handler implements IMessageHandler<PacketSpeakerState, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketSpeakerState message, MessageContext context) {
-            // 回客户端主线程再写缓存：accept 要读 world 的 tick 当时间基准，
-            // 而这里是 Netty 线程（多人下不断有包进来，跨线程读 world 既不安全也会读到半截状态）
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    if (message.malformed() != null) {
-                        // **整份丢掉**，不写半个快照：列表空、其余字段仍然有值的那种快照会被
-                        // 当成"服务端说没有曲目"用下去，比没有快照难查得多。
-                        // 丢弃的代价只是继续等下一份——引擎本来就有"没快照先不出声"的等待期。
-                        Log.warn("丢弃一份畸形的方块状态快照："
-                            + message.malformed());
-                        EntityPlayer player = Minecraft.getMinecraft().player;
-                        if (player != null) {
-                            player.sendMessage(new TextComponentTranslation(
-                                "msg.explainstone.state.bad", message.malformed()));
-                        }
-                        return;
-                    }
-                    ClientSpeakerCache.accept(message);
-                }
-            });
-            return null;
-        }
+        ByteBufUtils.writeUTF8String(buffer, operator());
     }
 }

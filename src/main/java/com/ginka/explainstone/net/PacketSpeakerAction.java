@@ -9,10 +9,11 @@ import com.ginka.explainstone.logic.TrackListPayload;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.playback.PlaybackTimeline;
 import com.ginka.explainstone.server.CatalogStore;
+import com.ginka.explainstone.server.Permissions;
 import com.ginka.explainstone.speaker.PlayMode;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
 import com.ginka.explainstone.util.Log;
-import com.ginka.explainstone.util.MsgKey;
+import com.ginka.explainstone.util.MessageKey;
 
 import io.netty.buffer.ByteBuf;
 import net.minecraft.block.state.IBlockState;
@@ -23,8 +24,6 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.text.TextComponentTranslation;
 import net.minecraft.world.World;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 客户端 → 服务端：讲解石界面上的一次操作。
@@ -67,7 +66,7 @@ public class PacketSpeakerAction implements IMessage {
      * 服务端不解码（专用服不一定有 JOrbis），算不出播放长度。服务端拿到它就自己推进曲末（决策 N），
      * 不再听客户端说"该换歌了"。
      *
-     * <p>收到后先写进 {@code index.ndjson} 的 {@code durationMs}（b4：曲目属性、重启不丢），
+     * <p>收到后先写进 {@code index.ndjson} 的 {@code durationMs}（曲目属性、重启不丢），
      * 再由 {@code TimelineTicker} 分发给同一首曲目的每个方块——只写上报的那一个方块是不够的，
      * 其余方块永远不换歌。
      */
@@ -111,15 +110,19 @@ public class PacketSpeakerAction implements IMessage {
      */
     public static final byte REQUEST_LIST = 15;
     /**
-     * 「全局同步」顺带做的重扫 + 实体审计（U29，4.4.4）。
+     * 「全局同步」顺带做的重扫 + 实体审计（U29）。
      *
      * <p><b>为什么由客户端发</b>：单人存档里投放口 {@code music/} 与实体区 {@code store/} 就在这台机器上，
      * 玩家改完文件点一下同步（或敲 {@code /es reload}），期望的是"现在看到的与磁盘一致"。多人服上则不然——
      * 重扫要读目录、审计会把失效条目下架，那是**管理动作**，不该由一个界面按钮替别的玩家决定。
      *
-     * <p><b>所以只在集成服务端执行</b>：客户端按 {@code Minecraft.isSingleplayer()} 决定发不发，
-     * 服务端再按 {@code MinecraftServer.isDedicatedServer()} 判一次——包是客户端造的，不能只信他那侧。
+     * <p><b>所以只在集成服务端、且只让房主做</b>：客户端按 {@code Minecraft.isSingleplayer()} 决定发不发，
+     * 服务端再按 {@code MinecraftServer.isDedicatedServer()} 判一次——包是客户端造的，不能只信他那侧；
+     * 局域网访客一律拒（回一句 {@code admin.denied}，与 {@link #ADOPT_CACHE} 同口径）。
      * 专用服上收到就静默丢弃（只留一行 debug），那不是异常。
+
+     * <p><b>还有 10 秒节流</b>：入口只是界面上一个按钮加一条命令，没有节流的话，改过的客户端能把
+     * "每 tick 一次全盘扫描"挂到主线程上。被节流时静默丢弃（回话会让它立刻重试）。
      *
      * <p><b>与方块无关</b>：两个入口（界面按钮、{@code /es reload}）都可能离方块很远，
      * 所以它不参与"8 格内"与"归属"那套校验，见 {@link #handle} 开头那段分流。
@@ -128,19 +131,14 @@ public class PacketSpeakerAction implements IMessage {
      */
     public static final byte RESCAN = 16;
     /**
-     * 把本机 {@code cache/} 里曲库没有的内容收进 {@code store/}（U34，{@code /es adoptcache}）。
+     * 把本机 {@code cache/} 里曲库没有的内容收进 {@code store/}（{@code /es adoptcache}，U34）。
      *
-     * <p><b>为什么由客户端发</b>：{@code cache/} 是**玩家这台机器**上的目录，只有客户端知道它
-     * 在不在、里面有什么。而"收进曲库"要写服务端索引（{@link CatalogStore#adoptCache} 里那步
-     * {@code register}），那是服务端的账本——所以由客户端发起、服务端执行，与 {@link #RESCAN}
-     * 同一条分工。
-     *
-     * <p><b>只在集成服务端执行</b>：单人存档里两端共用同一个 {@code config/}，所以"本机缓存"与
-     * "服务端曲库"是同一个地方；专用服上玩家的 {@code cache/} 在玩家自己机器上，服务端碰不到，
-     * 收进来也毫无意义。服务端收到后除了判 {@code isDedicatedServer}，还判"是不是房主"——
-     * 局域网里的访客不该替房主改写曲库。
+     * <p><b>客户端发起、服务端执行</b>：{@code cache/} 在玩家这台机器上（只有客户端知道里面有什么），
+     * 而"收进曲库"要写服务端索引——与 {@link #RESCAN} 同一条分工。该不该在这一侧做，三道闸在
+     * {@link #adoptCacheServer} 里判。
      *
      * <p><b>与方块无关</b>：{@link #handle} 开头与 {@link #RESCAN} 一并分流，不参与"8 格内"与归属校验。
+     * <p><b>与 {@link #RESCAN} 共用同一个 10 秒节流</b>：两者都是整目录扫描，连着点只有第一次生效。
      */
     public static final byte ADOPT_CACHE = 17;
 
@@ -149,10 +147,10 @@ public class PacketSpeakerAction implements IMessage {
     /**
      * 名单文本的字节上限（UTF-8）。
      *
-     * <p>满编 256 首 × 128 个中文字符 ≈ 98 KB，这里留到 128 KB。用
-     * {@code ByteBufUtils.writeUTF8String}（**short** 长度前缀），超过 32767 字节直接把长度写坏：
-     * 客户端读到的条数是截断后的垃圾，表现是"勾了一堆、服务端说名单非法"甚至整包读失败。
-     * 现在两侧都用 int 前缀，并在这里做一次显式边界校验。
+     * <p>满编 256 首 × 128 个中文字符 ≈ 98 KB，这里留到 128 KB。**不用
+     * {@code ByteBufUtils.writeUTF8String}**：它的长度前缀是 ≤2 字节的 varint，**16383 字节**封顶，
+     * 超了直接抛 {@code IllegalArgumentException}（"too long for this encoding"）——收包侧表现为
+     * 整包读失败，玩家只看到"提交没反应"。两侧都用 int 前缀，并在这里做一次显式边界校验。
      */
     private static final int MAX_TEXT_BYTES = 128 * 1024;
     /**
@@ -163,6 +161,15 @@ public class PacketSpeakerAction implements IMessage {
      * 放宽后最坏的滥用也就是让某首曲目的曲末提前或延后，且仍需站在 48 格内。
      */
     private static final double MAX_DATA_DISTANCE_SQ = 48.0D * 48.0D;
+    /**
+     * 重扫 / 认领这类"全盘扫描"动作的最小间隔（毫秒）。
+     *
+     * <p>两者都会读整个目录、跑实体审计（可能挪文件），而入口只是玩家界面上的一个按钮加一条命令。
+     * 没有节流的话，改过的客户端（或者只是手抖连点）能把"每 tick 一次全盘扫描"挂到主线程上。
+     * 被节流时**静默丢弃**并留一行 debug：回一句话会让客户端以为失败了立刻重试。
+     */
+    private static final long HEAVY_ACTION_COOLDOWN_MS = 10_000L;
+    private static long heavyActionNextAtMs;
 
     private BlockPos pos;
     private byte action;
@@ -326,22 +333,6 @@ public class PacketSpeakerAction implements IMessage {
     }
 
     // ------------------------------------------------------------------ 处理
-
-    public static class Handler implements IMessageHandler<PacketSpeakerAction, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketSpeakerAction message, MessageContext context) {
-            final EntityPlayerMP player = context.getServerHandler().player;
-            player.getServerWorld().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    message.handle(player);
-                }
-            });
-            return null;
-        }
-    }
-
     private void handle(EntityPlayerMP player) {
         // 包本身就畸形（字段不足 / 字符串越界）：一个字都没读过，也就谈不上改什么
         if (malformed != null) {
@@ -531,7 +522,7 @@ public class PacketSpeakerAction implements IMessage {
             case QUERY: {
                 long queryNow = world.getTotalWorldTime();
                 player.sendMessage(new TextComponentTranslation(
-                    MsgKey.of(player, "msg.explainstone.server_status"),
+                    MessageKey.of(player, "msg.explainstone.server_status"),
                     pos.toString(),
                     tile.state().toString(),
                     String.valueOf(state.getValue(SpeakerBlock.PLAYING)),
@@ -558,7 +549,7 @@ public class PacketSpeakerAction implements IMessage {
                         + " name=" + reporting);
                     break;
                 }
-                // 时长是曲目级属性：**写进 index.ndjson**（b4，重启不丢），同曲的其它方块由
+                // 时长是曲目级属性：**写进 index.ndjson**（重启不丢），同曲的其它方块由
                 // TimelineTicker 从索引补齐（否则只有被上报的那一块会换歌）。
                 // 本方块仍然直接写入时间轴：索引那条路要等下一次广播，而玩家现在就看着界面。
                 CatalogStore.reportDuration(reporting,
@@ -634,6 +625,16 @@ public class PacketSpeakerAction implements IMessage {
             Log.debug("rescan ignored on dedicated server player=" + player.getName());
             return;
         }
+        // 局域网访客不做：{@code store/} 与索引是房主的，重扫还会下架条目（与 adoptCache 同口径）
+        if (!isHost(player, server)) {
+            player.sendMessage(new TextComponentTranslation("msg.explainstone.admin.denied",
+                String.valueOf(Permissions.level(player)), String.valueOf(2)));
+            return;
+        }
+        if (!allowHeavyAction()) {
+            Log.debug("rescan throttled player=" + player.getName());
+            return;
+        }
         CatalogStore.RescanResult result = CatalogStore.rescanNow();
         if (!result.ok) {
             // 目录不可信时 rescanNow 一个字节都不动（它开头那段），照实说一句
@@ -667,8 +668,8 @@ public class PacketSpeakerAction implements IMessage {
      *   <li>**索引不可信不做**：{@code adoptCache} 自己也会拒（它开头那段），这里只是把话说清楚。</li>
      * </ol>
      *
-     * <p>回话一律走聊天栏，并且带上计数：这条命令改的是"列表里有什么"，只说"完成"等于让人
-     * 自己去数。哈希名那一条单独成句——从别人服取回来的内容本地多半没有名字，不解释会被当成故障。
+     * <p>回话带计数：这条命令改的是"列表里有什么"，只说"完成"等于让人自己去数。哈希名单独成句
+     * ——从别人服取回来的内容本地多半没有名字，不解释会被当成故障。
      */
     private static void adoptCacheServer(EntityPlayerMP player) {
         MinecraftServer server = player.getServer();
@@ -684,6 +685,10 @@ public class PacketSpeakerAction implements IMessage {
         if (owner != null && !owner.isEmpty() && !owner.equalsIgnoreCase(player.getName())) {
             player.sendMessage(new TextComponentTranslation(
                 "msg.explainstone.adoptcache.host_only"));
+            return;
+        }
+        if (!allowHeavyAction()) {
+            Log.debug("adoptcache throttled player=" + player.getName());
             return;
         }
         CatalogStore.CacheAdoptResult result = CatalogStore.adoptCache();
@@ -715,6 +720,22 @@ public class PacketSpeakerAction implements IMessage {
             String.valueOf(result.already),
             String.valueOf(result.skipped),
             String.valueOf(result.failed)));
+    }
+
+    /** 集成服务端上"能不能动这一侧的曲库"：房主（单人世界里就是他自己）。 */
+    private static boolean isHost(EntityPlayerMP player, MinecraftServer server) {
+        String owner = server.getServerOwner();
+        return owner == null || owner.isEmpty() || owner.equalsIgnoreCase(player.getName());
+    }
+
+    /** 重活（重扫 / 认领）的节流闸：放过一次就把窗口推到 {@code HEAVY_ACTION_COOLDOWN_MS} 之后。 */
+    private static boolean allowHeavyAction() {
+        long now = System.currentTimeMillis();
+        if (now < heavyActionNextAtMs) {
+            return false;
+        }
+        heavyActionNextAtMs = now + HEAVY_ACTION_COOLDOWN_MS;
+        return true;
     }
 
     /**
@@ -781,5 +802,15 @@ public class PacketSpeakerAction implements IMessage {
         // 带上操作者——S3 要验"谁按的暂停"，只记时间点没法判定归属。
         Log.debug("playing " + pos + " → " + playing + " by=" + who);
         world.setBlockState(pos, state.withProperty(SpeakerBlock.PLAYING, Boolean.valueOf(playing)), 3);
+    }
+
+    /**
+     * 入口（{@code server.ServerPackets} 已切到服务端主线程后调用）。
+     *
+     * <p>业务逻辑（校验、拒收、落盘）暂时都还留在本类里：这一步只把"谁在什么时候调它"从网包的
+     * Handler 里搬出来，不含行为改动。真正要把它拆走的是"交互层"那一批。
+     */
+    public static void apply(EntityPlayerMP player, PacketSpeakerAction message) {
+        message.handle(player);
     }
 }

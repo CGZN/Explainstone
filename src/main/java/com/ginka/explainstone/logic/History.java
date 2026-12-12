@@ -47,8 +47,7 @@ public final class History {
      *
      * <p>真正会写进来的只有 {@link #UPLOADED}（上传通道登记成功）、{@link #DELETED}
      * （内容两处都没了 / 被同名新内容顶掉）、{@link #REREGISTERED}（删过的内容又登记回来了）
-     * 与 {@link #ADOPTED}（索引丢失后由管理员认领 `store/` 里的实体）；
-     * {@link #BLOCKED}（黑名单命中）等 U11 落地后才会写。
+     * 与 {@link #ADOPTED}（索引丢失后由管理员认领 `store/` 里的实体）。
      *
      * <p><b>没有"作废"这一类</b>：曾经设想过一个"子页面作废"的动作，那个子页面不做，动作也就不存在。
      * 重新登记时账本里那条由 {@code CatalogStore#forgetDeleted} 自动抹掉，并记一条 {@link #REREGISTERED}
@@ -63,15 +62,14 @@ public final class History {
         UPLOADED,
         DELETED,
         REREGISTERED,
-        ADOPTED,
-        BLOCKED;
+        ADOPTED;
 
         /** 存盘/读盘用的标识：全小写，手改文件时好认。 */
         public String id() {
             return name().toLowerCase(Locale.ROOT);
         }
 
-        /** 认不出来返回 null（**不回落成某个默认类型**：把 `blocked` 记成 `uploaded` 比丢一条更糟）。 */
+        /** 认不出来返回 null（**不回落成某个默认类型**：把「认不出」记成 `uploaded` 比丢一条更糟）。 */
         public static Kind byId(String id) {
             if (id == null) {
                 return null;

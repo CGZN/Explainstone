@@ -218,6 +218,11 @@ public final class CacheAll {
             public void onVerified(boolean ok) {
                 onAudited(ok);
             }
+
+            @Override
+            public void onUnreadable(String reason) {
+                skipUnreadable(name, reason);
+            }
         });
     }
 
@@ -235,6 +240,20 @@ public final class CacheAll {
         }
         // 对不上：CacheVerifier 已经删了文件并触发重下；排队等它下完再验一次
         retryOrFail(name);
+    }
+
+    /**
+     * 读不了这一份（被占用 / 权限 / 刚被别处改写）：**不当作失败，也不重下**。
+     *
+     * <p>原来它走 {@link #retryOrFail}：文件还在、内容也未必坏，可三次之后就被记成"放弃"，
+     * 玩家什么都没坏——只是杀软恰好在扫那个文件。
+     */
+    private static void skipUnreadable(String name, String reason) {
+        current = null;
+        verifying = false;
+        if (name != null) {
+            Log.warn("全部缓存：读不了，跳过 name=" + name + "（" + reason + "）");
+        }
     }
 
     /** 还能再试就排回下载队列，否则记失败。 */

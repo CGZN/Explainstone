@@ -7,8 +7,10 @@ package com.ginka.explainstone.net;
  * 在"客户端以为的第 7 片"和"服务端以为的第 7 片"之间错位，表现为"文件传完了但校验不通过"。
  * 所以切片大小与索引换算只在这里写一遍。
  *
- * <p>为什么是 28KB：1.12.2 的包体上限是 32767 字节（`0x7FFF`），去掉 pos/id/index 等头部，
- * 28KB 留足余量；再大就要靠分片，再小则一首 5MB 的歌要 180 片。
+ * <p>为什么是 28KB：一片 = 一次 28KB 的磁盘读写，而每 tick 允许的片数是固定的（{@code ChunkBudget}
+ * 的额度），所以这个数同时决定"一首歌传多久"与"单 tick 的 IO 峰值"。它**不是协议上限**——
+ * 1.12.2 的单帧上限在 2 MiB 量级（见 {@code PacketSpeakerAction} 的说明），分片是为了每 tick
+ * 的预算，不是为了塞进一帧。
  */
 public final class ChunkPlan {
 

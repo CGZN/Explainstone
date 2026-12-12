@@ -33,15 +33,15 @@ import net.minecraftforge.fml.relauncher.SideOnly;
 /**
  * **上传界面**：本机 {@code music/} 里每一首的去向，一行一个状态。
  *
- * <p>六个状态（判定全在 {@link LocalTrackStatus}，这里只画）：
+ * <p>七个状态（判定全在 {@link LocalTrackStatus}，这里只画）：
  * <b>已上传</b>（服务端目录里已有这个名字）/ <b>上传中</b> / <b>重传中</b> / <b>等待上传</b> /
  * <b>不可上传</b>（附原因）/ <b>可上传</b>。点「可上传」那一行就开始传，**可以连着点多首**，
  * 其余进队列；**除它以外一律不发包**，只在状态行说原因。
  *
- * <p>投放口的行之后还接一段 {@code rejected/} 里的文件（第七态 <b>已拒收</b>，4.4.11）：
- * 被挪出去的失败品**本该有下落**——否则玩家拖进去一份 mp3、两秒后它自己消失，界面上什么都
- * 不留。它们排在最后、不可点、不参与「全部上传」，点一下只说清"为什么在这儿、原件在哪"。
- * 这一格在多人服的本机上不存在，于是那一段自然为空、界面与从前一样。
+ * <p>投放口的行之后还接一段 {@code rejected/} 里的文件（第七态 <b>已拒收</b>）：被挪出去的
+ * 失败品**本该有下落**——否则玩家拖进去一份 mp3、两秒后它自己消失，界面上什么都不留。它们排在
+ * 最后、不可点、不参与「全部上传」，点一下只说清"为什么在这儿、原件在哪"；多人服上本机没有
+ * 这一格，那一段自然为空。
  *
  * <p><b>「已上传」在界面上是禁止项</b>：这一行点了不会重传，也不会发出任何包。判定看服务端目录
  * （服务端权威），所以**目录还没到的那一瞬也不许点**——那时候每行都只能算"不知道"，
@@ -297,10 +297,7 @@ public class UploadScreen extends GuiScreen {
             // 让这一行走 pendingNames 里的「等待上传」
             Uploader.uploadingName(), Uploader.pendingNames(), failed,
             limit), LocalMusicIndex.rejected(), limit));
-        int maxScroll = Math.max(0, rows.size() - visibleRows());
-        if (scroll > maxScroll) {
-            scroll = maxScroll;
-        }
+        scroll = RowList.clampScroll(scroll, rows.size(), visibleRows());
     }
 
     /**
@@ -447,7 +444,7 @@ public class UploadScreen extends GuiScreen {
         if (mouseX < contentLeft() || mouseX > contentLeft() + contentWidth()) {
             return;
         }
-        int index = scroll + (mouseY - listTop()) / ROW_H;
+        int index = RowList.indexAt(mouseY, listTop(), scroll, rows.size());
         if (index < 0 || index >= rows.size()) {
             return;
         }
@@ -516,15 +513,24 @@ public class UploadScreen extends GuiScreen {
         }
     }
 
+    /** 指针是否落在列表矩形里（滚轮用；与 {@link #mouseClicked} 同一套横纵范围）。 */
+    private boolean mouseOverRows() {
+        int mx = org.lwjgl.input.Mouse.getX() * width / Math.max(1, mc.displayWidth);
+        int my = height - org.lwjgl.input.Mouse.getY() * height / Math.max(1, mc.displayHeight) - 1;
+        return mx >= contentLeft() && mx <= contentLeft() + contentWidth()
+            && my >= listTop() && my < listRowsBottom();
+    }
+
     @Override
     public void handleMouseInput() throws java.io.IOException {
         super.handleMouseInput();
         int wheel = org.lwjgl.input.Mouse.getEventDWheel();
-        if (wheel == 0) {
+        // 只在指针落在列表上时滚：这一页左栏也有按钮，指针停在按钮上滚轮却把列表滚走，
+        // 玩家会以为"页面自己在动"（与点击用同一套命中范围）
+        if (wheel == 0 || !mouseOverRows()) {
             return;
         }
-        int maxScroll = Math.max(0, rows.size() - visibleRows());
-        scroll = Math.max(0, Math.min(maxScroll, scroll + (wheel > 0 ? -1 : 1)));
+        scroll = RowList.wheel(scroll, wheel, rows.size(), visibleRows());
     }
 
     @Override
@@ -629,7 +635,9 @@ public class UploadScreen extends GuiScreen {
             }
             LocalTrackStatus.Row row = rows.get(index);
             int y = listTop() + i * ROW_H;
-            fontRenderer.drawString(stateText(row), contentLeft() + 2, y + 2, stateColor(row.state));
+            String state = stateText(row);
+            int stateW = fontRenderer.getStringWidth(state);
+            fontRenderer.drawString(state, contentLeft() + 2, y + 2, stateColor(row.state));
             String size = mib(row.size);
             // 标出 Opus：不会解码 Opus 的客户端看不到这类曲目，上传者有权知道。
             // 拒收区那几行不标——它们的编码没读过（见 LocalMusicIndex.scanReject），
@@ -639,13 +647,21 @@ public class UploadScreen extends GuiScreen {
             }
             int sizeW = fontRenderer.getStringWidth(size);
             int sizeX = contentLeft() + contentWidth() - sizeW - 3;
-            // 名字放不下就省略号收尾（行高固定 12，折行会把下面一行顶掉），至少不让它盖住右边大小
-            int nameX = contentLeft() + 56;
-            if (sizeX - nameX > 8) {
-                fontRenderer.drawString(TextWrap.ellipsize(row.name, sizeX - nameX - 3, measure()),
+            // 名字列从状态字后面起算。原来写死 {@code +56}：中文「已上传」够放，英文
+            // 「Uploaded」或窄窗口（{@code MIN_W} 只保证「左栏 + 一行状态字 + 一点名字」）
+            // 下 {@code sizeX - nameX} 会变成负的，**整列名字都不画**——那一行看起来就是没有名字。
+            // 名字是「这行是哪首歌」的唯一线索，宽度不够时先让掉右边的大小/编码。
+            int nameX = contentLeft() + Math.max(stateW + 6, 26);
+            boolean showSize = sizeX - nameX > 24;
+            int nameRight = showSize ? sizeX - 3 : contentLeft() + contentWidth() - 2;
+            if (nameRight - nameX > 8) {
+                // 行高固定 12：折行会把下面一行顶掉，只能省略号收尾
+                fontRenderer.drawString(TextWrap.ellipsize(row.name, nameRight - nameX, measure()),
                     nameX, y + 2, 0xE0E0E0);
             }
-            fontRenderer.drawString(size, sizeX, y + 2, 0x808080);
+            if (showSize) {
+                fontRenderer.drawString(size, sizeX, y + 2, 0x808080);
+            }
         }
     }
 

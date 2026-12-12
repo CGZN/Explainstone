@@ -54,7 +54,7 @@ public class CatalogFilterTest {
 
     @Test
     public void unknownCodecStaysVisible() {
-        // 认不出的编码照旧显示（3.0.x 之前就是这样）：藏起来会让"文件坏了"变成"歌消失了"
+        // 认不出的编码照旧显示：藏起来会让"文件坏了"变成"歌消失了"
         List<TrackEntry> visible = CatalogFilter.visible(sample(), Capability.NONE);
         boolean hasUnknown = false;
         for (TrackEntry entry : visible) {

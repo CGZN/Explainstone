@@ -513,15 +513,18 @@ public class SpeakerTileEntity extends TileEntity {
         tracks.clear();
         if (compound.hasKey("Tracks")) {
             NBTTagList list = compound.getTagList("Tracks", 8);
-            for (int i = 0; i < list.tagCount(); i++) {
+            // **读端也守 MAX_TRACKS 与去重**：这两道上限原本只在写入路径（applyTracks）上生效，
+            // 手改 / 拼错的 NBT 能塞进任意条数与重复名，之后 writeToNBT 与名单包都会照着它展开。
+            int count = Math.min(list.tagCount(), MAX_TRACKS);
+            for (int i = 0; i < count; i++) {
                 String safe = sanitizeTrackName(list.getStringTagAt(i));
-                if (safe != null) {
+                if (safe != null && !tracks.contains(safe)) {
                     tracks.add(safe);
                 }
             }
         }
         // **不做旧存档兼容**（用户 2026-11-25 决定）：没有 Tracks 就是空列表，
-        // 不再从 0.5.x 的单个 Track 字段升级，也不猜任何旧键。玩家的操作路径是重新勾一次。
+        // 不认单个 Track 字段，也不猜任何旧键。玩家的操作路径是重新勾一次。
         volume = clamp(compound.hasKey("Volume") ? compound.getInteger("Volume") : VOLUME_DEFAULT,
             VOLUME_MIN, VOLUME_MAX);
         audibleRange = clamp(

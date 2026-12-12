@@ -1,7 +1,8 @@
 package com.ginka.explainstone.net;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import com.ginka.explainstone.media.TrackId;
@@ -13,11 +14,14 @@ import net.minecraftforge.fml.common.network.ByteBufUtils;
 import org.junit.Test;
 
 /**
- * 上传询问 / 回执的**关联标识**（4.2.11）：新端之间要对上号，新端与老端之间不能读崩。
+ * 上传询问 / 回执的**关联标识**。
  *
- * <p>这里只测"字节层面还认不认得出"，不测客户端那个丢弃判断（那在 {@code Uploader.onReply}，
- * 要 Minecraft 线程）。三条老格式用例是这版真正有风险的地方：**尾字段读不满必须退回 0**，
- * 而不是抛异常把整包解析废掉。
+ * <p>`confirmed` 与 `token` 都是必需字段，读不全就整包拒收——没有"尾字段读不满就退回 0"的
+ * 兜底（门槛 {@code [5.0.0,6.0.0)}，整代不兼容）。兜底会把畸形包读成"没确认、无关联"，进而让上传状态机
+ * 把 A 的迟到回执当成 B 的。
+ *
+ * <p>这个类仍然要存在，是因为"读端不崩"这条底线没有随兜底一起消失：截断的包必须变成
+ * {@code malformed()} 而不是在 Netty 线程上抛异常（抛出去玩家看到的是断线）。
  */
 public class UploadPacketTokenTest {
 
@@ -32,13 +36,14 @@ public class UploadPacketTokenTest {
     // ------------------------------------------------------------------ 询问
 
     @Test
-    public void queryCarriesTokenAndConfirmed() {
+    public void queryRoundTripsEveryField() {
         PacketUploadQuery out = new PacketUploadQuery(id(), "歌.ogg", 1234L, true, 7);
         ByteBuf buffer = Unpooled.buffer();
         try {
             out.toBytes(buffer);
             PacketUploadQuery in = new PacketUploadQuery();
             in.fromBytes(buffer);
+            assertNull(in.malformed());
             assertEquals(7, in.token());
             assertTrue(in.confirmed());
             assertEquals("歌.ogg", in.trackName());
@@ -49,9 +54,9 @@ public class UploadPacketTokenTest {
         }
     }
 
-    /** 4.2.10 及更早的客户端：`id / name / totalBytes / confirmed`，包尾没有 int。 */
+    /** 少了 token 的那一段：整包拒收，不当成 0。 */
     @Test
-    public void queryFromOldClientReadsAsNoToken() {
+    public void queryWithoutTokenIsMalformed() {
         ByteBuf buffer = Unpooled.buffer();
         try {
             ByteBufUtils.writeUTF8String(buffer, SHA1);
@@ -61,17 +66,15 @@ public class UploadPacketTokenTest {
 
             PacketUploadQuery in = new PacketUploadQuery();
             in.fromBytes(buffer);
-            assertEquals("老客户端没有关联标识", 0, in.token());
-            assertTrue("confirmed 之后就没东西了，token 不能影响它", in.confirmed());
-            assertEquals(999L, in.totalBytes());
+            assertNotNull("缺 token 必须判畸形", in.malformed());
         } finally {
             buffer.release();
         }
     }
 
-    /** 连 `confirmed` 都没有的更老客户端（4.2.1 及更早）：两个追加字段都退回默认。 */
+    /** 连 confirmed 都没有的更老格式：同样整包拒收。 */
     @Test
-    public void queryFromOldestClientReadsAsNoTokenAndNotConfirmed() {
+    public void queryWithoutConfirmedIsMalformed() {
         ByteBuf buffer = Unpooled.buffer();
         try {
             ByteBufUtils.writeUTF8String(buffer, SHA1);
@@ -80,8 +83,7 @@ public class UploadPacketTokenTest {
 
             PacketUploadQuery in = new PacketUploadQuery();
             in.fromBytes(buffer);
-            assertEquals(0, in.token());
-            assertFalse(in.confirmed());
+            assertNotNull(in.malformed());
         } finally {
             buffer.release();
         }
@@ -90,7 +92,7 @@ public class UploadPacketTokenTest {
     // ------------------------------------------------------------------ 回执
 
     @Test
-    public void replyCarriesToken() {
+    public void replyRoundTripsEveryField() {
         PacketUploadReply out = new PacketUploadReply(PacketUploadReply.DONE, "歌.ogg", 2048L, 0L)
             .token(31);
         ByteBuf buffer = Unpooled.buffer();
@@ -98,18 +100,19 @@ public class UploadPacketTokenTest {
             out.toBytes(buffer);
             PacketUploadReply in = new PacketUploadReply();
             in.fromBytes(buffer);
+            assertNull(in.malformed());
             assertEquals(31, in.token());
             assertEquals(PacketUploadReply.DONE, in.code());
             assertEquals("歌.ogg", in.text());
-            assertEquals(2048L, in.a());
+            assertEquals(2048L, in.firstNumber());
         } finally {
             buffer.release();
         }
     }
 
-    /** 4.2.10 及更早的服务端：`code / text / a / b`，包尾没有 int。 */
+    /** 不发 token 的那条路：判畸形，丢这一句（上传任务按自己的超时收摊）。 */
     @Test
-    public void replyFromOldServerReadsAsNoToken() {
+    public void replyWithoutTokenIsMalformed() {
         ByteBuf buffer = Unpooled.buffer();
         try {
             buffer.writeByte(PacketUploadReply.NO_SESSION);
@@ -119,32 +122,21 @@ public class UploadPacketTokenTest {
 
             PacketUploadReply in = new PacketUploadReply();
             in.fromBytes(buffer);
-            assertEquals("老服务端不回关联标识", 0, in.token());
-            assertEquals(PacketUploadReply.NO_SESSION, in.code());
-            assertEquals(2L, in.b());
+            assertNotNull(in.malformed());
         } finally {
             buffer.release();
         }
     }
 
-    /**
-     * 新询问发到老服务端：老服务端读完 `totalBytes` 与 `confirmed` 就结束，包尾多 4 字节不影响它。
-     *
-     * <p>这条用"按老代码的顺序读一遍，然后断言读完后还剩 4 字节"来表达——正是老服务端的行为。
-     */
+    /** 截断在中间（连 code 都没读全）：也必须落在 malformed 上，而不是抛出去。 */
     @Test
-    public void newQueryLeavesExtraTokenForOldServer() {
-        PacketUploadQuery out = new PacketUploadQuery(id(), "n.ogg", 8L, false, 42);
+    public void truncatedReplyIsMalformedNotAnException() {
         ByteBuf buffer = Unpooled.buffer();
         try {
-            out.toBytes(buffer);
-            // 老服务端的 fromBytes：三个字段 + 一个 boolean
-            ByteBufUtils.readUTF8String(buffer);
-            ByteBufUtils.readUTF8String(buffer);
-            buffer.readLong();
-            buffer.readBoolean();
-            assertEquals("老服务端读完之后正好剩那 4 个字节", 4, buffer.readableBytes());
-            assertEquals(42, buffer.readInt());
+            buffer.writeByte(PacketUploadReply.DONE);
+            PacketUploadReply in = new PacketUploadReply();
+            in.fromBytes(buffer);
+            assertNotNull(in.malformed());
         } finally {
             buffer.release();
         }

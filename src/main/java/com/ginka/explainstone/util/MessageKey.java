@@ -25,9 +25,9 @@ import net.minecraftforge.fml.common.network.handshake.NetworkDispatcher;
  * （单人存档，含「对局域网开放」）说本机，专用服说服务端——所以由服务端定后缀，
  * 判据与客户端 {@code GuiText.isSingleplayer()} 是同一件事。
  *
- * <p><b>为什么还要查键在不在</b>：4.4.8 起，两侧说法相同的文案不再各留一份——lang 里只有兜底键，
- * {@code .sp} 只在「单人确实要说另一句」时才写。于是同一个键在有的版本有后缀、有的没有，发出去却
- * 不存在的话，客户端会把 {@code msg.explainstone.admin.deleted.sp} 这样的键名原样打在聊天里。
+ * <p><b>为什么还要查键在不在</b>：两侧说法相同的文案在 lang 里只有兜底键，{@code .sp} 只在
+ * 「单人确实要说另一句」时才写。于是同一个键在有的版本有后缀、有的没有，发出去却不存在的话，
+ * 客户端会把 {@code msg.explainstone.admin.deleted.sp} 这样的键名原样打在聊天里。
  * 所以发之前先查一遍 mod 自带的 lang（两种语言的键集合由 {@code LangCoverageTest} 钉住一致），
  * 没有就发兜底键——那句话本来就在，只是不分单人 / 多人。
  *
@@ -36,7 +36,7 @@ import net.minecraftforge.fml.common.network.handshake.NetworkDispatcher;
  * 收到带后缀的键会把键名原样打出来。所以先问 FML 记下的对端 mod 版本：够新才加后缀，
  * 问不出来（控制台、命令方块、握手还没完成）也一律发原键——老键一直在 lang 里当兜底。
  */
-public final class MsgKey {
+public final class MessageKey {
 
     /** 第一条带 {@code .sp} / {@code .mp} 的界面文案出现在 4.4.0；聊天这批是 4.4.2 补齐的。 */
     private static final int[] VARIANTS_SINCE = {4, 4, 2};
@@ -44,7 +44,7 @@ public final class MsgKey {
     /** {@link #keys()} 的缓存；{@code null} 表示还没读过。 */
     private static volatile Set<String> KEYS;
 
-    private MsgKey() {
+    private MessageKey() {
     }
 
     /** 这条消息发给 {@code sender} 时该用哪个键。非玩家（控制台、命令方块）恒为原键。 */
@@ -65,7 +65,7 @@ public final class MsgKey {
     }
 
     /**
-     * mod 自带的 lang 里有哪些键（4.4.8 起用）。
+     * mod 自带的 lang 里有哪些键。
      *
      * <p>只认 {@code en_us.lang}：两种语言的键集合必须完全一样，这条由 {@code LangCoverageTest} 钉着，
      * 所以拿一份就够。读不出来时返回空集——宁可少加后缀（说法退成通用那句），也不发裸键。

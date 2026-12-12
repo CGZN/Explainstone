@@ -4,17 +4,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-import com.ginka.explainstone.client.DeletedMirror;
 import com.ginka.explainstone.logic.DeletedView;
 import com.ginka.explainstone.media.TrackId;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 服务端 → 客户端：**删除账本的简表**（id 27）。只有内容 sha1，**没有名字**。
@@ -29,14 +25,16 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
  *
  * <p>客户端只读它、不落盘：换服即作废（AR 的作用域：A 服删过不代表 B 服删过）。
  *
- * <p><b>只发给要过它的客户端</b>：没注册这个 id 的老客户端收到它会被 FML 的
- * {@code rejectHandshake} 断开，所以服务端等客户端先发 {@link PacketDeletedRequest} 才记进推送名单
+ * <p><b>推给在服的每个人</b>：不必"等客户端先要过才推"——门槛是 {@code [5.0.0,6.0.0)}，
+ * 能连上的对端都认识 27，不会被 FML 以"不认识的判别器" {@code rejectHandshake} 掉
  * （见 {@code DeletedSync}）。
  */
 public class PacketDeletedList implements IMessage {
 
     private int version = -1;
     private List<TrackId> ids = Collections.emptyList();
+    /** 解析阶段判定为畸形（null = 正常）。看 {@link #version()}（{@code -1}）就够了，这里只为日志。 */
+    private String malformed;
 
     public PacketDeletedList() {
     }
@@ -62,8 +60,19 @@ public class PacketDeletedList implements IMessage {
         return ids;
     }
 
+    public String malformed() {
+        return malformed;
+    }
+
     @Override
     public void fromBytes(ByteBuf buffer) {
+        // 包头 8 字节（版本 + 条数）。读不满就别往 Netty 线程上抛
+        if (!buffer.isReadable(8)) {
+            malformed = "包头不足（" + buffer.readableBytes() + " 字节）";
+            version = -1;
+            ids = Collections.emptyList();
+            return;
+        }
         version = buffer.readInt();
         int count = buffer.readInt();
         if (count <= 0) {
@@ -78,10 +87,24 @@ public class PacketDeletedList implements IMessage {
         }
         List<TrackId> read = new ArrayList<TrackId>(count);
         for (int i = 0; i < count; i++) {
-            TrackId id = TrackId.parseOrNull(ByteBufUtils.readUTF8String(buffer));
-            if (id != null) {
-                read.add(id);
+            TrackId id;
+            try {
+                id = TrackId.parseOrNull(ByteBufUtils.readUTF8String(buffer));
+            } catch (RuntimeException e) {
+                malformed = "第 " + i + " 条读不全";
+                version = -1;
+                ids = Collections.emptyList();
+                return;
             }
+            if (id == null) {
+                // **一条坏 = 整份坏**：静默跳过会让客户端把"少了条目"的账本当成最新版，
+                // 于是删过的歌又能传进来（与"超限整份丢"同一条口径）
+                malformed = "第 " + i + " 条不是合法 id";
+                version = -1;
+                ids = Collections.emptyList();
+                return;
+            }
+            read.add(id);
         }
         ids = read;
     }
@@ -92,24 +115,6 @@ public class PacketDeletedList implements IMessage {
         buffer.writeInt(ids.size());
         for (TrackId id : ids) {
             ByteBufUtils.writeUTF8String(buffer, id.hex());
-        }
-    }
-
-    public static class Handler implements IMessageHandler<PacketDeletedList, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketDeletedList message, MessageContext context) {
-            if (message.version < 0) {
-                return null;
-            }
-            // 集合是写时复制的：换引用这一下很便宜，但仍回主线程，免得与"换服时 reset"抢
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    DeletedMirror.accept(message.version, message.ids());
-                }
-            });
-            return null;
         }
     }
 }

@@ -26,10 +26,10 @@ import com.ginka.explainstone.util.Log;
  *
  * <p>**内容只有 sha1**：一条记录就是一个内容 id，没有名字、时间、原因——玩家这边只用它判"删没删过"。
  *
- * <p><b>谁在更新它</b>：服务端每 10 秒推一次（变了才推，且只推给要过的人）；客户端在登录握手
- * 看到服务端会这个包、打开上传页、点某一行、点「重扫本地文件」、{@code /es reload} 时主动要一份。
- * **握手没说支持就一个包都不发**——老服务端不认识 id 28，发过去会被 FML 直接断线
- * （见 {@link com.ginka.explainstone.net.Protocol#FEATURE_DELETED_LIST}）。
+ * <p><b>谁在更新它</b>：服务端每 10 秒推一次（变了才推，推给在服的每个人）；客户端在收到登录握手、
+ * 打开上传页、点某一行、点「重扫本地文件」、{@code /es reload} 时主动要一份。
+ * 没有"握手确认支持"这一步：能连上的对端一定认识 id 27/28（门槛是
+ * {@code [5.0.0,6.0.0)}），见 {@code DeletedSync} 的类注释。
  *
  * <p><b>为什么会有一条"不是服务端给的"</b>：玩家在确认框里点了「传回去」，就代表他决定把这份内容
  * 重新登记，服务端收到后必定抹掉账本那一条。等下一次推送（最多 10 秒）才更新的话，这段时间里
@@ -67,8 +67,8 @@ public final class DeletedMirror {
 
     /** 收一份账本（整份替换）。 */
     public static void accept(int version, List<TrackId> ids) {
-        if (!ClientSession.supportsDeletedList()) {
-            // 握手没说过支持：这份包本来就不该来（来了也不认——可能是上一台服务器的迟到包）
+        if (!ClientSession.isKnown()) {
+            // 还没握手：这份包可能是上一台服务器的迟到包（换服时 DeletedMirror 已 reset）
             return;
         }
         boolean changed = VIEW.apply(version, ids);
@@ -86,7 +86,7 @@ public final class DeletedMirror {
      * @return 原来确实有这一条才 true（日志据此决定要不要打一行）
      */
     public static boolean forget(TrackId id) {
-        if (id == null || !ClientSession.supportsDeletedList()) {
+        if (id == null) {
             return false;
         }
         boolean removed = VIEW.forget(id);
@@ -119,9 +119,8 @@ public final class DeletedMirror {
      *              {@code false} = 2 秒内已经问过就不再问
      */
     public static void request(boolean force) {
-        if (!ClientSession.supportsDeletedList()) {
-            // **老服务端的判别器表里没有 id 28**：发过去不是丢包，是 FML 的 rejectHandshake
-            // （"A fatal error has occurred…"）把玩家踢下线。握手没确认支持就一个字节都不发。
+        if (!ClientSession.isKnown()) {
+            // 还没握手：id 28 是 C→S，服务端只在主线程处理，但"进服之前"发也没人接
             return;
         }
         long now = System.currentTimeMillis();

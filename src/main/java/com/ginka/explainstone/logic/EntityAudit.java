@@ -33,9 +33,13 @@ public final class EntityAudit {
     public static final String ENTITY_SUFFIX = ".ogg";
 
     /**
-     * 正在落地的实体的后缀（`store/<sha1>.ogg.copy`）。
+     * 正在落地的实体的后缀：挂在**完整实体名**后面，所以实际文件是
+     * `store/<sha1>.ogg` + `.ogg.copy` = `store/<sha1>.ogg.ogg.copy`。
      *
-     * <p>不以 `.ogg` 结尾，所以目录扫描看不见它，也不会被当成"某首歌"登记。
+     * <p>不以 `.ogg` 结尾（是 `.copy` 结尾），所以目录扫描看不见它，也不会被当成"某首歌"登记。
+     * **三个判定点都用"实体名 + 后缀"拼接**（本类 {@code hasEntity} 的入参、{@code EntityAuditor}、
+     * `DropStore` 的残片识别），所以这个双后缀是自洽的；真要改名得三处一起改，否则会出现
+     * "一边复制、一边被判成孤儿下架"。
      */
     public static final String COPY_SUFFIX = ".ogg.copy";
 

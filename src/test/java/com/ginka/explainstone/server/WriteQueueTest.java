@@ -13,9 +13,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Test;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.testutil.ConfigDirRule;
 
 /**
  * {@link WriteQueue}：真正落盘的那半（线程、追加累积、压缩、停服等写）。
@@ -33,27 +35,18 @@ public class WriteQueueTest {
 
     private static File root;
 
+    /** configDir 指到临时目录，类跑完还原原值并删掉（原来各自置 null + 删目录）。 */
+    @ClassRule
+    public static final ConfigDirRule CONFIG = new ConfigDirRule();
+
     @BeforeClass
     public static void setUp() throws Exception {
-        root = Files.createTempDirectory("explainstone-write").toFile();
-        // 文件位置是 `configDir/explainstone/<name>`：测试里把 configDir 指到临时目录
-        Explainstone.configDir = root;
+        root = CONFIG.root();
     }
 
     @AfterClass
     public static void tearDown() {
-        // 只删这个测试自己造的临时目录（configDir 被指到这里），不做任何递归删除
-        File modDir = new File(root, Explainstone.MODID);
-        File[] files = modDir.listFiles();
-        if (files != null) {
-            for (File file : files) {
-                file.delete();
-            }
-        }
-        modDir.delete();
-        root.delete();
-        // 还原成"没配过"：同一 JVM 里后面的测试不该看见一个已经删掉的临时目录
-        Explainstone.configDir = null;
+        // 临时目录与 configDir 由 CONFIG 收（还原原值，不是置 null）
     }
 
     private static byte[] bytes(String text) {
@@ -267,7 +260,7 @@ public class WriteQueueTest {
     }
 
     /**
-     * 压缩失败两次之后，**那份全量留在槽里**（4.3.8 / 审计 F5）。
+     * 压缩失败两次之后，**那份全量留在槽里**（审计 F5）。
      *
      * <p>`compact()` 提交时已经把累积器清空了，快照再丢，那批变更就只剩内存。这里验的是
      * "盘恢复之后，关服 flush 能凭槽里的快照把它写出去"。
@@ -322,7 +315,7 @@ public class WriteQueueTest {
     }
 
     /**
-     * 迁移的 ndjson **整份写成功之后**才删旧格式文件（4.3.9）。
+     * 迁移的 ndjson **整份写成功之后**才删旧格式文件。
      *
      * <p>这条守的是顺序：先删后写的话，压缩一旦失败就两份都没了；所以标记只能由"压缩成功"
      * 这一条路消费。
@@ -404,7 +397,7 @@ public class WriteQueueTest {
     }
 
     /**
-     * **索引被删之后，追加不再往空文件里写碎行**（4.3.13）。
+     * **索引被删之后，追加不往空文件里写碎行**。
      *
      * <p>V67 第 1 条的症状是"隔一段时间整个列表变成已删除"：运行中 `index.ndjson` 被删 / 被截断，
      * 下一次变更沿追加路径在 0 字节上重建了一个只包含后几行的文件——重启时 {@code CatalogIndex.load}
@@ -433,7 +426,7 @@ public class WriteQueueTest {
 
         // 调用方（CatalogStore.flushDeferred）看到标记后拍一份全量：文件必须恢复成完整快照。
         // 不断言逐字内容——那批"发不出去"的 late 行会放回累积器（宁可重复一行也不丢），
-        // 压缩写完之后它可能再接在快照后面（与 4.2.8 的既有取舍同源）
+        // 压缩写完之后它可能再接在快照后面（取舍：宁可重复一行也不丢）
         WriteQueue.compact(WriteQueue.Kind.INDEX,
             new Fixed(bytes("{\"op\":\"v\",\"v\":1}\n{\"base\":1}\n")), true);
         WriteQueue.flushAndWait(5000L);

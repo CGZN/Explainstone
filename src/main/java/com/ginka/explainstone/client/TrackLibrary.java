@@ -23,10 +23,9 @@ import com.ginka.explainstone.media.TrackId;
  *
  * <p>只做"扫目录给列表"与"按 id 找文件"这两件事，**没有槽位上限**（不做 64 首截断）。
  *
- * <p><b>列表与文件是两件事</b>：{@link #tracks()} 扫的是投放口 {@code music/}（"有什么名字"），
- * {@link #fileOf} 找的是曲库（"有没有这份内容"）。后者**只认内容 id**——
- * {@code cache/<sha1>.ogg}（从别的服取回来的）与 {@code store/<sha1>.ogg}（内容实体库；
- * 单人存档里就是服务端那份）。投放口里的原件**不再作为播放源**：它是名字，不是身份。
+ * <p><b>列表与文件是两件事</b>：{@link #tracks()} 扫投放口 {@code music/}（"有什么名字"），
+ * {@link #fileOf} 找曲库（"有没有这份内容"），后者**只认内容 id**。投放口里的原件不是播放源：
+ * 它是名字，不是身份。
  *
  * <p><b>磁盘操作全部在客户端主线程之外</b>：目录扫描（{@code listFiles} + 每项 {@code isFile}）
  * 与"这一首本机有没有"（每行两次 {@code isFile/length}）都排进后台单线程。主线程只读内存里的
@@ -46,10 +45,7 @@ public final class TrackLibrary {
     private static volatile File musicDir;
     /** 从别的服取回来的曲库（{@code cache/<sha1>.ogg}）；没设置时这一档为空。 */
     private static volatile File cacheDir;
-    /**
-     * 内容实体库（{@code store/<sha1>.ogg}）。**单人存档里它就是服务端那份**（两端同一个 config），
-     * 客户端只读；多人下命中说明同一实例玩过单人、本机正好有同一份内容，省一次下载。
-     */
+    /** 内容实体库（{@code store/<sha1>.ogg}）：单人里就是服务端那份（只读），多人下命中省一次下载。 */
     private static volatile File storeDir;
     /** 当前曲目名单（不可变快照，只由后台扫描线程替换）。 */
     private static volatile List<String> tracks = Collections.emptyList();
@@ -69,7 +65,6 @@ public final class TrackLibrary {
     /** 文件存在性检查线程：与扫描分开，免得一次大目录扫描把行状态拖住。 */
     private static final ExecutorService STATTER = Executors.newSingleThreadExecutor(daemon("explainstone-stat"));
     private static final AtomicBoolean SCAN_QUEUED = new AtomicBoolean(false);
-    private static final AtomicBoolean CHECK_QUEUED = new AtomicBoolean(false);
 
     /** 名字 → "能不能播"（含检查时刻）；只由后台线程写，主线程读。 */
     private static final Map<String, Playable> PLAYABLE = new ConcurrentHashMap<String, Playable>();
@@ -200,30 +195,15 @@ public final class TrackLibrary {
         return tracks;
     }
 
-    /** 始终可用：不再依赖资源包是否就绪（保留这个方法是给界面少改一点）。 */
-    public static boolean isReady() {
-        return musicDir != null;
-    }
-
     /**
      * 曲目名 → 本设备曲库里的文件；没有就返回 null（调用方据此决定"要不要去要一份"）。
      *
-     * <p>**只按内容 id 找，不按名字找**：顺序是
-     * {@code cache/<sha1>.ogg}（从别的服取回来的，落地前校验过）→
-     * {@code store/<sha1>.ogg}（内容实体库；单人存档里就是服务端那一份）。
-     * 具体规则与理由在 {@link LibraryFiles}，这里只是加上"名字 → id"这一步。
+     * <p>**只按内容 id 找**：取文件规则与理由都在 {@link LibraryFiles}，这里只多一步"名字 → id"。
+     * 名单还没到（{@link ClientCatalog} 里没有这个名字）时一律返回 null——不知道是哪个内容，
+     * 就不该猜一个文件出来播；单人开局几十 tick 内就到。
      *
-     * <p><b>投放口 {@code music/} 不参与</b>。按名字兜底的后果：
-     * ① 同名文件被换掉却体积相同（常见于"重新导出、码率一样"）时会播错内容，而且永远不自愈；
-     * ② 原件删掉后 {@code store/} 明明还有，却要走一遍"按 id 去要"再抄进 {@code cache/}，
-     * 白占一份盘。名字只用来发现与登记，播放必须落在内容身份上。
-     *
-     * <p>代价是"名单还没到"时一律返回 null（原来单人开局那几秒能直接播 {@code music/} 里的
-     * 文件）。这是对的：不知道这首是哪个内容，就不该猜一个文件出来播。名单几十 tick 内就到。
-     *
-     * <p>允许从后台线程调用（后台的"能不能播"检查就走这里）：三个目录字段与
-     * {@link ClientCatalog} 的索引都是 volatile 发布，读到的要么是旧快照、要么是新快照，
-     * 不会读到半个表。
+     * <p>允许后台线程调用（"能不能播"的检查就走这里）：目录字段与 {@link ClientCatalog} 的索引
+     * 都是 volatile 发布，读到的要么是旧快照、要么是新快照，不会读到半个表。
      */
     public static File fileOf(String name) {
         TrackEntry entry = ClientCatalog.entry(name);

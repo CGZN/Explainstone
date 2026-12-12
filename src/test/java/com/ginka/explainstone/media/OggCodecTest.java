@@ -105,6 +105,14 @@ public class OggCodecTest {
         assertEquals(Codec.OPUS, OggCodec.detect(bytes, bytes.length));
     }
 
+    /** 这一页标着"续上一页"：页内第一个"包"只是片段，不能拿它当标识头。 */
+    @Test
+    public void continuedFirstPageIsUnknown() {
+        byte[] bytes = page(opusHead());
+        bytes[5] = 0x01;  // header type 的 continued 位
+        assertEquals(Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
+    }
+
     @Test
     public void packetSpanningPagesIsUnknown() {
         byte[] bytes = page(opusHead());

@@ -1,15 +1,15 @@
 [
 {
   "modid": "explainstone",
-  "name": "Explainstone and Songmelyn",
+  "name": "explainstone",
   "description": "Stone speakers that play imported Ogg music (Vorbis or Opus, decoded in pure Java). 1.12.2 Forge port.",
-  "version": "4.4.13",
+  "version": "5.2.9",
   "mcversion": "1.12.2",
-  "url": "",
+  "url": "https://www.mcmod.cn/class/33582.html",
   "updateUrl": "",
-  "authorList": ["GINKA_3L96WW1", "port by WorkBuddy"],
+  "authorList": ["CGZN & his AI Agent"],
   "credits": "Bundles Concentus 1.0.2 (BSD-3) for Opus decoding; see LICENSE-concentus.txt in the jar root.",
-  "logoFile": "",
+  "logoFile": "logo.png",
   "screenshots": [],
   "dependencies": []
 }

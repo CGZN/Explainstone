@@ -33,7 +33,7 @@ public final class OpenAlTrack implements AudioTrack {
 
     /**
      * 8 个 buffer 轮转：主线程负责 {@link #pump()}，一帧停顿超过
-     * "已入队的音频时长"就会饿死声源，听感是"卡一下再恢复"。8 块 ≈ 680ms，
+     * "已入队的音频时长"就会饿死声源，听感是"卡一下再恢复"。8 块 ≈ 740ms（44.1k 立体声），
      * 足够吸收一次开界面 / GC / 区块重建的停顿。暂停走 AL 的 pause，立即生效，
      * 所以深缓冲不会让暂停拖泥带水。
      */
@@ -226,6 +226,19 @@ public final class OpenAlTrack implements AudioTrack {
         }
         disposed = true;
         producer.close();
+        releaseAl();
+        queuedFrames.clear();
+    }
+
+    /**
+     * 把 source 与 {@code BUFFER_COUNT} 个 buffer 还给 AL。
+     *
+     * <p><b>失败路径也必须走这里</b>：AL 抛异常时若只把 {@code disposed} 置真就返回，
+     * {@link #close()} 下次会因"已经 disposed"早退，source 与 buffer 就永远留在 AL 里
+     * （8 组同时出错 = 8 个 source + 64 个 buffer，之后每重建一次再泄漏一份）。
+     * context 已经销毁时这些调用本身会抛，这里吞掉——那时本来也没什么可还的。
+     */
+    private void releaseAl() {
         try {
             AL10.alSourceStop(source);
             AL10.alSourcei(source, AL10.AL_BUFFER, 0);
@@ -239,7 +252,6 @@ public final class OpenAlTrack implements AudioTrack {
         } catch (RuntimeException e) {
             // context 已经被关掉（退出游戏）：没什么可还的了
         }
-        queuedFrames.clear();
     }
 
     // ------------------------------------------------------------------ AL 细节
@@ -271,9 +283,10 @@ public final class OpenAlTrack implements AudioTrack {
             return true;
         } catch (RuntimeException e) {
             // context 没了（退出游戏/换设备）：静默停下，下一 tick 由上层决定要不要重建。
-            // 解码线程必须一起收掉：队列容量只有 4，`pump()` 之后不再 poll，它会永远卡在 put 上，
+            // 解码线程必须一起收掉：队列容量只有 8，`pump()` 之后不再 poll，它会永远卡在 put 上，
             // 连带那首文件的字节（最大 32 MiB）一起挂着。
             disposeProducer();
+            releaseAl();
             disposed = true;
             return false;
         }
@@ -290,6 +303,7 @@ public final class OpenAlTrack implements AudioTrack {
             processed = AL10.alGetSourcei(source, AL10.AL_BUFFERS_PROCESSED);
         } catch (RuntimeException e) {
             disposeProducer();
+            releaseAl();
             disposed = true;
             return false;
         }
@@ -338,6 +352,7 @@ public final class OpenAlTrack implements AudioTrack {
             return true;
         } catch (RuntimeException e) {
             disposeProducer();
+            releaseAl();
             disposed = true;
             return false;
         }

@@ -21,9 +21,9 @@ public final class CatalogFilter {
     /**
      * 这个客户端能看到哪些曲目。
      *
-     * <p>规则只有一条：**只有 OPUS 会被藏**。{@link Codec#UNKNOWN} 照旧对所有人可见——
-     * 3.0.x 之前"放不出来"的文件一直是这样显示的（点下去才有错误提示），没有理由在这一版改变它的可见性；
-     * 藏起来反而会让"文件坏了"变成"歌曲消失了"，更难查。
+     * <p>规则只有一条：**只有 OPUS 会被藏**。{@link Codec#UNKNOWN} 对所有人可见——
+     * "放不出来"的文件照旧显示（点下去才有错误提示）；藏起来反而会让"文件坏了"变成
+     * "歌曲消失了"，更难查。
      */
     public static List<TrackEntry> visible(List<TrackEntry> entries, int capabilities) {
         if (entries == null || entries.isEmpty()) {

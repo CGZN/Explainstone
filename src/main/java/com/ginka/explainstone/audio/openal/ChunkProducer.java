@@ -16,7 +16,7 @@ import com.ginka.explainstone.audio.PcmSource;
  * <p><b>seek = 重开文件 + 解码丢弃</b>（不是字节跳转）：Ogg 的 granulepos 跳页能做，但需要一套
  * 额外的页索引；而"解码丢弃"实现简单、行为确定，5 分钟曲子跳到 3 分钟只要 0.1–0.3 秒。
  *
- * <p>缓冲只用 64KB 队列 + 一块 16KB 暂存：**绝不整段常驻 PCM**（整段常驻一首就是 53MB）。
+ * <p>缓冲只有 8×16KB 的队列（≈128KB）+ 一块 16KB 暂存：**绝不整段常驻 PCM**（整段常驻一首就是 53MB）。
  *
  * <p>它只依赖 {@link PcmSource}，所以能脱离 OpenAL 单测（这对"点了播放没声音"这类问题很值）。
  */
@@ -71,6 +71,15 @@ final class ChunkProducer {
         closed = true;
         worker.interrupt();
         queue.clear();
+        // **等它真的停下**（上限 200ms）：{@code pcm.close()} 在解码线程的 finally 里，
+        // 不等的话调用方以为"已释放"，而那一份解码器（连同 Opus/Vorbis 的缓冲）还挂在
+        // 一个正在退出的线程上——连续换歌时会短暂叠几份，几十兆的量级。
+        // 上限而不是无限等：解码器要是对中断没反应，宁可漏一份缓冲，也不能把客户端线程卡住。
+        try {
+            worker.join(200L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void decodeLoop(long startMs) {

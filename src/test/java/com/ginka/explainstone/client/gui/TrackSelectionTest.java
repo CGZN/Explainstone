@@ -227,7 +227,7 @@ public class TrackSelectionTest {
     }
 
     /**
-     * 4.3.14：全局同步之后，**已提交的列表要能回到界面上**。
+     * 全局同步之后，**已提交的列表要能回到界面上**。
      *
      * <p>只调 {@link TrackSelection#clear()} 的话 `seeded` 仍是 true，{@code seed} 从此再也不填——
      * 用户看到的就是"按一下全局同步，列表清成 0 首，只有关掉重开才回来"。

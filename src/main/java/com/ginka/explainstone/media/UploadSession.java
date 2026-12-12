@@ -8,7 +8,7 @@ import java.security.MessageDigest;
 import com.ginka.explainstone.net.ChunkPlan;
 
 /**
- * 一次上传的**现场**：顺序收片 → 写临时文件 → 边收边算 sha1 → 收齐校验（b3）。
+ * 一次上传的**现场**：顺序收片 → 写临时文件 → 边收边算 sha1 → 收齐校验。
  *
  * <p><b>为什么服务端还要自己算一遍 sha1</b>（决策 U）：客户端说"这是 id X"只是一句声明。
  * 不复算的话，任何一个改过的客户端都能往服务端写一份"内容不是 X 却顶着 X 的名字"的文件，

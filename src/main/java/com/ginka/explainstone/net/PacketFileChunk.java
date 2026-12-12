@@ -1,14 +1,10 @@
 package com.ginka.explainstone.net;
 
-import com.ginka.explainstone.client.FileFetcher;
 import com.ginka.explainstone.media.TrackId;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 服务端 → 客户端：id 的一份文件的第 index 片。id 13（按内容寻址；8 号已退役，不复用）。
@@ -25,6 +21,8 @@ public class PacketFileChunk implements IMessage {
     private long totalBytes;
     private int index;
     private byte[] data = new byte[0];
+    /** 解析阶段判定为畸形（null = 正常）。畸形分片由客户端入口丢掉，等下一拍重问。 */
+    private String malformed;
 
     public PacketFileChunk() {
     }
@@ -65,14 +63,37 @@ public class PacketFileChunk implements IMessage {
         return data;
     }
 
+    public String malformed() {
+        return malformed;
+    }
+
     @Override
     public void fromBytes(ByteBuf buffer) {
-        id = ByteBufUtils.readUTF8String(buffer);
+        if (buffer.readableBytes() < 1) {
+            malformed = "包头不足";
+            return;
+        }
+        try {
+            id = ByteBufUtils.readUTF8String(buffer);
+        } catch (RuntimeException e) {
+            malformed = "编号读不出来";
+            return;
+        }
+        // id + total(8) + index(4) + length(4)
+        if (!buffer.isReadable(16)) {
+            malformed = "字段不足";
+            return;
+        }
         totalBytes = buffer.readLong();
         index = buffer.readInt();
         int length = buffer.readInt();
         if (length < 0 || length > ChunkPlan.CHUNK_BYTES) {
             // 越界长度当空片：宁可让上层判失败，也不在这里分配可疑大小的数组
+            data = new byte[0];
+            return;
+        }
+        if (!buffer.isReadable(length)) {
+            malformed = "数据不足（声称 " + length + " 字节）";
             data = new byte[0];
             return;
         }
@@ -87,20 +108,5 @@ public class PacketFileChunk implements IMessage {
         buffer.writeInt(index);
         buffer.writeInt(data.length);
         buffer.writeBytes(data);
-    }
-
-    public static class Handler implements IMessageHandler<PacketFileChunk, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketFileChunk message, MessageContext context) {
-            // 写盘、校验与重扫都放在客户端线程：FileFetcher 不是线程安全的，而 28KB 落盘是微秒级
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    FileFetcher.onChunk(message);
-                }
-            });
-            return null;
-        }
     }
 }

@@ -15,6 +15,8 @@ import com.ginka.explainstone.client.TrackAnalysisCache;
 import com.ginka.explainstone.audio.TrackAnalysis;
 import com.ginka.explainstone.client.SpeakerPlayback;
 import com.ginka.explainstone.logic.AdminAction;
+import com.ginka.explainstone.logic.LocalFile;
+import com.ginka.explainstone.logic.ClientSubcommand;
 import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.logic.TrackRef;
 import com.ginka.explainstone.media.CatalogFilter;
@@ -26,6 +28,7 @@ import com.ginka.explainstone.net.PacketSpeakerAction;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.speaker.PlayMode;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
+import com.ginka.explainstone.util.Log;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.command.CommandException;
@@ -66,7 +69,7 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  *   /es query             让服务端把这块此刻的实况回到聊天栏（排障用）
  *   /es near              附近所有讲解石一览
  *   /es test C418.ogg     调试：本设备直放一个文件（不经过方块）
- *   /es upload C418.ogg   把本设备 music/ 里的文件上传到服务端（b3）
+ *   /es upload C418.ogg   把本设备 music/ 里的文件上传到服务端
  *   /es upload C418.ogg confirm  服务端删过这首时，确认后重传
  *   /es server del <名字|sha1>   下架一首（仅管理员；sha1 可以是完整串或前 8 位）
  *   /es server rescan          立刻重扫服务端投放口，并审计 store/（仅管理员 / 控制台）
@@ -118,15 +121,19 @@ public class CommandExplainstone implements ICommand {
             return;
         }
 
-        String sub = args[0].toLowerCase(Locale.ROOT);
+        ClientSubcommand sub = ClientSubcommand.of(args[0]);
+        if (sub == null) {
+            replyRaw(player, getUsage(sender));
+            return;
+        }
         switch (sub) {
-            case "target":
+            case TARGET:
                 cmdTarget(player, args);
                 return;
-            case "list":
+            case LIST:
                 cmdList(player, args);
                 return;
-            case "add":
+            case ADD:
                 // 「全部加入」是 add 的一种实参：/es add all，不再有顶级的 /es all
                 if (isAllArg(args)) {
                     cmdSelectAll(player, true);
@@ -134,71 +141,68 @@ public class CommandExplainstone implements ICommand {
                     cmdEdit(player, args, true);
                 }
                 return;
-            case "del":
-            case "remove":
+            case DEL:
                 cmdEdit(player, args, false);
                 return;
-            case "none":
-            case "clear":
+            case NONE:
                 cmdSelectAll(player, false);
                 return;
-            case "show":
+            case SHOW:
                 cmdShow(player);
                 return;
-            case "play": {
+            case PLAY: {
                 BlockPos pos = target(player);
                 if (pos != null) {
                     resume(player, pos);
                 }
                 return;
             }
-            case "pause": {
+            case PAUSE: {
                 BlockPos pos = target(player);
                 if (pos != null) {
                     pause(player, pos);
                 }
                 return;
             }
-            case "stop": {
+            case STOP: {
                 BlockPos pos = target(player);
                 if (pos != null) {
                     send(player, "stop", PacketSpeakerAction.stop(pos));
                 }
                 return;
             }
-            case "vol":
+            case VOL:
                 cmdNumber(player, args, true);
                 return;
-            case "range":
+            case RANGE:
                 cmdNumber(player, args, false);
                 return;
-            case "mode":
+            case MODE:
                 cmdMode(player, args);
                 return;
-            case "status":
+            case STATUS:
                 cmdStatus(player);
                 return;
-            case "query":
+            case QUERY:
                 cmdQuery(player);
                 return;
-            case "near":
+            case NEAR:
                 cmdNear(player);
                 return;
-            case "upload":
+            case UPLOAD:
                 cmdUpload(player, args);
                 return;
-            case "server":
-            case "admin":
+            case SERVER:
                 cmdServer(args);
                 return;
-            case "reload":
+            case RELOAD:
                 // 与界面的「全局同步」同一个动作：命令与按钮都只调动作层，
                 // 免得两个入口给出不同的"刷新"含义（见 ClientRefresh）
                 ClientRefresh.forceAll();
                 reply(player, "msg.explainstone.reload.done",
                     String.valueOf(availableTracks().size()));
                 return;
-            case "adoptcache":
+            case ADOPTCACHE:
                 cmdAdoptCache(player);
                 return;
             default:
@@ -211,13 +215,9 @@ public class CommandExplainstone implements ICommand {
     /**
      * {@code /es adoptcache}：把本机 {@code cache/} 里"曲库没有"的内容收进 {@code store/}（U34）。
      *
-     * <p>客户端只发一个包，**不自己判改不改**：哪些内容算"曲库没有"、叫什么名字、实体放哪儿，
-     * 全是服务端 {@code CatalogStore#adoptCache} 的账（索引在那边）。单人存档里 {@code cache/}
-     * 与 {@code store/} 就在这台机器上，所以是"客户端发起、服务端执行"——与 {@code /es reload}
-     * 同一条分工。
-     *
-     * <p>多人下在本地就回绝：那边 {@code store/} 在服务端那台机器上，把本机缓存收进去谁都不会读
-     * （服务端还会再拦一次：它不替别人的曲库做决定）。
+     * <p>客户端只发一个包，**不判断改不改**：哪些算"曲库没有"、叫什么名字、实体放哪儿，全是
+     * 服务端 {@code CatalogStore#adoptCache} 的账。多人下在本地就回绝（服务端还会再拦一次：
+     * 它不替别人的曲库做决定）。
      */
     private void cmdAdoptCache(EntityPlayer player) {
         if (!GuiText.isSingleplayer()) {
@@ -358,6 +358,16 @@ public class CommandExplainstone implements ICommand {
         List<String> library = availableTracks();
         List<String> current = new ArrayList<String>(tracksOf(player, pos));
         boolean changed = false;
+        // 空列表 + 要删：**先说清"为什么删不掉"**，别回一句"没有变化"。
+        // 玩家刚在界面里勾过，很容易把"勾选（草稿）"当成"已经提交到方块"——
+        // 这两件事是分开的（决策 AS：界面要点「提交」才写方块）。
+        if (!add && current.isEmpty()) {
+            // 顺手要一份最新状态：快照滞后时这里读出来是空表，而服务端其实有列表
+            ModNetwork.sendToServer(PacketSpeakerAction.requestState(pos));
+            reply(player, "msg.explainstone.edit.list_empty");
+            Log.debug("cmd del empty pos=" + fmt(pos));
+            return;
+        }
         for (int i = 1; i < args.length; i++) {
             String name = resolveName(library, args[i]);
             if (name == null) {
@@ -379,7 +389,10 @@ public class CommandExplainstone implements ICommand {
             }
         }
         if (!changed) {
-            reply(player, "msg.explainstone.edit.unchanged");
+            // 带当前首数：只有"列表里有东西，但都不是你要删的那首"会走到这里
+            reply(player, "msg.explainstone.edit.unchanged", String.valueOf(current.size()));
+            Log.debug("cmd edit unchanged pos=" + fmt(pos) + " add=" + add
+                + " held=" + current.size());
             return;
         }
         // 按音频文件列表顺序重排：列表顺序 = 播放顺序（与旧界面一致）
@@ -396,9 +409,11 @@ public class CommandExplainstone implements ICommand {
                 ordered.add(name);
             }
         }
+        // 只回 send() 那句"已发送 tracks；两秒后 /es status 复核"，**不在这里打列表**：
+        // 此刻手上只有发送**前**的快照，打出来就是"列表现在 0 首"紧跟"列表 1 首（当前 = …）"——
+        // 两条单独看都是真的，一条是本地算的、一条是旧快照，合在一起就是前后矛盾。
+        // 要看列表就 /es show（或两秒后 /es status），那时回执已经回来了。
         send(player, "tracks", PacketSpeakerAction.tracks(pos, ordered));
-        reply(player, "msg.explainstone.edit.now", String.valueOf(ordered.size()));
-        printShow(player, pos);
     }
 
     /** `/es add all` 的第二种实参：只有 add 认它，`/es del all` 照旧当名字查。 */
@@ -517,7 +532,7 @@ public class CommandExplainstone implements ICommand {
     }
 
     /**
-     * 上传本设备 `music/` 里的一个文件到服务端（b3）。
+     * 上传本设备 `music/` 里的一个文件到服务端。
      *
      * <p>为什么入口是命令而不是"选方块"：上传与某一块方块无关——它改变的是**服务端音频文件列表**，
      * 上传完谁都能点。传完由服务端涨版本、广播，其他客户端 2 秒内就能看见。
@@ -922,27 +937,23 @@ public class CommandExplainstone implements ICommand {
     public List<String> getTabCompletions(MinecraftServer server, ICommandSender sender,
                                           String[] args, BlockPos pos) {
         if (args.length == 1) {
-            return Arrays.asList("target", "list", "add", "del", "none", "show", "play",
-                "pause", "stop", "vol", "range", "mode", "status", "query", "near",
-                "upload", "reload", "adoptcache", "server");
+            // 由子命令表生成：加一条命令不用再来改这一行
+            return ClientSubcommand.names();
         }
         if (args.length == 2 && "upload".equalsIgnoreCase(args[0])) {
-            // 补全本设备 music/ 里的 .ogg：文件名是上传时唯一要填的东西
-            File[] files = musicDir.isDirectory() ? musicDir.listFiles() : null;
+            // 补全本设备 music/ 里的 .ogg：文件名是上传时唯一要填的东西。
+            // **读扫描结果，不在这里 listFiles()**：补全跑在客户端主线程，而"磁盘 I/O 全在后台"
+            // 是这个包的既定分工（见 {@link LocalMusicIndex}）。代价是最多晚一个扫描节拍。
             List<String> out = new ArrayList<String>();
-            if (files != null) {
-                for (File file : files) {
-                    if (file.isFile()
-                        && file.getName().toLowerCase(Locale.ROOT).endsWith(".ogg")) {
-                        out.add(file.getName());
-                    }
-                }
+            for (LocalFile file : LocalMusicIndex.entries()) {
+                out.add(file.name());
             }
             return out;
         }
         if (args.length == 2 && ("server".equalsIgnoreCase(args[0])
             || "admin".equalsIgnoreCase(args[0]))) {
-            return Arrays.asList("whoami", "usage", "purge", "rescan", "adopt", "del", "delete");
+            // 由动作表生成：加一个动作不必再来改这一行（原来在这里手写一份，与枚举各维护）
+            return AdminAction.completions();
         }
         if (args.length == 3 && ("server".equalsIgnoreCase(args[0])
             || "admin".equalsIgnoreCase(args[0]))

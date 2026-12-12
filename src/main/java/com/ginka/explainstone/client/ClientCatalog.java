@@ -95,11 +95,6 @@ public final class ClientCatalog {
         return unavailable;
     }
 
-    /** 收到的答复次数（见字段注释）。界面用它判断"我刚要的那份回来了没有"。 */
-    public static long answers() {
-        return answers;
-    }
-
     /** 整份列表（不含名字映射）；不知道列表时返回空。只读快照，调用方别改。 */
     public static List<TrackEntry> entries() {
         return entries;

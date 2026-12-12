@@ -316,19 +316,7 @@ public final class WriteQueue {
         }
     }
 
-    /** 自上次压缩以来累计提交的追加字节数（压缩判据用）。 */
-    public static long appendedBytes(Kind kind) {
-        synchronized (LOCK) {
-            return APPENDED[kind.ordinal()];
-        }
-    }
 
-    /** 上次压缩写出的字节数（0 = 还没压缩过）。 */
-    public static long compactedBytes(Kind kind) {
-        synchronized (LOCK) {
-            return COMPACT_BYTES[kind.ordinal()];
-        }
-    }
 
     /**
      * 现在该压缩了吗：增量超过 {@link #MIN_COMPACT_BYTES}，或者超过上次全量的规模。
@@ -726,8 +714,11 @@ public final class WriteQueue {
                         // 已经有更新的全量在等着：它一定包含这一份的状态，旧的直接作废
                         Log.debug("write stale dropped file=" + name);
                     } else if (written == ENCODE_FAILED && RETRIED[slot]) {
-                        // 编码失败重试过一次还是同一份坏数据：丢掉这一份，**不放回槽里**
-                        // （放回去等于每次提交都再撞一次同一份坏内容）。增量行已在累积器里
+                        // 编码失败重试过两次：丢掉这一份，**不放回槽里**（放回去等于每次提交都再撞
+                        // 一次同一份坏内容）。但**必须让上层知道盘上已经缺了这批**：置 REBUILD，
+                        // 下一次看门狗会用当前内存状态整份重编一遍。不置的话索引会永久缺这些条目，
+                        // 而上层以为"版本已经持久化了"（{@code persistedVersion} 早就推过去了）。
+                        REBUILD[slot] = true;
                         Log.error("write dropped (encode) file=" + name);
                     } else if (!RETRIED[slot]) {
                         if (task.compact) {

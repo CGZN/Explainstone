@@ -10,16 +10,18 @@ import java.nio.file.Files;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.ClassRule;
 import org.junit.Test;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.testutil.ConfigDirRule;
 
 /**
  * {@link DropStore#purge()}：一次清空**投放口与拒收区两处**。
  *
  * <p>守的是三条边界（其余判据在 {@code DropCapacity} 的单测里）：
  * <ul>
- *   <li>两处都要清——只清投放口是 4.2.9 之前的行为，拒收区里的失败品会一直占到它自己的上限；</li>
+ *   <li>两处都要清——只清投放口，拒收区里的失败品会一直占到它自己的上限；</li>
  *   <li>投放口只删受管文件（{@code .ogg} / {@code .ogg.copy}），管理员放的说明书不碰；</li>
  *   <li>拒收区删全部普通文件、**不递归**——子目录不是我们放的，也不在上限统计口径里。</li>
  * </ul>
@@ -28,10 +30,13 @@ public class DropStorePurgeTest {
 
     private File root;
 
+    /** configDir 指到临时目录，类跑完还原原值并删掉（原来每用例建一个、再删掉）。 */
+    @ClassRule
+    public static final ConfigDirRule CONFIG = new ConfigDirRule();
+
     @Before
     public void setUp() throws IOException {
-        root = Files.createTempDirectory("explainstone-purge").toFile();
-        Explainstone.configDir = root;
+        root = CONFIG.root();
     }
 
     @After
@@ -48,11 +53,7 @@ public class DropStorePurgeTest {
                 sub.delete();
             }
         }
-        new File(mod, "music").delete();
-        reject.delete();
-        mod.delete();
-        root.delete();
-        Explainstone.configDir = null;
+        // 目录本身留着：下一个用例还要用同一个 root（目录与 configDir 由 CONFIG 收）
     }
 
     /** 只删这一层里的普通文件；子目录留给调用方自己处理。 */

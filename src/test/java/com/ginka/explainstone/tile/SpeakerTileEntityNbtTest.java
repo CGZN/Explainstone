@@ -1,0 +1,161 @@
+package com.ginka.explainstone.tile;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import java.util.Arrays;
+
+import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagList;
+import net.minecraft.nbt.NBTTagString;
+import net.minecraft.util.ResourceLocation;
+import net.minecraft.util.math.BlockPos;
+
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import com.ginka.explainstone.playback.PlaybackState;
+import com.ginka.explainstone.speaker.PlayMode;
+import net.minecraftforge.fml.common.registry.GameRegistry;
+
+/**
+ * {@code SpeakerTileEntity} 的 NBT 往返与读端防线。
+ *
+ * <p>字段表在存档与网络同步里都靠 {@code writeToNBT / readFromNBT} 这一对方法走，改坏了**不会崩、
+ * 不会打日志**，只会在"重进世界后列表空了"或"换维度后音量回去了"时被玩家发现。
+ *
+ * <p>两条纪律：① 写入的 12 个键**逐个**钉住，不接受"只测了四个也算往返"；
+ * ② 读端要能扛手改 / 损坏的 NBT——越界值夹回去、非法名丢掉、超长列表截断，而不是照单全收。
+ */
+public class SpeakerTileEntityNbtTest {
+
+    /** {@code writeToNBT} 写出的全部键。加字段时这里必须同步加，否则下面的循环会红。 */
+    private static final String[] KEYS = {
+        "Tracks", "ListVersion", "Volume", "AudibleRange", "Mode", "Current",
+        "Configured", "LastOperator", "State", "ElapsedMs", "DurationMs", "Anchor",
+    };
+
+    /**
+     * {@code TileEntity.writeToNBT} 会写 {@code id}，而那个 id 来自注册表——没注册就抛
+     * "missing a mapping"。测试里补一次（整个 JVM 只跑一次，不会重复）。
+     */
+    @BeforeClass
+    public static void registerTileEntity() {
+        GameRegistry.registerTileEntity(SpeakerTileEntity.class,
+            new ResourceLocation("explainstone", "speaker_nbt_test"));
+    }
+
+    @Test
+    public void roundTripKeepsEveryField() {
+        SpeakerTileEntity source = new SpeakerTileEntity();
+        source.setPos(new BlockPos(1, 64, 2));
+        source.setVolume(37);
+        source.setAudibleRange(30);
+        source.setMode(PlayMode.REPEAT_ONE);
+        source.setTracks(Arrays.asList("a.ogg", "b.ogg"));
+        source.setLastOperator("Steve");
+        source.reportDuration(60);
+        source.play(1000L);
+        NBTTagCompound tag = source.writeToNBT(new NBTTagCompound());
+
+        for (String key : KEYS) {
+            assertTrue("writeToNBT 漏了键 " + key, tag.hasKey(key));
+        }
+        assertEquals(37, tag.getInteger("Volume"));
+        assertEquals(30, tag.getInteger("AudibleRange"));
+        assertEquals("repeat_one", tag.getString("Mode"));
+        assertEquals("Steve", tag.getString("LastOperator"));
+        assertEquals(source.listVersion(), tag.getInteger("ListVersion"));
+        assertEquals(3000L, tag.getLong("DurationMs"));
+        // 锚点不是"现在"，是"现在 + 起播准备期"（{@code START_DELAY_TICKS}），客户端据此晚一点出声
+        assertEquals(source.anchorTick(), tag.getLong("Anchor"));
+        assertTrue("锚点应在播放时刻之后", tag.getLong("Anchor") > 1000L);
+        assertEquals(PlaybackState.PLAYING.ordinal(), tag.getInteger("State"));
+
+        SpeakerTileEntity restored = new SpeakerTileEntity();
+        restored.setPos(new BlockPos(1, 64, 2));
+        restored.readFromNBT(tag);
+
+        assertEquals(37, restored.getVolume());
+        assertEquals(30, restored.getAudibleRange());
+        assertEquals(PlayMode.REPEAT_ONE, restored.getMode());
+        assertEquals(Arrays.asList("a.ogg", "b.ogg"), restored.tracks());
+        assertEquals("Steve", restored.lastOperator());
+        assertEquals(source.listVersion(), restored.listVersion());
+        assertEquals(source.currentIndex(), restored.currentIndex());
+        assertEquals(3000L, restored.durationMs());
+        assertEquals(PlaybackState.PLAYING, restored.state());
+        assertEquals(source.anchorTick(), restored.anchorTick());
+    }
+
+    @Test
+    public void badValuesAreClampedNotTrusted() {
+        NBTTagList list = new NBTTagList();
+        list.appendTag(new NBTTagString("../escape.ogg"));
+        list.appendTag(new NBTTagString("ok.ogg"));
+        list.appendTag(new NBTTagString("ok.ogg"));
+        NBTTagCompound tag = new NBTTagCompound();
+        tag.setTag("Tracks", list);
+        tag.setInteger("Volume", 999);
+        tag.setInteger("AudibleRange", 99);
+        tag.setInteger("Current", 99);
+        tag.setString("Mode", "no_such_mode");
+
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(BlockPos.ORIGIN);
+        tile.readFromNBT(tag);
+
+        assertEquals(100, tile.getVolume());
+        assertEquals(48, tile.getAudibleRange());
+        assertEquals(PlayMode.SEQUENCE, tile.getMode());
+        assertEquals("非法名丢弃、重复名去重", Arrays.asList("ok.ogg"), tile.tracks());
+        assertEquals("越界下标夹到 size-1", 0, tile.currentIndex());
+    }
+
+    @Test
+    public void oversizedTrackListIsTruncated() {
+        NBTTagList list = new NBTTagList();
+        for (int i = 0; i < SpeakerTileEntity.MAX_TRACKS + 20; i++) {
+            list.appendTag(new NBTTagString("t" + i + ".ogg"));
+        }
+        NBTTagCompound tag = new NBTTagCompound();
+        tag.setTag("Tracks", list);
+
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(BlockPos.ORIGIN);
+        tile.readFromNBT(tag);
+
+        assertEquals(SpeakerTileEntity.MAX_TRACKS, tile.tracks().size());
+    }
+
+    @Test
+    public void missingKeysFallBackToDefaults() {
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(BlockPos.ORIGIN);
+        tile.readFromNBT(new NBTTagCompound());
+
+        assertEquals(100, tile.getVolume());
+        assertEquals(32, tile.getAudibleRange());
+        assertEquals(PlayMode.SEQUENCE, tile.getMode());
+        assertEquals(PlaybackState.STOPPED, tile.state());
+        assertEquals(1, tile.listVersion());
+        assertEquals("", tile.lastOperator());
+        assertTrue(tile.tracks().isEmpty());
+        assertFalse(tile.hasTracks());
+    }
+
+    @Test
+    public void emptyListSurvivesRoundTrip() {
+        SpeakerTileEntity source = new SpeakerTileEntity();
+        source.setPos(new BlockPos(0, 0, 0));
+        source.setTracks(Arrays.<String>asList());
+        NBTTagCompound tag = source.writeToNBT(new NBTTagCompound());
+
+        SpeakerTileEntity restored = new SpeakerTileEntity();
+        restored.setPos(new BlockPos(0, 0, 0));
+        restored.readFromNBT(tag);
+
+        assertTrue(restored.tracks().isEmpty());
+    }
+}

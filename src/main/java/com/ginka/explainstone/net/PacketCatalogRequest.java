@@ -3,10 +3,7 @@ package com.ginka.explainstone.net;
 import com.ginka.explainstone.media.Capability;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 客户端 → 服务端：我手上是第几版音频文件列表（id 6）。
@@ -28,8 +25,10 @@ public class PacketCatalogRequest implements IMessage {
     public static final int UNKNOWN = Integer.MIN_VALUE;
 
     private int knownVersion;
-    /** 客户端能力位（追加字段；读不到就是 0 = 只会 Vorbis）。 */
+    /** 客户端能力位；必需字段（见 {@link PacketClientHello} 的同类说明）。 */
     private int capabilities = Capability.NONE;
+    /** 解析阶段判定为畸形的原因；null = 正常。 */
+    private String malformed;
 
     public PacketCatalogRequest() {
     }
@@ -55,31 +54,24 @@ public class PacketCatalogRequest implements IMessage {
         return capabilities;
     }
 
+    public String malformed() {
+        return malformed;
+    }
+
     @Override
     public void fromBytes(ByteBuf buffer) {
+        // 两个 int 都是必需的：读不全就不要往下走（在 Netty 线程上抛异常 = 让玩家断线）
+        if (buffer.readableBytes() < 8) {
+            malformed = "字段不足（" + buffer.readableBytes() + " 字节）";
+            return;
+        }
         knownVersion = buffer.readInt();
-        // 追加字段：2.x 的请求里没有它，读不到就当"什么都不会"——正是我们想要的保守默认
-        capabilities = buffer.isReadable(4) ? buffer.readInt() : Capability.NONE;
+        capabilities = buffer.readInt();
     }
 
     @Override
     public void toBytes(ByteBuf buffer) {
         buffer.writeInt(knownVersion);
         buffer.writeInt(capabilities);
-    }
-
-    public static class Handler implements IMessageHandler<PacketCatalogRequest, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketCatalogRequest message, MessageContext context) {
-            final EntityPlayerMP player = context.getServerHandler().player;
-            player.getServerWorld().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    PacketCatalogDigest.sendCatalog(player, message.knownVersion, message.capabilities());
-                }
-            });
-            return null;
-        }
     }
 }

@@ -77,6 +77,12 @@ public final class OggCodec {
         if (data[pageStart + 4] != 0) {
             return Codec.UNKNOWN;
         }
+        // **这一页若标着 "continued"（header type 的 0x01 位），页内第一个"包"其实是上一页
+        // 续下来的片段**：按段表算出来的长度只是那半截，从它切出来的字节不是标识头。
+        // 头部包（BOS 页）按规范不会被拆页，所以这种页不必猜——直接判认不出。
+        if ((data[pageStart + 5] & 0x01) != 0) {
+            return Codec.UNKNOWN;
+        }
         int segments = data[pageStart + 26] & 0xFF;
         int tableStart = pageStart + 27;
         if (segments == 0 || tableStart + segments > length) {

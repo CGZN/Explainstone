@@ -5,20 +5,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-import com.ginka.explainstone.client.ClientSpeakerCache;
 import com.ginka.explainstone.media.CatalogBatch;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
-import com.ginka.explainstone.util.Log;
 
 import io.netty.buffer.ByteBuf;
-import net.minecraft.client.Minecraft;
-import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.text.TextComponentTranslation;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 
 /**
  * 服务端 → 客户端：一个方块的**曲目列表**（id 24），按 {@link #offset} 分批。
@@ -32,12 +25,12 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
  * 客户端收到快照发现版本与自己手上的不同，就发一条 {@code REQUEST_LIST} 来要；
  * 拿到的每一批按 {@code offset == 已收条数} 拼接，收满 {@code total} 才算完整。
  *
- * <p><b>单个名字的长度前缀用 int</b>，不是 {@code writeUTF8String} 的 short：
- * 那边超过 32767 字节会把长度写坏（见 {@link PacketSpeakerAction} 的同一条修复）。
+ * <p><b>单个名字的长度前缀用 int</b>，不是 {@code writeUTF8String} 的 2 字节 varint：
+ * 那边 16383 字节封顶、超了抛异常（见 {@link PacketSpeakerAction} 的同一条说明）。
  */
 public class PacketSpeakerList implements IMessage {
 
-    /** 单包载荷预算（字节），与目录列表同一条口径：低于 32767 留足包头余量。 */
+    /** 单包载荷预算（字节），与目录列表同一条口径（按带宽定，不是帧上限）。 */
     private static final int MAX_PAYLOAD = 24 * 1024;
     /** 单包条数硬上限，防构造超长包。 */
     private static final int MAX_NAMES_PER_PACKET = 512;
@@ -63,10 +56,13 @@ public class PacketSpeakerList implements IMessage {
         this.version = version;
         this.total = total;
         this.offset = offset;
-        this.names = names == null ? Collections.<String>emptyList() : names;
+        // **拷一份，不持有引用**：发送方传的是方块实体那张活表（编码在 Netty 线程，主线程随时可能 clear 它）。
+        // 拷贝发生在这里（主线程），所以包一旦造出来就与外界无关。
+        this.names = names == null
+            ? Collections.<String>emptyList() : new ArrayList<String>(names);
     }
 
-    public BlockPos getPos() {
+    public BlockPos pos() {
         return pos;
     }
 
@@ -114,8 +110,11 @@ public class PacketSpeakerList implements IMessage {
             costs[i] = costOf(all.get(i));
         }
         for (int[] batch : CatalogBatch.plan(costs, MAX_PAYLOAD, MAX_NAMES_PER_PACKET)) {
+            // **必须拷一份**：{@code all} 是方块实体那张活表（{@code unmodifiableList} 只挡写、不挡变），
+            // 而序列化发生在 Netty 线程上。这中间主线程一次 {@code setTracks} 就会 {@code clear()} 同一张表，
+            // 于是编码时遍历到一半表空了 —— CME 或半份名单，玩家看到的是断线或"名单少几首"。
             ModNetwork.sendTo(player, new PacketSpeakerList(at, version, all.size(), batch[0],
-                all.subList(batch[0], batch[1])));
+                new ArrayList<String>(all.subList(batch[0], batch[1]))));
         }
     }
 
@@ -175,31 +174,6 @@ public class PacketSpeakerList implements IMessage {
             byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
             buffer.writeInt(bytes.length);
             buffer.writeBytes(bytes);
-        }
-    }
-
-    public static class Handler implements IMessageHandler<PacketSpeakerList, IMessage> {
-
-        @Override
-        public IMessage onMessage(final PacketSpeakerList message, MessageContext context) {
-            // 与快照一样回主线程：拼装与刷新缓存都要碰渲染/世界
-            Minecraft.getMinecraft().addScheduledTask(new Runnable() {
-                @Override
-                public void run() {
-                    if (message.malformed() != null) {
-                        // 畸形批次整份丢弃：客户端会按版本重新要一次（见 ClientSpeakerCache）
-                        Log.warn("丢弃一批畸形的方块曲目列表：" + message.malformed());
-                        EntityPlayer player = Minecraft.getMinecraft().player;
-                        if (player != null) {
-                            player.sendMessage(new TextComponentTranslation(
-                                "msg.explainstone.state.bad", message.malformed()));
-                        }
-                        return;
-                    }
-                    ClientSpeakerCache.acceptList(message);
-                }
-            });
-            return null;
         }
     }
 }

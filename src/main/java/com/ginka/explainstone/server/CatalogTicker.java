@@ -75,10 +75,11 @@ public final class CatalogTicker {
         if (server == null) {
             return;
         }
-        // 每 tick 最多算一个文件的 sha1（决策 AG）：摊在 tick 里，秒级出结果又不卡服。
-        // 真正的读写发生在内部的后台线程上，这里只做"取一个名字 + 登记上一轮结果"，是几次 isFile()
+        // 哈希摊在 tick 里（决策 AG）：这里只做"收上一轮结果 + 按 hashThreads 投出新任务"，
+        // 真正的读文件发生在后台线程；每 tick 的投出量由 threadLimit 决定（专用服 1 路、集成服可多路），
+        // 不是固定一个文件。主线程这边只有几次 isFile()
         CatalogStore.pumpHashQueue(!server.isDedicatedServer());
-        // 上传会话的过期清理也走每 tick——它只判断"多久没片了"，不做 IO（b3）
+        // 上传会话的过期清理也走每 tick——它只判断"多久没片了"，不做 IO
         UploadStore.tick();
         // 删除账本的下发：内部只在第 200 拍（10 秒）比一次版本，变了才推
         DeletedSync.tick();
@@ -116,19 +117,19 @@ public final class CatalogTicker {
             return;
         }
         EntityPlayerMP player = (EntityPlayerMP) event.player;
-        // 先握手（协议版本 + OP 位 + 会话 id + 能力位），再报目录版本。
+        // 先握手（协议版本 + OP 位 + 会话 id），再报目录版本。
         // 顺序有意义：客户端拿到 ServerHello 才知道自己是管理员（界面据此决定画不画管理员区），
-        // 也才知道这个服务端会哪些可选包——删除账本就靠它，见 Protocol.FEATURE_DELETED_LIST
+        // 也才知道可以要删除账本（门槛保证对端认识 27/28，不协商能力位，见 PacketServerHello 的类注释）
         ModNetwork.sendTo(player, new PacketServerHello(Protocol.PROTOCOL_VERSION,
-            Permissions.level(player), Protocol.SESSION_NONE, Protocol.SERVER_FEATURES));
+            Permissions.level(player), Protocol.SESSION_NONE));
         CatalogStore.ensureScanned();
         PacketCatalogDigest.announce(player);
         // 玩家进入时也扫一次 `store/` 的孤儿（残片 / 没被引用的实体 → `rejected/`）。
         // 用登录这种"人员变动"的时刻而不是每 2 秒一次：`store/` 可能有几千个文件，
         // 一趟 listFiles 不该挂在扫描节拍上
         CatalogStore.sweepOrphans("login");
-        // **不在这里塞删除账本**：老客户端不认识 id 27，被动收到会直接断线。新客户端看到
-        // 握手的能力位之后自己会发 id 28 来要（见 ClientSession），一样是当场拿到
+        // 删除账本仍不在这里主动塞：客户端的 ClientSession 收到握手就发 id 28 来要一份，
+        // 那一次就是"当场拿到"，服务端这里多推一份只是重复
     }
 
     /** 下线：进行中的上传直接作废（他的客户端已经发不出片，留着只会等超时）。 */
@@ -138,9 +139,7 @@ public final class CatalogTicker {
             UploadStore.cancel(event.player.getUniqueID());
         }
         if (event.player instanceof EntityPlayerMP) {
-            // 推送名单跟着连接走：下次进服重新要，不能替一个已经不存在的连接记着
-            DeletedSync.forget((EntityPlayerMP) event.player);
-            // 分片额度也一起摘：下次进服从满额度开始，不带着上一局的计数
+            // 分片额度跟着连接走：下次进服从满额度开始，不带着上一局的计数
             ChunkBudget.forget(event.player.getUniqueID());
             // 下线时清一次 `store/` 的孤儿。放在 cancel 之后：他正在传的那份 `.part`
             // 已经被删或至少不在写了，清扫不会撞上一个还开着的句柄

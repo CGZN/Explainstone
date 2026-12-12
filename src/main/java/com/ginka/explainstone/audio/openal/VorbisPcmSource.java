@@ -163,11 +163,6 @@ final class VorbisPcmSource implements PcmSource {
             if (result == -1) {
                 continue;
             }
-            if (headerPackets < 3) {
-                info.synthesis_headerin(comment, packet);
-                headerPackets++;
-                continue;
-            }
             synthesize(packet);
         }
         return true;

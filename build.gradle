@@ -13,7 +13,7 @@ apply plugin: 'net.minecraftforge.gradle'
 apply plugin: 'eclipse'
 apply plugin: 'maven-publish'
 
-version = '4.4.13'
+version = '5.2.9'
 group = 'com.ginka.explainstone'
 archivesBaseName = 'explainstone'
 
@@ -26,18 +26,27 @@ tasks.withType(JavaCompile) {
 
 // 版本号有两处：这里的 version 与 Explainstone.VERSION 常量（FML 报的版本、acceptableRemoteVersions
 // 判定都用后者）。3.0.3 就因为只改了这里，jar 对内仍自称 3.0.2——编译前先对一次，别让它们再漂。
-compileJava.doFirst {
-    def src = file('src/main/java/com/ginka/explainstone/Explainstone.java').text
-    if (!src.contains('public static final String VERSION = "' + project.version + '"')) {
-        throw new GradleException("Explainstone.VERSION 与 build.gradle 的 version (${project.version}) 不一致")
-    }
-    // mcmod.info 也有一份版本号（mod 列表里显示的那份）。3.0.2–3.0.4 一直没人改它，
-    // 结果 jar 自报 3.0.4、mcmod.info 还写 3.0.2；一并纳入检查。
-    def meta = file('src/main/resources/mcmod.info').text
-    if (!meta.contains('"version": "' + project.version + '"')) {
-        throw new GradleException("mcmod.info 的 version 与 build.gradle 的 version (${project.version}) 不一致")
+// 独立任务而不是 compileJava.doFirst：只改 mcmod.info 时 compileJava 是 UP-TO-DATE、
+// doFirst 根本不会执行——那正是它要防的那次漂移。挂到编译与资源两条链上，任何一边变了都查。
+task validateVersion {
+    def expected = project.version
+    inputs.property('version', expected)
+    inputs.file('src/main/java/com/ginka/explainstone/Explainstone.java')
+    inputs.file('src/main/resources/mcmod.info')
+    doLast {
+        def src = file('src/main/java/com/ginka/explainstone/Explainstone.java').text
+        if (!src.contains('public static final String VERSION = "' + expected + '"')) {
+            throw new GradleException("Explainstone.VERSION 与 build.gradle 的 version (${expected}) 不一致")
+        }
+        def meta = file('src/main/resources/mcmod.info').text
+        if (!meta.contains('"version": "' + expected + '"')) {
+            throw new GradleException("mcmod.info 的 version 与 build.gradle 的 version (${expected}) 不一致")
+        }
     }
 }
+compileJava.dependsOn validateVersion
+processResources.dependsOn validateVersion
+check.dependsOn validateVersion
 
 minecraft {
     // The mappings can be changed at any time, and must be in the following format.

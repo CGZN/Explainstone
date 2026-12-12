@@ -6,6 +6,7 @@ import java.nio.file.Files;
 
 import com.ginka.explainstone.audio.AudioException;
 import com.ginka.explainstone.audio.PcmSource;
+import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.media.Codec;
 import com.jcraft.jogg.Packet;
 import com.jcraft.jogg.Page;
@@ -45,6 +46,17 @@ public final class OggFile {
      *                        例如多声道 Opus）、{@code IO}（读不到盘）
      */
     public static OggFile open(File file) throws IOException {
+        // **先看长度再读**：正常一首 3–6MB，但一份被换掉 / 手改 / 拷错的文件可能是几个 GB，
+        // `readAllBytes` 会直接 OOM，而这条路在客户端主线程上——OOM 就是崩游戏。
+        // 上限与上传同一个常量（{@link TransferLimits#MAX_TRACK_BYTES}），不要各写一份。
+        long declared = file.length();
+        if (declared > TransferLimits.MAX_TRACK_BYTES) {
+            // 用 UNSUPPORTED 而不是 CORRUPT：前者上层"安静跳过、不删文件"，后者会让缓存校验
+            // 删掉重下——对这种文件重下还是同一个超大文件。
+            throw new AudioException(AudioException.Kind.UNSUPPORTED,
+                "音频文件超过单曲上限（" + (TransferLimits.MAX_TRACK_BYTES >> 20) + " MiB）："
+                    + file.getName() + "（" + declared + " 字节）");
+        }
         byte[] bytes;
         try {
             bytes = Files.readAllBytes(file.toPath());
