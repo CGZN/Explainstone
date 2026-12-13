@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import com.ginka.explainstone.block.BroadcastTransmitterBlock;
 import com.ginka.explainstone.block.SongmelynBlock;
 import com.ginka.explainstone.block.SpeakerBlock;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
@@ -28,8 +29,8 @@ public final class ModBlocks {
     private static final List<Block> BLOCKS = new ArrayList<>();
 
     public static Block songmelynBlock;
-    // 广播发信器（U14）已撤出计划，这里不留空字段：一个恒为 null 的 public 静态字段迟早被谁
-    // 引用上，上线时才发现是空指针。
+    /** 广播发信器：**装饰品**（6.1.0）。U14 那条功能（广播源）仍撤出，这只是它的壳。 */
+    public static Block broadcastTransmitter;
 
     private ModBlocks() {
     }
@@ -39,7 +40,7 @@ public final class ModBlocks {
             return;
         }
         for (SpeakerVariant variant : SpeakerVariant.ACTIVE) {
-            // 四个变体共用同一套几何与判定，差异只在 registryName 与贴图
+            // 五个变体共用同一套几何与判定，差异只在 registryName 与贴图
             Block block = new SpeakerBlock();
             block.setRegistryName(Explainstone.MODID, variant.registryName);
             block.setUnlocalizedName(Explainstone.MODID + "." + variant.registryName);
@@ -52,6 +53,14 @@ public final class ModBlocks {
         songmelynBlock.setUnlocalizedName(Explainstone.MODID + ".songmelyn_block");
         songmelynBlock.setCreativeTab(ExplainstoneTab.INSTANCE);
         BLOCKS.add(songmelynBlock);
+
+        // 装饰用的广播发信器：只有外观与朝向，没有方块实体、不响应右键、不接红石（见方块类注释）。
+        // 放在最后 = 创造标签页里排在颂美铃之后，不影响讲解石排在前面。
+        broadcastTransmitter = new BroadcastTransmitterBlock();
+        broadcastTransmitter.setRegistryName(Explainstone.MODID, "broadcast_transmitter");
+        broadcastTransmitter.setUnlocalizedName(Explainstone.MODID + ".broadcast_transmitter");
+        broadcastTransmitter.setCreativeTab(ExplainstoneTab.INSTANCE);
+        BLOCKS.add(broadcastTransmitter);
     }
 
     public static List<Block> allBlocks() {

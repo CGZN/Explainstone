@@ -122,8 +122,8 @@ public class SpeakerBlock extends Block {
      *
      * <p>坑在这里：子类只覆写 {@link #getBoundingBox} / {@link #getCollisionBoundingBox} 不够，
      * 本类的三条判定路径根本不读那两个方法（它们分别走 {@code getSelectedBoundingBox}、
-     * {@code addCollisionBoxToList}、{@code collisionRayTrace}），于是颂美铃会按讲解石的
-     * 四层盒判定——**看着是薄片，实际占一整块**，选中框也照四层画。覆写点收在这里之后，
+     * {@code addCollisionBoxToList}、{@code collisionRayTrace}），于是颂美铃会按讲解石那个单盒判定
+     * ——**看着是薄片，实际占掉大半格**，选中框也照讲解石的盒子画。覆写点收在这里之后，
      * 再覆写形状只需要动一处。
      */
     public AxisAlignedBB[] layers(IBlockState state) {
@@ -133,8 +133,9 @@ public class SpeakerBlock extends Block {
     /**
      * 选中框（渲染轮廓）：原版只会画**一个**盒子，这里就交那一个。
      *
-     * <p>讲解石只有一个盒子（最小包围六面体），原版这一个就够画；多层形状才需要
-     * {@code client/SpeakerOutline} 在 {@code RenderWorldLastEvent} 里补画其余层。
+     * <p>讲解石只有一个盒子（最小包围六面体），原版这一个就够画。**不要为了"多盒轮廓"另写一套
+     * 补画**：多盒形状（旧模型那种分层）已经不存在，补画逻辑跟着删掉了；真要再引入多盒，
+     * 得连 {@code RenderWorldLastEvent} 那套一起重新设计，别只覆写 {@code layers} 就以为画得对。
      */
     @Override
     public AxisAlignedBB getSelectedBoundingBox(IBlockState state, World worldIn, BlockPos pos) {

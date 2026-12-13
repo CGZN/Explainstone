@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "explainstone:broadcast_transmitter"
+    },
+    "facing=east": {
+      "model": "explainstone:broadcast_transmitter",
+      "y": 90
+    },
+    "facing=south": {
+      "model": "explainstone:broadcast_transmitter",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "explainstone:broadcast_transmitter",
+      "y": 270
+    }
+  }
+}

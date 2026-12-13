@@ -18,7 +18,7 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  * <p>为什么需要它：单向的 {@code ServerHello}（登录时服务端主动发）拿不到"对面是谁"，
  * 服务端就没法判断该不该提醒"你俩版本不一样"。两端各报一次，握手才是双向的。
  *
- * <p><b>跨代联机在登录阶段就被 FML 拒掉</b>（{@code acceptableRemoteVersions = [5.0.0,6.0.0)}）：
+ * <p><b>跨代联机在登录阶段就被 FML 拒掉</b>（{@code acceptableRemoteVersions = [6.1.0,7.0.0)}）：
  * 读不懂新目录包的客户端硬放进来只会得到"列表空了"这种查不出原因的状态。同一代内协议号仍然只在
  * 线格式变化时才 +1，握手这里只负责报差异，不做拦截。
  *

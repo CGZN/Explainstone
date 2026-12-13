@@ -1,0 +1,10 @@
+{
+  "parent": "explainstone:block/speaker_base",
+  "textures": {
+    "light": "explainstone:blocks/speaker_stone_light",
+    "mid": "explainstone:blocks/speaker_stone_mid",
+    "dark": "explainstone:blocks/speaker_stone_dark",
+    "grille": "explainstone:blocks/speaker_grille_panel",
+    "particle": "explainstone:blocks/speaker_stone_mid"
+  }
+}

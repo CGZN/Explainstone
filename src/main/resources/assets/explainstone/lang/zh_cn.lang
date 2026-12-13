@@ -1,9 +1,12 @@
 itemGroup.explainstone=讲解石
+tile.explainstone.stone_speaker_block.name=石头讲解石
 tile.explainstone.cobblestone_speaker_block.name=圆石讲解石
 tile.explainstone.granite_speaker_block.name=花岗岩讲解石
 tile.explainstone.diorite_speaker_block.name=闪长岩讲解石
 tile.explainstone.andesite_speaker_block.name=安山岩讲解石
 tile.explainstone.songmelyn_block.name=颂美铃
+tile.explainstone.broadcast_transmitter.name=广播发信器
+item.explainstone.trumpet.name=特朗谱
 
 # ---- 界面（第一部分） ----
 # 每条界面文案备 .sp（单人存档）/ .mp（多人服）两份，紧跟其后；不带后缀那行是兜底，别删

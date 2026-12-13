@@ -18,7 +18,7 @@ import org.junit.Test;
  *
  * <p>两处都靠这一条守住：
  * <ul>
- *   <li>讲解石：四个变体共用几何母版 {@code models/block/speaker_base.json}，判定盒来自
+ *   <li>讲解石：五个变体共用几何母版 {@code models/block/speaker_base.json}，判定盒来自
  *       {@link SpeakerShape#singleBox(int)}。</li>
  *   <li>颂美铃：模型是 {@code models/block/songmelyn_block.json}，判定盒来自
  *       {@link SpeakerShape#wallBounds(int)}（改颂美铃的宽 / 高 / 贴墙深度时两者一起改，这里是那道闸）。</li>
@@ -54,10 +54,10 @@ public class SpeakerModelConsistencyTest {
         assertBox("songmelyn_block", union(readResource(WALL_MODEL)), SpeakerShape.wallBounds(0));
     }
 
-    /** 颂美铃模型是两个 element（后板 / 前面板）——正面凸出的铭牌已删。 */
+    /** 颂美铃模型是三个 element（贴墙垫板 / 前面板 / 徽章）——与上游 1.21 的模型同构。 */
     @Test
-    public void songmelynModelHasTwoElements() throws IOException {
-        assertEquals(2, countElements(readResource(WALL_MODEL)));
+    public void songmelynModelHasThreeElements() throws IOException {
+        assertEquals(3, countElements(readResource(WALL_MODEL)));
     }
 
     /**

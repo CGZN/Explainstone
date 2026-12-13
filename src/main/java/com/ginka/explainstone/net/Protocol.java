@@ -9,7 +9,7 @@ package com.ginka.explainstone.net;
  *
  * <p><b>版本号怎么用</b>：只在握手包里出现（{@link PacketClientHello} / {@link PacketServerHello}）。
  * 由它判定的"差异"只打日志、不主动断开——真正跨代联机在更早一步就被 FML 的
- * {@code acceptableRemoteVersions}（当前 {@code [5.0.0,6.0.0)}）拒掉，根本到不了这里。
+ * {@code acceptableRemoteVersions}（当前 {@code [6.1.0,7.0.0)}）拒掉，根本到不了这里。
  * <p>但**同代不等于同协议号**：5.x 里协议号可能是 3 也可能是 4，混版对端的字段未必都读得出。
  * 这里不做"同代就一定能读"的假设——各包自己的 {@code malformed} 兜底（整份丢弃）+ 这一行日志
  * 才是那道防线。

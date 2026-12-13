@@ -1,9 +1,27 @@
 {
   "type": "minecraft:crafting_shaped",
-  "pattern": ["SSS", "SRS"],
+  "pattern": [
+    " m ",
+    "mnm",
+    "mom"
+  ],
   "key": {
-    "S": { "item": "minecraft:stone", "data": 0 },
-    "R": { "item": "minecraft:redstone", "data": 0 }
+    "m": {
+      "item": "minecraft:wool",
+      "data": 0
+    },
+    "n": {
+      "item": "minecraft:noteblock",
+      "data": 0
+    },
+    "o": {
+      "item": "minecraft:observer",
+      "data": 0
+    }
   },
-  "result": { "item": "explainstone:songmelyn_block", "data": 0, "count": 1 }
+  "result": {
+    "item": "explainstone:songmelyn_block",
+    "data": 0,
+    "count": 1
+  }
 }

@@ -17,26 +17,27 @@ import org.junit.Test;
  *
  * <ol>
  *   <li><b>数值</b>：薄片要贴 {@code models/block/songmelyn_block.json} 的 elements——尤其 z 下界
- *       是 11.2（前面板本身），多留一分空隙会让正面一条点不到。</li>
+ *       是 10.8（徽章凸出的最前一点），多留一分空隙会让正面一条点不到。</li>
  *   <li><b>覆写点</b>：{@link SongmelynBlock} 必须覆写 {@code layers(IBlockState)}。坑在于
  *       只覆写 {@code getBoundingBox} / {@code getCollisionBoundingBox}，而父类的三条判定路径
- *       都读自己的 {@code layers}，薄片方块就会按讲解石的四层盒判定。这条用例是纯反射，
+ *       都读自己的 {@code layers}，薄片方块就会按讲解石那个单盒判定。这条用例是纯反射，
  *       不实例化方块，跑得很快——它守的是"别再退回去只覆写那两个方法"。</li>
  * </ol>
  */
 public class SongmelynShapeTest {
 
     /**
-     * 模型 elements 的并集（单位 1/16 格）：x 2.5–13.5、y 0–15、z 11.2–15.9。
+     * 模型 elements 的并集（单位 1/16 格）：x 1.6–14.4、y 1.2–15.2、z 10.8–15.9。
      *
-     * <p>前面板宽 11、高 15，底面正好落在方块底面上（y 从 0 起）；正面贴图是 11×15 的格子画，
-     * 1 格 = 1/16 格，两者是 1:1 的。
+     * <p>取自上游 {@code explainstone-and-songmelyn}（1.21）的 {@code songmelyn_block}：
+     * 垫板 + 前面板 + 徽章三块。z 下界 10.8 由徽章出（比前面板再往北凸 0.4），
+     * z 上界 15.9 是贴墙的那一面。
      */
-    private static final double MIN_X = 2.5 / 16.0;
-    private static final double MIN_Y = 0.0 / 16.0;
-    private static final double MIN_Z = 11.2 / 16.0;
-    private static final double MAX_X = 13.5 / 16.0;
-    private static final double MAX_Y = 15.0 / 16.0;
+    private static final double MIN_X = 1.6 / 16.0;
+    private static final double MIN_Y = 1.2 / 16.0;
+    private static final double MIN_Z = 10.8 / 16.0;
+    private static final double MAX_X = 14.4 / 16.0;
+    private static final double MAX_Y = 15.2 / 16.0;
     private static final double MAX_Z = 15.9 / 16.0;
 
     @Test

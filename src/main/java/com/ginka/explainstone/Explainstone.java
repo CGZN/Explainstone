@@ -35,25 +35,29 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  * 不写它时 FML 的默认校验要求客户端与服务端的**版本号逐字相同**，握手直接拒收
  * （聊天栏 "Server Mod rejections: Requires version X but client has Y."，连接断开）。
  *
- * <p>当前取 `[5.0.0,6.0.0)`（决策 BZ），协议号是 4：没有"追加字段 + 读不到取默认"的兜底，
- * 所以**与 4.4 及更老双向都不通**。
+ * <p>当前取 `[6.1.0,7.0.0)`（决策 BZ）。下限跟着"动了本地资源"的版本走：6.0.0 加方块变体
+ * 抬到 6.0.0，6.0.3 换掉颂美铃的模型、贴图与判定盒又抬到 6.0.3，6.1.0 又加进两个装饰件
+ * （广播发信器方块 + 特朗谱物品）再抬到 6.1.0。协议号仍是 4：没有
+ * "追加字段 + 读不到取默认"的兜底，所以**与 5.x 及更老双向都不通**。
+ * 6.0.1 / 6.0.2 只换配方 JSON——配方是服务端注册表里的事、两端不一致也照样连得上——
+ * 那两版没有跟着动下限。
  * 下限由"两端必须一致的本地资源与判定"决定——外观、碰撞箱与选中框都是**客户端本地**的东西，
  * 两端不一致时同一个方块长得不一样、能点到的地方也不一样；与其"能连但看着不一样"，不如在
  * 握手阶段就明确拒掉。**凡改模型、贴图或判定盒，就把下限抬到当版。**
  *
- * <p>上限 `[6.0.0)` 目前只是"下一代"的占位：5.0 线还没有 6.x 计划。
+ * <p>上限 `7.0.0` 目前只是"下一代"的占位：6.x 线还没有 7.x 计划。
  *
  * <p>区间左闭右开，**上限必须高于本版**（否则会把自己拒掉）。这个范围由**客户端与服务端两侧
  * 各自的 jar** 提供，判定时两边都会检查。
  */
 @Mod(modid = Explainstone.MODID, name = Explainstone.NAME, version = Explainstone.VERSION,
-     acceptableRemoteVersions = "[5.0.0,6.0.0)",
+     acceptableRemoteVersions = "[6.1.0,7.0.0)",
      acceptedMinecraftVersions = "[1.12,1.13)")
 public class Explainstone {
 
     public static final String MODID = "explainstone";
     public static final String NAME = "explainstone";
-    public static final String VERSION = "5.2.9";
+    public static final String VERSION = "6.1.1";
 
     /** 客户端聊天行首的标识。**不翻译**：它是标识不是句子；放在一处，免得两处各写一遍。 */
     public static final String CHAT_PREFIX = "\u00A7b[Explainstone] \u00A7r";
@@ -91,6 +95,7 @@ public class Explainstone {
         // 触发 CreativeTabs 的构造登记（必须在方块设置 creativeTab 之前）
         ExplainstoneTab.INSTANCE.getClass();
         ModBlocks.register();
+        ModItems.register();
         // 网络通道两个端都要建；判别器与方向在 PacketIds 那张表里，照着注册
         ModNetwork.init();
         // C→S 的落点表。两端都登记没坏处：服务端的 Side 决定了它只在服务端被调用

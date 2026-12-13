@@ -1,17 +1,21 @@
 {
   "type": "minecraft:crafting_shaped",
   "pattern": [
-    "SSS",
-    "SRS",
-    "SSS"
+    " m ",
+    "mnm",
+    "mom"
   ],
   "key": {
-    "S": {
+    "m": {
       "item": "minecraft:stone",
       "data": 1
     },
-    "R": {
-      "item": "minecraft:redstone",
+    "n": {
+      "item": "minecraft:noteblock",
+      "data": 0
+    },
+    "o": {
+      "item": "minecraft:observer",
       "data": 0
     }
   },

@@ -16,18 +16,19 @@ import net.minecraft.world.IBlockAccess;
  *
  * <p><b>判定必须落在 {@link #layers}</b>：父类的选中框走 {@code getSelectedBoundingBox}、
  * 碰撞走 {@code addCollisionBoxToList}、准星走 {@code collisionRayTrace}，三条路径都读父类
- * 自己的 {@code layers}，根本不看 {@code getBoundingBox}——只覆写后者的话，颂美铃会**按讲解石的
- * 四层台阶盒判定**：薄片外面一整格都被挡住、选中框画的也是讲解石那四层。这里统一覆写
+ * 自己的 {@code layers}，根本不看 {@code getBoundingBox}——只覆写后者的话，颂美铃会**按讲解石那个
+ * 单盒判定**：薄片所在的那一格按讲解石的外形被挡住、选中框画的也是讲解石那个盒子。这里统一覆写
  * {@link #layers}，一个薄片盒，三处判定同源。
  *
  * <p>薄片数值由 {@link SpeakerShape#wallBounds(int)} 从 {@code models/block/songmelyn_block.json}
- * 的 elements 算出（朝北：x 2.5–13.5、y 0–15、z 11.2–15.9，单位 1/16 格），其余朝向按
+ * 的 elements 算出（朝北：x 1.6–14.4、y 1.2–15.2、z 10.8–15.9，单位 1/16 格），其余朝向按
  * {@code blockstate} 的 {@code y: 90/180/270} 顺时针旋转。**别再把数字抄回这里**：抄一份就会和
  * 模型走散，正面上薄薄一条就点不到。
  *
- * <p>正面是一张 11×15 的格子画，贴图 1 格正好等于 1/16 格，所以宽 11、高 15、底面贴地这几个数
- * 与贴图像素是 1:1 的。碰撞箱与选中框始终读同一份 {@code SpeakerShape.WALL_NORTH}，
- * 改模型就必须改它，单测会拦住漏改。
+ * <p>模型与贴图来自上游 {@code explainstone-and-songmelyn}（1.21）的 {@code songmelyn_block}：
+ * 垫板 + 前面板 + 徽章三块，面板四角由 2px 的小圆角改成直角。正面贴图 128×128 铺在前面板
+ * 12.8×14 上，所以 **10 px = 1 单位**，别再按"1 格 = 1/16 格"换算。碰撞箱与选中框始终读同一份
+ * {@code SpeakerShape.WALL_NORTH}，改模型就必须改它，单测会拦住漏改。
  */
 public class SongmelynBlock extends SpeakerBlock {
 

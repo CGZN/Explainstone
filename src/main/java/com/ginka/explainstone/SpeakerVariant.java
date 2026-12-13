@@ -6,14 +6,16 @@ import java.util.List;
 /**
  * 讲解石的材质变体。
  *
- * <p><b>四个变体共用同一套几何</b>（母版 {@code models/block/speaker_base.json}），
- * 差别只在贴图：圆石 / 花岗岩 / 闪长岩 / 安山岩各三张明暗档（{@code _light} / {@code _mid} /
+ * <p><b>五个变体共用同一套几何</b>（母版 {@code models/block/speaker_base.json}），
+ * 差别只在贴图：基础款 / 圆石 / 花岗岩 / 闪长岩 / 安山岩各三张明暗档（{@code _light} / {@code _mid} /
  * {@code _dark}）加一张共用的栅格 {@code speaker_grille_panel}。
  *
- * <p><b>不保留不带前缀的基础款</b>（{@code explainstone:stone_speaker_block}）：
- * 四个带石头前缀的变体已经覆盖了"贴什么石头"的全部用途，基础款只是多一份重复的模板。
+ * <p><b>基础款「石头讲解石」</b>（{@code explainstone:stone_speaker_block}）是上游 {@code Explanation-Stone}
+ * 那块 {@code stone_speaker} 的原样外观，6.0.0 从上游重新导入（贴图就是上游的
+ * {@code stone_light} / {@code stone_mid} / {@code stone_dark}，未做调色）；它排在第一个，
+ * 也是创造模式标签页的图标。
  *
- * <p><b>扩展方式</b>：把需要的枚举项加进 {@link #ACTIVE}，再补四件事即可：
+ * <p><b>扩展方式</b>：把需要的枚举项加进 {@link #ACTIVE}，再补五件事即可：
  * <ol>
  *   <li>{@code assets/explainstone/blockstates/<registryName>.json}</li>
  *   <li>{@code assets/explainstone/models/block/<registryName>.json}
@@ -26,14 +28,15 @@ import java.util.List;
  */
 public enum SpeakerVariant {
 
+    STONE("stone_speaker_block"),
     COBBLESTONE("cobblestone_speaker_block"),
     GRANITE("granite_speaker_block"),
     DIORITE("diorite_speaker_block"),
     ANDESITE("andesite_speaker_block");
 
-    /** 已启用的变体：四个（没有不带前缀的基础款）。 */
+    /** 已启用的变体：五个（基础款 + 四种石纹）。 */
     public static final List<SpeakerVariant> ACTIVE = Arrays.asList(
-        COBBLESTONE, GRANITE, DIORITE, ANDESITE);
+        STONE, COBBLESTONE, GRANITE, DIORITE, ANDESITE);
 
     public final String registryName;
 

@@ -1,19 +1,21 @@
 {
   "parent": "minecraft:block/block",
+  "credit": "from explainstone-and-songmelyn (1.21) models/block/songmelyn_block.json; corners squared off",
   "textures": {
     "particle": "explainstone:blocks/songmelyn_body",
     "body": "explainstone:blocks/songmelyn_body",
-    "front": "explainstone:blocks/songmelyn_front"
+    "front": "explainstone:blocks/songmelyn_front",
+    "badge": "explainstone:blocks/songmelyn_badge"
   },
   "elements": [
     {
       "from": [
-        3.41,
+        2.0,
         1.6,
-        12.65
+        14.6
       ],
       "to": [
-        12.59,
+        14.0,
         14.8,
         15.9
       ],
@@ -76,13 +78,13 @@
     },
     {
       "from": [
-        2.5,
-        0,
+        1.6,
+        1.2,
         11.2
       ],
       "to": [
-        13.5,
-        15,
+        14.4,
+        15.2,
         14.6
       ],
       "faces": {
@@ -91,8 +93,76 @@
           "uv": [
             0,
             0,
-            11,
-            15
+            16,
+            16
+          ]
+        },
+        "south": {
+          "texture": "#body",
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ]
+        },
+        "east": {
+          "texture": "#body",
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ]
+        },
+        "west": {
+          "texture": "#body",
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ]
+        },
+        "up": {
+          "texture": "#body",
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ]
+        },
+        "down": {
+          "texture": "#body",
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ]
+        }
+      }
+    },
+    {
+      "from": [
+        6.6,
+        12.1,
+        10.8
+      ],
+      "to": [
+        9.4,
+        14.9,
+        11.22
+      ],
+      "faces": {
+        "north": {
+          "texture": "#badge",
+          "uv": [
+            0,
+            0,
+            16,
+            16
           ]
         },
         "south": {
@@ -142,6 +212,5 @@
         }
       }
     }
-
   ]
 }

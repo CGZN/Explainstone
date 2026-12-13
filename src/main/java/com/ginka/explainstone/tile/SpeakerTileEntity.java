@@ -24,7 +24,7 @@ import net.minecraft.network.play.server.SPacketUpdateTileEntity;
 import net.minecraft.tileentity.TileEntity;
 
 /**
- * 讲解石 / 颂美铃 / 广播发信器共用的方块实体。
+ * 讲解石 / 颂美铃共用的方块实体。广播发信器（6.1.0）只是装饰品，没有方块实体、不用这个类。
  *
  * <p>字段分两组（见 PLAN 3.4）：
  * <ul>
