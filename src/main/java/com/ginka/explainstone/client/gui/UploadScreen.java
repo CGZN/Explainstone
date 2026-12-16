@@ -50,8 +50,8 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  *
  * <p><b>版式</b>：入口是主界面的「新增音频文件」，与主界面共用同一套左栏（{@link Sidebar}）——
  * 刷新 / 全部上传 / 打开文件夹 / 重新扫描本地歌曲 / 打开格式转换网站；返回只剩 ESC。
- * 左栏跟 {@link Chrome} 一起缩放，顶部提示的上沿与左栏第一格对齐；右侧内容区（提示、进度、列表、
- * 状态行）的字号不缩放。
+ * 左栏按钮用原版尺寸（20px 高、9px 字，与 Esc 菜单同大），顶部提示的上沿与左栏第一格对齐；
+ * 右侧内容区（提示、进度、列表、状态行）的字号与左栏一致。
  *
  * <p>顶部什么都不写：列表上沿与左栏第一格（「全局同步」）**同一条线**。进度 / 排队那一句画在
  * **列表下方、状态行上方**——它说的是"正在发生什么"，和底部那些话归在一起；只在真有任务时
@@ -76,11 +76,12 @@ public class UploadScreen extends GuiScreen {
      * 直接画到标题与按钮上（实测 227×105 整页叠字）。这里的口径是**停止显示**，不是继续挤：
      * 左栏排不完、或进度 + 至少一行列表 + 状态行装不下，就只留一句提示。
      *
-     * <p>标题竖排到最左边，左栏让出 {@link Layout#TITLE_W} 一列：180 + 12 = 192。
-     * 下限 160 是实测过的边界（再低连一行列表加状态行都放不下），顶部与列表两次往上收都
-     * 没有让最小尺寸往下改。
+     * <p>标题竖排到最左边，左栏整体让出 {@link Layout#TITLE_W} 一列，左栏宽 98：两侧留白各 6、
+     * 右侧内容区至少留 97 → 6 + 12 + 98 + 6 + 97 + 6 = 225。
+     * 下限高度 160 是实测过的边界（左栏下边界 128，离 {@code height-PAD} 还远；
+     * 再低连一行列表加状态行都放不下）。
      */
-    private static final int MIN_W = 180 + Layout.TITLE_W;
+    private static final int MIN_W = 225;
     private static final int MIN_H = 160;
 
     private final SpeakerScreen parent;
@@ -135,8 +136,8 @@ public class UploadScreen extends GuiScreen {
         }
         for (Sidebar.Slot slot : sidebar.slots()) {
             if (slot.isButton()) {
-                // MiniButton：贴图与文案一起缩到 0.75（见 Chrome），尺寸由 Sidebar 给
-                buttonList.add(new MiniButton(slot.id, slot.x, slot.y, slot.w, slot.h, slot.label));
+                // 原版 GuiButton：按钮高 20、9px 字，与 Esc 菜单的按钮同大；尺寸由 Sidebar 给
+                buttonList.add(new GuiButton(slot.id, slot.x, slot.y, slot.w, slot.h, slot.label));
             }
         }
         LocalMusicIndex.requestRefresh();
@@ -572,7 +573,7 @@ public class UploadScreen extends GuiScreen {
             return;
         }
         // 标题竖排在界面最左边、上下居中：与主界面同一条口径，整串旋转 270°
-        ChromeText.drawVertical(fontRenderer, GuiText.format("gui.explainstone.upload.title"),
+        VerticalTitle.draw(fontRenderer, GuiText.format("gui.explainstone.upload.title"),
             Layout.titleLeft(), height, 0xFFFFFF);
         // 顶部什么都不写：列表上沿与左栏第一格同一条线（见 listTop），
         // 进度 / 排队那一句挪到列表下方、状态行上方。

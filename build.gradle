@@ -13,7 +13,7 @@ apply plugin: 'net.minecraftforge.gradle'
 apply plugin: 'eclipse'
 apply plugin: 'maven-publish'
 
-version = '6.1.1'
+version = '6.2.1'
 group = 'com.ginka.explainstone'
 archivesBaseName = 'explainstone'
 
@@ -140,7 +140,7 @@ jar {
     exclude 'META-INF/maven/**'
     manifest {
         attributes([
-            "Specification-Title": "explainstone",
+            "Specification-Title": "Explainstone",
             "Specification-Vendor": "Explainstone 1.12.2 port",
             "Specification-Version": "${version}",
             "Implementation-Title": project.name,

@@ -16,10 +16,10 @@ public class LayoutTest {
 
     @Test
     public void contentPaneStartsRightOfTheSidebar() {
-        // 6（留白）+ 12（竖排标题列）+ 65（左栏）+ 6（留白）
-        assertEquals(89, Layout.contentLeft());
-        assertEquals(190 - 89 - 6, Layout.contentWidth(190));
-        assertEquals(480 - 89 - 6, Layout.contentWidth(480));
+        // 6（留白）+ 12（竖排标题列）+ 98（左栏）+ 6（留白）
+        assertEquals(122, Layout.contentLeft());
+        assertEquals(190 - 122 - 6, Layout.contentWidth(190));
+        assertEquals(480 - 122 - 6, Layout.contentWidth(480));
     }
 
     @Test
@@ -47,9 +47,10 @@ public class LayoutTest {
     public void sideFieldsHugTheBottomOfTheColumn() {
         // 最后一行输入框的下边缘正好在 height-6
         assertEquals(216, Layout.sideFieldY(222, 1) + Layout.SIDE_FIELD_H);
-        assertEquals(190, Layout.sideFieldsTop(222));
-        // 第二行在第一行下面隔 2px：190 + 12 + 2 = 204
-        assertEquals(204, Layout.sideFieldY(222, 1));
+        // 块高 34（16 + 2 + 16）：222 高的窗口里块顶在 222 - 6 - 34 = 182
+        assertEquals(182, Layout.sideFieldsTop(222));
+        // 第二行在第一行下面隔 2px：182 + 16 + 2 = 200
+        assertEquals(200, Layout.sideFieldY(222, 1));
         // 窗口长高时整块跟着往下走，不留在半空：240 高时下边缘仍是 height-6
         assertEquals(234, Layout.sideFieldY(240, 1) + Layout.SIDE_FIELD_H);
     }
@@ -58,11 +59,19 @@ public class LayoutTest {
     public void sideFieldRightEdgeMatchesTheButtons() {
         // 标签 + 框宽 + 2px（GuiTextField 那圈外框 1px + 贴图最外一列的纯黑 1px）= 列宽：
         // 框的右边缘与「新增音频文件」**看得见的**右边缘齐平
-        // 17（标签）+ 46（框）+ 2（外框）= 65（列宽）
-        assertEquals(65, Layout.SIDE_W);
-        assertEquals(46, Layout.SIDE_FIELD_W);
+        // 36（标签）+ 60（框）+ 2（外框）= 98（列宽）
+        assertEquals(98, Layout.SIDE_W);
+        assertEquals(60, Layout.SIDE_FIELD_W);
         assertEquals(Layout.SIDE_W,
             Layout.SIDE_LABEL_W + Layout.SIDE_FIELD_W + Layout.FIELD_FRAME);
+    }
+
+    @Test
+    public void sideLabelColumnFitsTheWidestTranslatedLabel() {
+        // 9px 原版字体下英文 "Volume" 宽 33px（"Range" 30px），标签列留 36 才不会压到输入框
+        assertTrue(Layout.SIDE_LABEL_W >= 33);
+        // 中文两字 18px、英文最宽标签 33px 都放得下；输入框仍够显示三位数字（18px）
+        assertTrue(Layout.SIDE_FIELD_W >= 18);
     }
 
     @Test
@@ -116,37 +125,45 @@ public class LayoutTest {
 
     @Test
     public void mainPageFitsAtItsMinimumWindow() {
-        // 左栏 9 格 + 3 条线从 6 起到 170，输入块上沿 190：留 20px 不叠
+        // 左栏 9 格 + 3 条线从 6 起到 221：6 + 8×21 + 3×9 + 20 = 221
         int sideBottom = Layout.SIDE_TOP + 8 * Sidebar.BTN_STEP + 3 * Sidebar.DIV_H + Sidebar.BTN_H;
-        assertEquals(170, sideBottom);
-        // 最小宽度 190 + 12（竖排标题列）= 202
-        assertTrue(Layout.fits(202, 222, 202, 222, sideBottom, Layout.SIDE_FIELDS_H, 1));
+        assertEquals(221, sideBottom);
+        // 最小宽度 6+12+98+6+107+6 = 235；高度 262 时输入块顶边 222，不压左栏
+        assertTrue(Layout.fits(235, 262, 235, 262, sideBottom, Layout.SIDE_FIELDS_H, 1));
         // 再窄 1px、再矮 1px 都不行
-        assertFalse(Layout.fits(201, 222, 202, 222, sideBottom, Layout.SIDE_FIELDS_H, 1));
-        assertFalse(Layout.fits(202, 221, 202, 222, sideBottom, Layout.SIDE_FIELDS_H, 1));
+        assertFalse(Layout.fits(234, 262, 235, 262, sideBottom, Layout.SIDE_FIELDS_H, 1));
+        assertFalse(Layout.fits(235, 261, 235, 262, sideBottom, Layout.SIDE_FIELDS_H, 1));
+    }
+
+    @Test
+    public void commonFullHdAutoWindowStillFits() {
+        // 1920×1080 自动 GUI 缩放 4 → 480×270：只比下限高 8px，必须排得下
+        int sideBottom = Layout.SIDE_TOP + 8 * Sidebar.BTN_STEP + 3 * Sidebar.DIV_H + Sidebar.BTN_H;
+        assertTrue(Layout.fits(480, 270, 235, 262, sideBottom, Layout.SIDE_FIELDS_H, 1));
     }
 
     @Test
     public void sideColumnMustLeaveRoomForTheFields() {
-        // 多一个按钮就会压到「音量」那一行：190 是输入块的上沿（数值见上面那组），191 就是重叠
-        assertTrue(Layout.fits(202, 222, 202, 222, 190, Layout.SIDE_FIELDS_H, 1));
-        assertFalse(Layout.fits(202, 222, 202, 222, 191, Layout.SIDE_FIELDS_H, 1));
+        // 多一个按钮就会压到「音量」那一行：262 高时输入块顶边是 222，222 正好贴住、
+        // 223 就越过输入块（GuiTextField 外框还要再上探 1px，所以最低高度里已含这 1px）
+        assertTrue(Layout.fits(235, 262, 235, 262, 222, Layout.SIDE_FIELDS_H, 1));
+        assertFalse(Layout.fits(235, 262, 235, 262, 223, Layout.SIDE_FIELDS_H, 1));
     }
 
     @Test
     public void uploadPageHasNoSideFields() {
-        // 左栏到 99，页高 160：154 是"贴底"的极限；最小宽度 180 + 12 = 192
-        assertTrue(Layout.fits(192, 160, 192, 160, 99, 0, 1));
-        assertTrue(Layout.fits(192, 160, 192, 160, 154, 0, 1));
-        assertFalse(Layout.fits(192, 160, 192, 160, 155, 0, 1));
-        assertFalse(Layout.fits(191, 160, 192, 160, 99, 0, 1));
+        // 左栏到 128，页高 160：154 是"贴底"的极限；最小宽度 6+12+98+6+97+6 = 225
+        assertTrue(Layout.fits(225, 160, 225, 160, 128, 0, 1));
+        assertTrue(Layout.fits(225, 160, 225, 160, 154, 0, 1));
+        assertFalse(Layout.fits(225, 160, 225, 160, 155, 0, 1));
+        assertFalse(Layout.fits(224, 160, 225, 160, 128, 0, 1));
     }
 
     @Test
     public void longStatusTextSoaksUpTheList() {
-        // 至少留一行：listBottom - 7 >= 12。222 高时状态行折到 18 行就不行了
-        assertFalse(Layout.fits(202, 222, 202, 222, 170, Layout.SIDE_FIELDS_H, 18));
-        assertTrue(Layout.fits(202, 222, 202, 222, 170, Layout.SIDE_FIELDS_H, 17));
+        // 至少留一行：262 高时 listBottom - 7 要 >= 12；状态行折到 22 行就不行了
+        assertFalse(Layout.fits(235, 262, 235, 262, 221, Layout.SIDE_FIELDS_H, 22));
+        assertTrue(Layout.fits(235, 262, 235, 262, 221, Layout.SIDE_FIELDS_H, 21));
     }
 
     @Test

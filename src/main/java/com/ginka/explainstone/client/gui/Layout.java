@@ -14,7 +14,7 @@ package com.ginka.explainstone.client.gui;
  *       {@link #listBottom} 不需要给输入框让位。</li>
  *   <li><b>标题在最左一列竖排</b>（{@link #TITLE_W}），两页的最小宽度都含这一列；列表背景框
  *       只包住整数行（{@link #rowsBottom}），底部不留只有底色的空行。</li>
- *   <li><b>标题是整串旋转 270°</b>（见 {@code ChromeText#drawVertical}），所以顶部没有标题带：
+ *   <li><b>标题是整串旋转 270°</b>（见 {@link VerticalTitle#draw}），所以顶部没有标题带：
  *       {@link #SIDE_TOP} = {@link #PAD}，四条边一样宽。</li>
  *   <li><b>输入框的宽扣掉 {@link #FIELD_FRAME}</b>：{@code GuiTextField} 会在 width 之外
  *       多画一圈 1px 边框，不扣就比按钮的右边缘多伸出去 1～2px。</li>
@@ -57,12 +57,17 @@ public final class Layout {
      */
     public static final int ROW_TOP = 1;
 
-    /** 左栏底部输入框的高度（原 16 → 12）。 */
-    public static final int SIDE_FIELD_H = Chrome.px(16);
+    /** 左栏底部输入框的高度：原版 {@code GuiTextField} 的 16px。 */
+    public static final int SIDE_FIELD_H = 16;
     /** 两个输入框之间的缝。 */
     public static final int SIDE_FIELD_GAP = 2;
-    /** 输入框左边留给标签（「音量」/「范围」）的宽。 */
-    public static final int SIDE_LABEL_W = Chrome.px(22);
+    /**
+     * 输入框左边留给标签（「音量」/「范围」）的宽。
+     *
+     * <p>按 9px 原版字体下最宽的英文标签算："Volume" 33px，留 3px 缝 → 36。
+     * 中文「音量」18px 也在里面，标签与输入框不会叠在一起。
+     */
+    public static final int SIDE_LABEL_W = 36;
     /**
      * 输入框右边缘要多让出来的 2px。
      *
@@ -144,9 +149,10 @@ public final class Layout {
     /**
      * 列表背景框的**下边界**：最后一行网格的底边，不是 {@link #listBottom}。
      *
-     * <p>为什么单列一个：{@code listBottom - listTop} 一般除不尽 {@link #ROW_H}（222 高时余 11px），
+     * <p>为什么单列一个：{@code listBottom - listTop} 一般除不尽 {@link #ROW_H}
+     * （例如 262 高、一行状态时 (242 − 7) ÷ 12 余 7px），
      * 背景框若一直画到 {@code listBottom}，底下就多出一条**只有底色、没有任何内容**的地方——
-     * 11px 与 12px 的行高看起来就是"多了一行空的"。
+     * 7px 与 12px 的行高看起来就是"多了一行空的"。
      *
      * <p>点击 / 滚动的命中范围也跟着用这个值，否则空白那一条点下去还会切换列表里不存在的行。
      */

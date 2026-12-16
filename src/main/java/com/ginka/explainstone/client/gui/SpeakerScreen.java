@@ -36,9 +36,10 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  * <p><b>布局</b>：动作全部在左栏（{@link Sidebar}），右侧只剩列表 + 状态行。左栏自上而下分四组：
  * 刷新 / 播放三键 → 勾选三键 → 提交 / 提交并播放 → 播放模式 / 新增音频文件。
  *
- * <p>左栏跟 {@link Chrome} 一起缩一档，三连按钮铺满整列、与其它按钮左右边缘对齐；音量 / 范围在
- * **左栏底部**；播放模式在「新增音频文件」之上（左栏没有再加分隔线）。按钮列的位置由
- * {@link Sidebar} 算，内容区由 {@link Layout} 算，这个类只管"点下去做什么"。
+ * <p>左栏按钮与文字使用原版尺寸（20px 高、9px 字，与 Esc 菜单的按钮同大），三连按钮铺满整列、
+ * 与其它按钮左右边缘对齐；音量 / 范围在**左栏底部**；播放模式在「新增音频文件」之上
+ * （左栏没有再加分隔线）。按钮列的位置由 {@link Sidebar} 算，内容区由 {@link Layout} 算，
+ * 这个类只管"点下去做什么"。
  *
  * <p>不做的事：分页（Edit / Latest / NowPlaying 三合一）、本地独有曲目进列表、「应用更改」/
  * 「加载当前播放列表」/「全部缓存」、冲突子页面、删除记录提示。完整界面见 PLAN 的 U13。
@@ -88,15 +89,15 @@ public class SpeakerScreen extends GuiScreen {
     /**
      * 低于这个尺寸不再排版，只画一句「窗口太小」。
      *
-     * <p>左栏 8 个按钮格 + 3 条分隔线的下边界是 170（6 + 8×16 + 3×7 + 15，`SidebarTest` 钉着它），
-     * 而底部还要钉两个输入框（块高 26，上沿在 {@code height-32}）：222 高时 170 ≤ 190，余 20px。
-     * 这是 U13 的硬约束：不放宽下限。
+     * <p>左栏 9 个按钮格 + 3 条分隔线的下边界是 221（`SidebarTest` 钉着它），而底部还要钉两个
+     * 输入框（块高 34，块顶在 {@code height-40}，{@code GuiTextField} 的外框还要再上探 1px）：
+     * 262 高时块顶 222、外框 221，正好不压住最下面那个按钮（底边 221）。再矮就会叠上。
      *
-     * <p>标题竖排到最左边，左栏整体让出 {@link Layout#TITLE_W} 一列，所以宽度加这一列：
-     * 190 + 12 = 202。**高度不变**——标题是竖着排的，多出来的那一列只吃宽度。
+     * <p>标题竖排到最左边，左栏整体让出 {@link Layout#TITLE_W} 一列，左栏宽 98：两侧留白各 6、
+     * 右侧内容区至少留 107 → 6 + 12 + 98 + 6 + 107 + 6 = 235。
      */
-    private static final int MIN_W = 190 + Layout.TITLE_W;
-    private static final int MIN_H = 222;
+    private static final int MIN_W = 235;
+    private static final int MIN_H = 262;
 
     /** 当前打开着的那个界面（回执要找到它）。同一时刻最多一个。 */
     private static SpeakerScreen opened;
@@ -184,8 +185,8 @@ public class SpeakerScreen extends GuiScreen {
             if (!slot.isButton()) {
                 continue;
             }
-            // MiniButton 而不是 GuiButton：贴图与文案一起缩到 0.75（见 Chrome）
-            GuiButton button = new MiniButton(slot.id, slot.x, slot.y, slot.w, slot.h, slot.label);
+            // 原版 GuiButton：按钮高 20、9px 字，与 Esc 菜单的按钮同大
+            GuiButton button = new GuiButton(slot.id, slot.x, slot.y, slot.w, slot.h, slot.label);
             buttonList.add(button);
             if (slot.id == BTN_SEND_PLAY) {
                 sendPlayButton = button;
@@ -243,25 +244,21 @@ public class SpeakerScreen extends GuiScreen {
     /**
      * 音量 / 范围两个框：钉在**左栏底部**，上下排两行。
      *
-     * <p><b>坐标是"÷0.75"之后的值</b>：{@code GuiTextField} 只会按自己的坐标系画与判点击，
-     * 想让它跟着字号一起缩，只能把逻辑坐标换算给它，再由 {@link ChromeText#drawField} 整体缩放画
-     * 出来。点击坐标同样要换算，见 {@link #mouseClicked}。换算函数是 {@link Chrome#inv(int)}。
+     * <p>用原版 {@code GuiTextField}（16px 高、9px 字），坐标就是界面坐标。
      */
     private void buildFields() {
         int x = Layout.sideLeft() + Layout.SIDE_LABEL_W;
-        volumeField = scaledField(0, x, Layout.sideFieldY(height, 0));
+        volumeField = newTextField(0, x, Layout.sideFieldY(height, 0));
         volumeField.setMaxStringLength(3);
-        rangeField = scaledField(1, x, Layout.sideFieldY(height, 1));
+        rangeField = newTextField(1, x, Layout.sideFieldY(height, 1));
         rangeField.setMaxStringLength(2);
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
         volumeField.setText(String.valueOf(snapshot == null ? 100 : snapshot.volume));
         rangeField.setText(String.valueOf(snapshot == null ? 16 : snapshot.audibleRange));
     }
 
-    /** 按 {@link Chrome#inv(int)} 换算坐标后建一个输入框（尺寸与位置都是"逻辑"的那一份）。 */
-    private GuiTextField scaledField(int id, int x, int y) {
-        return new GuiTextField(id, fontRenderer,
-            Chrome.inv(x), Chrome.inv(y), Chrome.inv(FIELD_W), Chrome.inv(FIELD_H));
+    private GuiTextField newTextField(int id, int x, int y) {
+        return new GuiTextField(id, fontRenderer, x, y, FIELD_W, FIELD_H);
     }
 
     /**
@@ -427,7 +424,8 @@ public class SpeakerScreen extends GuiScreen {
      * 列表**背景框与命中范围**的下边界：最后一行网格的底边（见 {@link Layout#rowsBottom}）。
      *
      * <p>绘制与点击都用这一个。**不能**用 {@link Layout#listBottom}（"状态行之上、列表还能长到哪"）：
-     * 那个值与行高除不尽，222 高时余 11px，画出来就是底部那条"只有底色、没有任何内容"的空行。
+     * 那个值与行高除不尽（例如 262 高、一行状态时 (242 − 7) ÷ 12 余 7px），画出来就是底部那条
+     * "只有底色、没有任何内容"的空行。
      */
     private int listRowsBottom() {
         return Layout.rowsBottom(height, statusLines().size());
@@ -638,14 +636,12 @@ public class SpeakerScreen extends GuiScreen {
         if (volumeField == null || rangeField == null) {
             return;
         }
-        // 输入框是按"逻辑坐标 ÷ 0.75"建的（见 buildFields），点击坐标要按同一系数换算
-        int fx = Chrome.inv(mouseX);
-        int fy = Chrome.inv(mouseY);
-        if (volumeField.mouseClicked(fx, fy, mouseButton)) {
+        // 输入框与界面同一套坐标（原版字号）
+        if (volumeField.mouseClicked(mouseX, mouseY, mouseButton)) {
             rangeField.setFocused(false);
             return;
         }
-        if (rangeField.mouseClicked(fx, fy, mouseButton)) {
+        if (rangeField.mouseClicked(mouseX, mouseY, mouseButton)) {
             volumeField.setFocused(false);
             return;
         }
@@ -935,7 +931,7 @@ public class SpeakerScreen extends GuiScreen {
     /**
      * 音量 / 范围：钉在左栏底部，标签在框左侧、与框垂直居中。
      *
-     * <p>字号与框一起缩一档，所以标签用 {@link ChromeText} 画、框用 {@link ChromeText#drawField}。
+     * <p>标签用原版默认字体（9px）画，与输入框里的字同大；框直接调 {@code drawTextBox()}。
      */
     private void drawFields() {
         drawField(volumeField, GuiText.format("gui.explainstone.volume"), Layout.sideFieldY(height, 0));
@@ -943,9 +939,9 @@ public class SpeakerScreen extends GuiScreen {
     }
 
     private void drawField(GuiTextField field, String label, int y) {
-        ChromeText.draw(fontRenderer, label, Layout.sideLeft(),
-            y + (FIELD_H - Chrome.TEXT_H) / 2, 0xC0C0C0);
-        ChromeText.drawField(field);
+        fontRenderer.drawString(label, Layout.sideLeft(),
+            y + (FIELD_H - fontRenderer.FONT_HEIGHT) / 2, 0xC0C0C0);
+        field.drawTextBox();
     }
 
     /**
@@ -970,13 +966,13 @@ public class SpeakerScreen extends GuiScreen {
 
     /**
      * 竖排标题：整串横排文字顺时针旋转 270°，贴界面最左边、上下居中
-     * （见 {@link ChromeText#drawVertical}）。
+     * （见 {@link VerticalTitle#draw}）。
      *
-     * <p>字号保持原样不缩：它仍然是"玩家一眼要找的标题"，不是控件上的字。
+     * <p>字号用原版默认字体（9px）：它仍然是"玩家一眼要找的标题"，与正文同大。
      * 名字比页面还高时在顶端画省略号，不会排到页边之外。
      */
     private void drawVerticalTitle(String text) {
-        ChromeText.drawVertical(fontRenderer, text, Layout.titleLeft(), height, 0xFFFFFF);
+        VerticalTitle.draw(fontRenderer, text, Layout.titleLeft(), height, 0xFFFFFF);
     }
 
     /**

@@ -45,21 +45,21 @@ public class SidebarTest {
     }
 
     @Test
-    public void mainColumnEndsAt170() {
-        // 6（页边留白；顶边没有标题带）+ 8×16 + 3×7 + 15 = 170
-        assertEquals(170, mainColumn().bottom());
+    public void mainColumnEndsAt221() {
+        // 6（页边留白；顶边没有标题带）+ 8×21 + 3×9 + 20 = 221
+        assertEquals(221, mainColumn().bottom());
     }
 
     @Test
-    public void uploadColumnEndsAt99() {
-        // 6 + 4×16 + 15 + 2×7 = 99
-        assertEquals(99, uploadColumn().bottom());
+    public void uploadColumnEndsAt128() {
+        // 6 + 4×21 + 2×9 + 20 = 128
+        assertEquals(128, uploadColumn().bottom());
     }
 
     @Test
     public void bothColumnsFitTheirMinimumWindow() {
-        // 主界面 222 高：按钮列必须停在「音量」输入块（上沿 190）之上
-        assertTrue(mainColumn().bottom() <= Layout.sideFieldsTop(222));
+        // 主界面 262 高：按钮列必须停在「音量」输入块（顶边 222）之上，底边 221
+        assertTrue(mainColumn().bottom() <= Layout.sideFieldsTop(262));
         // 上传页 160 高、没有输入框：停在 height-6 之上即可
         assertTrue(uploadColumn().bottom() <= 160 - Layout.PAD);
     }
@@ -75,13 +75,23 @@ public class SidebarTest {
         assertEquals(Layout.sideLeft(), first.x);
         // 「停止」的右边缘与其它按钮同一条竖线
         assertEquals(Layout.sideLeft() + Sidebar.WIDTH, last.x + last.w);
-        // 三格同高、等距，中间的缝只有 1px
+        // 三格同高、等宽、等距，中间的缝只有 1px
         assertEquals(first.y, last.y);
         assertEquals(first.w, middle.w);
+        assertEquals(first.w, last.w);
         assertEquals(first.w + Sidebar.ROW3_GAP, middle.x - first.x);
         assertEquals(middle.w + Sidebar.ROW3_GAP, last.x - middle.x);
-        // 列宽除不尽时，最后一格吃掉余数：三格加两条缝正好等于列宽
+        // 列宽除尽：三格加两条缝正好等于列宽
         assertEquals(Sidebar.WIDTH, first.w + middle.w + last.w + 2 * Sidebar.ROW3_GAP);
+    }
+
+    @Test
+    public void row3CellsAreWideEnoughForEnglishAndChineseLabels() {
+        // 9px 原版字体下英文 "Pause" 宽 30px，三连格宽必须至少 32（左右各留 1px）
+        assertTrue(Sidebar.ROW3_W >= 32);
+        // 中文两字 18px 也放得下
+        assertTrue(Sidebar.ROW3_W >= 18);
+        assertEquals(32, Sidebar.ROW3_W);
     }
 
     @Test
@@ -129,7 +139,7 @@ public class SidebarTest {
     @Test
     public void lastButtonBottomIsNotCursor() {
         // cursor 会停在最后一项之后又走一步；bottom() 必须取真实的底边，
-        // 否则"刚好放得下"的窗口会被判成放不下（170 vs 171）
+        // 否则"刚好放得下"的窗口会被判成放不下（221 vs 222）
         Sidebar sidebar = new Sidebar(0, 0).button(1, "x");
         assertEquals(Sidebar.BTN_H, sidebar.bottom());
         assertTrue(sidebar.bottom() < 0 + Sidebar.BTN_STEP);
@@ -142,13 +152,14 @@ public class SidebarTest {
     }
 
     @Test
-    public void sizesFollowTheChromeScale() {
-        // 整列按 0.75 缩一档，尺寸不手写
-        assertEquals(Chrome.px(86), Sidebar.WIDTH);
-        assertEquals(Chrome.px(20), Sidebar.BTN_H);
+    public void sizesAreTheVanillaGuiSizes() {
+        // 与 Esc 菜单同一档：按钮高 20、默认字体 9px；列宽 98 = 3×32 + 2×1
+        assertEquals(98, Sidebar.WIDTH);
+        assertEquals(20, Sidebar.BTN_H);
         assertEquals(Sidebar.BTN_H + 1, Sidebar.BTN_STEP);
-        assertEquals(Chrome.px(9), Sidebar.DIV_H);
+        assertEquals(9, Sidebar.DIV_H);
         assertEquals((Sidebar.WIDTH - 2 * Sidebar.ROW3_GAP) / 3, Sidebar.ROW3_W);
         assertFalse(Sidebar.ROW3_W > Sidebar.WIDTH);
+        assertTrue(3 * Sidebar.ROW3_W + 2 * Sidebar.ROW3_GAP == Sidebar.WIDTH);
     }
 }

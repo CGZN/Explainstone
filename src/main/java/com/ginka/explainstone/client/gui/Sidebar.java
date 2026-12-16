@@ -11,23 +11,24 @@ import java.util.List;
  * 改一处漏一处——旧布局就是这样把按钮列的下边界和 {@code initGui} 的步进写成了两份，后来
  * 加一个按钮，状态行立刻压上去。
  *
- * <p><b>整列跟着字号缩一档</b>（见 {@link Chrome}）：列宽 65、按钮 15 高、步进 16、
- * 分隔线 7。三连按钮不再是"固定 27 居中"，而是**铺满整列**——{@code 播放} 的左边缘与其它按钮
- * 同一条竖线，{@code 停止} 的右边缘也与其它按钮同一条竖线。
+ * <p><b>整列与游戏自带界面同尺寸</b>：按钮高 20、字号 9px（原版默认字体），与 Esc 菜单的按钮
+ * 同大，界面直接用 {@code GuiButton} 画。列宽 98：三连按钮等分成三格、每格 32，中文两字（18px）
+ * 与英文 "Pause"（30px）都放得下且不碰边；"重新扫描本地歌曲" 这类整行标签也放得下。
+ * 音量 / 范围两个框的右边缘与整列按钮齐平，见 {@link Layout}。
  *
  * <p><b>这一层不碰渲染也不碰 MC</b>：它只产出 {@link Slot}（x/y/宽/高/文案/id），界面按 slot
- * 建 {@link MiniButton}、画分隔线。因此布局算术可以单测，且改版式不必动界面代码。
+ * 建 {@code GuiButton}、画分隔线。因此布局算术可以单测，且改版式不必动界面代码。
  */
 public final class Sidebar {
 
-    /** 列宽（原 86 缩到 65）。两侧留白见 {@link Layout#contentLeft()}。 */
-    public static final int WIDTH = Chrome.px(86);
-    /** 按钮高（原 20 → 15；{@link MiniButton} 会把贴图也缩到这个高度）。 */
-    public static final int BTN_H = Chrome.px(20);
-    /** 按钮步进：15 + 1px 缝，按钮之间看得出是两格而不是一整块。 */
+    /** 列宽。两侧留白见 {@link Layout#contentLeft()}。 */
+    public static final int WIDTH = 98;
+    /** 按钮高：原版 {@code GuiButton} 贴图就是 20 高，与 Esc 菜单按钮同高。 */
+    public static final int BTN_H = 20;
+    /** 按钮步进：20 + 1px 缝，按钮之间看得出是两格而不是一整块。 */
     public static final int BTN_STEP = BTN_H + 1;
-    /** 分隔线占的高度（线 1px + 上下各 3px 空白）。 */
-    public static final int DIV_H = Chrome.px(9);
+    /** 分隔线占的高度（线 1px + 上下各 4px 空白）。 */
+    public static final int DIV_H = 9;
     /**
      * 分隔线两端各收 1px。
      *
@@ -46,14 +47,14 @@ public final class Sidebar {
     /** 三连按钮之间的缝。 */
     public static final int ROW3_GAP = 1;
     /**
-     * 三连里每一格的宽。
+     * 三连里每一格的宽：{@code (98 - 2×1) / 3 = 32}，三格加两条缝正好 98。
      *
-     * <p>由列宽反推：{@code (65 - 2×1) / 3 = 21}，三格加两条缝正好 65。**不能**再写死 27——
-     * 那会让三连整体比列窄，也就做不到左右边缘对齐。
+     * <p>**不能**写死更小：英文 "Pause" 在 9px 字号下宽 30px，格宽至少 32 才左右都不碰边。
+     * 列宽刚好除尽，三格等宽、不再需要"最后一格吃掉余数"。
      */
     public static final int ROW3_W = (WIDTH - 2 * ROW3_GAP) / 3;
     /** 分隔线离上一格底边的距离。 */
-    private static final int DIV_INSET = Chrome.px(4);
+    private static final int DIV_INSET = 4;
 
     public enum Kind {
         /** 一个按钮（占满列宽或三连里的一格）。 */
@@ -121,10 +122,10 @@ public final class Sidebar {
      * 三连按钮（播放 / 暂停 / 停止那种）：**铺满整列**，三格等宽、只有 1px 的缝。
      *
      * <p>为什么三连而不是三行：这三件事是同一个动作的三个方向，摆在一行才看得出是一组；
-     * 两字中文在 21 宽里（0.75 号字约 14px）正好放得下。
+     * 两字中文（18px）与英文 "Pause"（30px）在 32 宽里都放得下。
      *
-     * <p>右端用"列宽减去已用的两格与两条缝"收尾，而不是三格都用 {@link #ROW3_W}：
-     * 列宽除不尽时（比如 65 ÷ 3），最后一格吃掉余数，右边缘才与其它按钮齐平。
+     * <p>右端按"列宽减去已用的两格与两条缝"收尾，而不是三格都直接用 {@link #ROW3_W}：
+     * 万一以后列宽除不尽，最后一格吃掉余数，右边缘仍与其它按钮齐平。
      */
     public Sidebar row3(int id1, String label1, int id2, String label2, int id3, String label3) {
         int x1 = left;
