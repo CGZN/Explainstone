@@ -36,7 +36,7 @@ public final class Layout {
     /** 左栏宽（与 {@link Sidebar#WIDTH} 同值；两处必须一致，{@link #contentLeft()} 靠它）。 */
     public static final int SIDE_W = Sidebar.WIDTH;
 
-    /** 折行文本的行距（右侧内容区，原字号）。 */
+    /** 折行文本的行距（右侧内容区，9px 默认字体）。 */
     public static final int LINE_H = 11;
     /** 列表行高。 */
     public static final int ROW_H = 12;

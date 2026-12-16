@@ -24,8 +24,8 @@ tasks.withType(JavaCompile) {
     options.encoding = 'UTF-8'
 }
 
-// 版本号有两处：这里的 version 与 Explainstone.VERSION 常量（FML 报的版本、acceptableRemoteVersions
-// 判定都用后者）。3.0.3 就因为只改了这里，jar 对内仍自称 3.0.2——编译前先对一次，别让它们再漂。
+// 版本号有三处必须同步：这里的 version、Explainstone.VERSION 常量与 mcmod.info 的 version。
+// 3.0.3 就因为只改了这里，jar 对内仍自称 3.0.2——编译前先对一次，别让它们再漂。
 // 独立任务而不是 compileJava.doFirst：只改 mcmod.info 时 compileJava 是 UP-TO-DATE、
 // doFirst 根本不会执行——那正是它要防的那次漂移。挂到编译与资源两条链上，任何一边变了都查。
 task validateVersion {

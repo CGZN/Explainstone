@@ -572,7 +572,7 @@ public class SpeakerScreen extends GuiScreen {
         return snapshot == null ? PlayMode.SEQUENCE : snapshot.mode;
     }
 
-    /** 按钮上的短文案（"顺序播放" / "单曲循环"）：长文案在 56 像素里放不下。 */
+    /** 按钮上的短文案（"顺序播放" / "单曲循环"）：长文案（英文 "In order (stops at the end)"）在同宽按钮里放不下。 */
     private String modeLabel() {
         return GuiText.format("gui.explainstone.mode.short." + displayMode().getId());
     }
