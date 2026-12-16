@@ -74,7 +74,7 @@
 | `/es target` | 选中最近的一块音箱（8 格内）；`/es target <x> <y> <z>` 指定坐标 |
 | `/es list` | 列出服务端目录里的曲目（带编号） |
 | `/es add <编号…>` / `/es del <编号…>` | 往方块列表里加 / 删曲目 |
-| `/es all` / `/es none` | 全选 / 全清（草稿） |
+| `/es add all` / `/es none` | 全选 / 全清 |
 | `/es show` | 显示方块当前的列表 |
 | `/es play` / `/es pause` / `/es stop` | 播放 / 暂停（保留进度）/ 停止 |
 | `/es vol <0-100>` / `/es range <8-48>` | 音量 / 可听范围 |

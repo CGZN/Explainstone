@@ -74,7 +74,7 @@ All commands have the short alias `/es`. Most subcommands need a target block se
 | `/es target` | Select the nearest speaker (within 8 blocks); `/es target <x> <y> <z>` selects specific coordinates |
 | `/es list` | List the tracks in the server catalog (with their numbers) |
 | `/es add <numbers…>` / `/es del <numbers…>` | Add / remove tracks in the block's list |
-| `/es all` / `/es none` | Select all / clear all (draft) |
+| `/es add all` / `/es none` | Select all / clear all |
 | `/es show` | Show the block's current list |
 | `/es play` / `/es pause` / `/es stop` | Play / pause (keeping progress) / stop |
 | `/es vol <0-100>` / `/es range <8-48>` | Volume / audible range |
