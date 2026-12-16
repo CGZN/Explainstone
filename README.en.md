@@ -1,4 +1,4 @@
-# Explainstone (explainstone-1.12) Mod
+# Explainstone (Explainstone-1.12) Mod
 
 [简体中文](README.md) | English
 
@@ -177,8 +177,8 @@ src/main/java/com/ginka/explainstone/
 - This mod is not a commercial project and is not intended for profit. Using it for profit is strongly discouraged. Unlawful use by others may face legal consequences.
 - Functionally, this mod can be considered similar to these two mods — [Explainstone and Songmelyn](https://github.com/3L96WW1/explainstone-and-songmelyn) and [Explanation-Stone](https://github.com/Mcking-Gong/Explanation-Stone) — while the technical details differ. Neither of those mods endorses this one.
 - The "Songmelyn" artwork in this mod is modified from artwork in [Explainstone and Songmelyn](https://github.com/3L96WW1/explainstone-and-songmelyn). That mod's author is [3L96WW1](https://github.com/3L96WW1), and other contributors include [these people](https://github.com/3L96WW1/explainstone-and-songmelyn/graphs/contributors).
-- The "explainstone" artwork in this mod is modified from [Explanation-Stone](https://github.com/Mcking-Gong/Explanation-Stone), whose author is [Mcking-Gong](https://github.com/Mcking-Gong).
-- Copyright of the explainstone texture assets belongs to Mojang.
+- The "Explainstone" artwork in this mod is modified from [Explanation-Stone](https://github.com/Mcking-Gong/Explanation-Stone), whose author is [Mcking-Gong](https://github.com/Mcking-Gong).
+- Copyright of the Explainstone texture assets belongs to Mojang.
 - The build is based on Minecraft Forge and MCP, under their respective licenses.
 - Opus decoding uses **Concentus**, whose classes are bundled into the main jar; the full license text is in `LICENSE-concentus.txt` at the jar root.
 - If you have any objection to this repository, please contact the author.
@@ -186,4 +186,4 @@ src/main/java/com/ginka/explainstone/
 ## Feedback
 
 Please report problems and suggestions in this repository's Issues. When reporting a problem, please include:
-the game version, the Forge version, whether it was singleplayer, the mod version on both client and server, and the `explainstone`-related lines from `logs/latest.log`.
+the game version, the Forge version, whether it was singleplayer, the mod version on both client and server, and the `Explainstone`-related lines from `logs/latest.log`.

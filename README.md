@@ -1,4 +1,4 @@
-# 讲解石(explainstone-1.12)模组
+# 讲解石(Explainstone-1.12)模组
 
 简体中文 | [English](README.en.md)
 
@@ -188,4 +188,4 @@ src/main/java/com/ginka/explainstone/
 ## 反馈
 
 问题与建议请提到本仓库的 Issues。报告问题时请附上：
-游戏版本、Forge 版本、是否单人、客户端与服务端的模组版本，以及 `logs/latest.log` 里与 `explainstone` 相关的行。
+游戏版本、Forge 版本、是否单人、客户端与服务端的模组版本，以及 `logs/latest.log` 里与 `Explainstone` 相关的行。
