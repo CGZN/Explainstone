@@ -6,7 +6,7 @@ Note: this mod was developed with the help of AI. This README has been reviewed 
 
 Drop Ogg music onto your server and let everyone listen together through a placeable **speaker block**.
 
-> The current version is a stable release.
+> The 6.2 series is a long-term supported (LTS) bug-fix release.
 > Some known limitations remain — see "Known Limitations" at the end. Back up your world before upgrading or installing.
 
 ---
@@ -20,7 +20,7 @@ This mod is a from-scratch reimplementation that follows the gameplay of the **n
 ## What it does
 
 - **Explainstone + Songmelyn**: five stone materials — stone / cobblestone / granite / diorite / andesite.
-- **Two decorative pieces**: a Broadcast Transmitter (a block with four facings) and a Trumpet (held). Looks only — no GUI, no redstone, no crafting recipe; they are available from the creative inventory.
+- **A decorative piece**: a Broadcast Transmitter (a block with four facings). Looks only — no GUI, no redstone, no crafting recipe; it is available from the creative inventory.
 - **Play music**: these blocks play audio files supplied by the user. Besides play and stop, playback can be paused with progress retained.
 - **Manage playlists**: tick tracks in the GUI, then "Submit and play" does it in one step.
 - **Two playback modes**: sequential (stops at the end) and single-track repeat.
@@ -36,7 +36,7 @@ This mod is a from-scratch reimplementation that follows the gameplay of the **n
 | Game version | Minecraft **1.12.2** |
 | Mod loader | Minecraft Forge **14.23.5.2864** (recommended; versions such as 2859 will probably work too) |
 | Java | **Java 8** |
-| Installation | **Required on both client and server** (with one side missing, the handshake rejects you). **Only interoperates with 6.1.0 and later** — see "Known Limitations" below |
+| Installation | **Required on both client and server** (with one side missing, the handshake rejects you). **Only interoperates with 6.2.2 and later** — 6.2.1 and older cannot connect, see "Known Limitations" below |
 | Memory | 2 GB or more recommended for the server; the client can use whatever it normally does |
 
 ## Download
@@ -133,9 +133,10 @@ On a multiplayer server a client does not do this on other players' behalf: a de
 - **Only the Ogg container (`.ogg`) is accepted, with Vorbis and Opus codecs**. Files such as mp3 / flac / wav are not converted automatically.
 - **Use mono files if you want positional audio**: OpenAL only spatializes mono sources, so stereo sources sound like background music stuck to your face.
   Convert with `ffmpeg -i in.ogg -ac 1 out.ogg` (mono sources have had real positional audio since 3.0, verified in practice).
-- **Multiplayer requires 6.1.0**: the server's `acceptableRemoteVersions` is `[6.1.0,7.0.0)`, so **any client older than 6.1.0 is rejected at login when joining a 6.1.x server**; upgrade both ends to 6.1.0 or later (6.2.1 recommended).
+- **Multiplayer requires 6.2.2**: the server's `acceptableRemoteVersions` is `[6.2.2,7.0.0)`, so **any client older than 6.2.2 is rejected at login when joining a 6.2.2 server**; upgrade both ends to 6.2.2 or later.
   The symptom is a `Server Mod rejections` line in chat when joining, with the versions of both sides — this is not a network problem; upgrade both ends to the same version.
-  From 6.1.0 through 6.2.1 not a single byte changed on the wire, so these versions connect to each other; **6.x and 5.x or anything older do not connect in either direction**.
+  6.2.2 does not connect to older versions (the Trumpet item was removed, changing the registry and local resources); **6.x and 5.x or anything older do not connect in either direction**.
+- **The Trumpet item was removed in 6.2.2**: any Trumpet left in old worlds or inventories becomes a missing item; move them out before upgrading. The Broadcast Transmitter remains.
 - **In singleplayer, tracks may show as "not playable" for the first few seconds** after loading a world: the list has to arrive from the server first so a name can be mapped to a piece of content. It recovers by itself, no manual refresh needed. The same applies on multiplayer servers, though it is usually not noticeable.
 - **Single file limit 32 MiB**; a block's list holds at most **256 tracks**.
 

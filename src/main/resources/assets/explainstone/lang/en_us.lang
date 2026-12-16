@@ -6,7 +6,6 @@ tile.explainstone.diorite_speaker_block.name=Diorite Explainstone
 tile.explainstone.andesite_speaker_block.name=Andesite Explainstone
 tile.explainstone.songmelyn_block.name=Songmelyn
 tile.explainstone.broadcast_transmitter.name=Broadcast Transmitter
-item.explainstone.trumpet.name=Trumpet
 
 # ---- GUI (part 1) ----
 # Each string has .sp (singleplayer) and .mp (multiplayer) right below it; the plain line is the fallback, keep it

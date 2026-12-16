@@ -35,12 +35,12 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  * 不写它时 FML 的默认校验要求客户端与服务端的**版本号逐字相同**，握手直接拒收
  * （聊天栏 "Server Mod rejections: Requires version X but client has Y."，连接断开）。
  *
- * <p>当前取 `[6.1.0,7.0.0)`（决策 BZ）。下限跟着"动了本地资源"的版本走：6.0.0 加方块变体
- * 抬到 6.0.0，6.0.3 换掉颂美铃的模型、贴图与判定盒又抬到 6.0.3，6.1.0 又加进两个装饰件
- * （广播发信器方块 + 特朗谱物品）再抬到 6.1.0。协议号仍是 4：没有
- * "追加字段 + 读不到取默认"的兜底，所以**与 5.x 及更老双向都不通**。
+ * <p>当前取 `[6.2.2,7.0.0)`（决策 BZ / CF）。下限跟着"动了本地资源"的版本走：6.0.0 加方块变体
+ * 抬到 6.0.0，6.0.3 换掉颂美铃的模型、贴图与判定盒又抬到 6.0.3，6.1.0 又加进广播发信器方块与
+ * 特朗谱物品再抬到 6.1.0；6.2.2 删除特朗谱物品（注册表项、物品模型与贴图一并撤掉）又抬到 6.2.2。
+ * 协议号仍是 4：没有"追加字段 + 读不到取默认"的兜底，所以**与 5.x 及更老双向都不通**。
  * 6.0.1 / 6.0.2 只换配方 JSON——配方是服务端注册表里的事、两端不一致也照样连得上——
- * 那两版没有跟着动下限。6.1.1 与 6.2.x 只改客户端资源引用、界面与显示名，注册表与协议未动，
+ * 那两版没有跟着动下限。6.1.1 / 6.2.0 / 6.2.1 只改客户端资源引用、界面与显示名，注册表与协议未动，
  * 下限保持 6.1.0。
  * 下限由"两端必须一致的本地资源与判定"决定——外观、碰撞箱与选中框都是**客户端本地**的东西，
  * 两端不一致时同一个方块长得不一样、能点到的地方也不一样；与其"能连但看着不一样"，不如在
@@ -52,13 +52,13 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  * 各自的 jar** 提供，判定时两边都会检查。
  */
 @Mod(modid = Explainstone.MODID, name = Explainstone.NAME, version = Explainstone.VERSION,
-     acceptableRemoteVersions = "[6.1.0,7.0.0)",
+     acceptableRemoteVersions = "[6.2.2,7.0.0)",
      acceptedMinecraftVersions = "[1.12,1.13)")
 public class Explainstone {
 
     public static final String MODID = "explainstone";
     public static final String NAME = "Explainstone";
-    public static final String VERSION = "6.2.1";
+    public static final String VERSION = "6.2.2";
 
     /** 客户端聊天行首的标识。**不翻译**：它是标识不是句子；放在一处，免得两处各写一遍。 */
     public static final String CHAT_PREFIX = "\u00A7b[Explainstone] \u00A7r";
@@ -96,7 +96,6 @@ public class Explainstone {
         // 触发 CreativeTabs 的构造登记（必须在方块设置 creativeTab 之前）
         ExplainstoneTab.INSTANCE.getClass();
         ModBlocks.register();
-        ModItems.register();
         // 网络通道两个端都要建；判别器与方向在 PacketIds 那张表里，照着注册
         ModNetwork.init();
         // C→S 的落点表。两端都登记没坏处：服务端的 Side 决定了它只在服务端被调用
