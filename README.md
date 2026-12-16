@@ -1,4 +1,4 @@
-# 讲解石(Explainstone-1.12)模组
+# 讲解石(Explainstone)模组
 
 简体中文 | [English](README.en.md)
 
@@ -41,7 +41,7 @@
 
 ## 下载
 
-编译好的 jar 在 [Releases](https://github.com/CGZN/explainstone-1.12.2/releases) 页面。仅提供部分版本。
+编译好的 jar 在 [Releases](https://github.com/CGZN/Explainstone/releases) 页面。仅提供部分版本。
 
 若欲自行编译，请见文末「从源码构建」。
 

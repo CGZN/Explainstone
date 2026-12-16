@@ -1,4 +1,4 @@
-# Explainstone (Explainstone-1.12) Mod
+# Explainstone Mod
 
 [简体中文](README.md) | English
 
@@ -41,7 +41,7 @@ This mod is a from-scratch reimplementation that follows the gameplay of the **n
 
 ## Download
 
-Compiled jars are on the [Releases](https://github.com/CGZN/explainstone-1.12.2/releases) page. Only some versions are provided.
+Compiled jars are on the [Releases](https://github.com/CGZN/Explainstone/releases) page. Only some versions are provided.
 
 To build it yourself, see "Building from source" at the end.
 
