@@ -22,10 +22,10 @@ import com.ginka.explainstone.util.Log;
  * <ul>
  *   <li>统计与删除只认 {@code .ogg} 与它的半成品 {@code .ogg.copy}；别的文件（说明、备份、误放的
  *       {@code .mp3}）**不计入投放口用量**——它们马上会被挪进 {@code rejected/}（见下一条）；</li>
- *   <li>**格式错误的一律挪进 {@code rejected/}**：投放口只收 `limit.json` 里
+ *   <li>**格式错误的一律挪进 {@code rejected/}**：投放口只收 `settings.json` 里
  *       {@code dropFormats} 列出的扩展名（默认 {@code ogg}），别的文件（mp3 / flac / wav / 说明书 / 录像）
  *       在下一轮扫描时挪走并记一行 WARN。判据是 {@code logic/DropFormats}，**不读文件头**——
- *       每 2 秒给整个目录读一遍头是 IO 风暴，而"格式"这一层正是管理员在配置里看得见的东西；</li>
+ *       每个扫描节拍给整个目录读一遍头是 IO 风暴，而"格式"这一层正是管理员在配置里看得见的东西；</li>
  *   <li>**本类自己不碰 {@code store/}**：列表的真身在那里，删掉 {@code store/<sha1>.ogg} 等于悄悄下架
  *       一首歌；投放口只是"还能重建实体"的原件副本（PLAN 决策 AF / AI）。
  *        {@link CatalogStore#sweepOrphans(String)} 会把 `store/` 里**没有被任何条目引用**的
@@ -44,7 +44,7 @@ import com.ginka.explainstone.util.Log;
  * "列表有多大"而不是"这个目录占了多大"。管理员问的是后者。
  *
  * <p><b>投放口是文件系统，拦不住写入</b>：管理员往目录里拷东西时模组收不到任何事件，只能在下一次
- * 扫描（2 秒后）发现。所以这里的"拒收"一律是**事后处理**：超单文件的、格式不对的挪进 {@code rejected/}，
+ * 扫描（默认 1–2 秒后，间隔见 `settings.json`）发现。所以这里的"拒收"一律是**事后处理**：超单文件的、格式不对的挪进 {@code rejected/}，
  * 超总量的删掉最老的。
  */
 public final class DropStore {
@@ -53,11 +53,11 @@ public final class DropStore {
     private static final String REJECT_DIR = "rejected";
 
     /**
-     * 拒收区的检查间隔（次重扫）。150 × 2 秒 = 5 分钟。
+     * 拒收区的检查间隔（次重扫）。默认专用服 150 × 2 秒 = 5 分钟（随扫描间隔按比例变长）。
      *
      * <p>拒收区只会在"有文件被拒收"时变大，而那条路已经在挪完之后当场收口；这个节拍只是兜住
      * "管理员自己往 `rejected/` 里塞东西"这种我们收不到通知的情况。所以它慢一点没关系——
-     * 快起来的代价是每 2 秒对目录做一次 `listFiles()`。
+     * 快起来的代价是每个扫描节拍对目录做一次 `listFiles()`。
      */
     private static final int REJECT_AUDIT_EVERY_SCANS = 150;
 
@@ -82,7 +82,7 @@ public final class DropStore {
         public final int files;
         /** 总字节。 */
         public final long bytes;
-        /** 总上限（字节），来自 {@link DropLimit}。 */
+        /** 总上限（字节），来自 {@link ServerSettings}。 */
         public final long limitBytes;
 
         Usage(int files, long bytes, long limitBytes) {
@@ -128,7 +128,7 @@ public final class DropStore {
 
     /** 现算占用；目录不存在或不可读时返回 0/0（不抛异常，命令不该因此失败）。 */
     public static Usage usage() {
-        long limit = DropLimit.bytes();
+        long limit = ServerSettings.bytes();
         File[] files = CatalogStore.musicDir().listFiles();
         int count = 0;
         long bytes = 0L;
@@ -155,7 +155,7 @@ public final class DropStore {
      * <p>目录不存在时返回 0/0（跟 {@link #usage()} 一样不抛异常）。
      */
     public static Usage rejectUsage() {
-        long limit = DropLimit.rejectBytes();
+        long limit = ServerSettings.rejectBytes();
         File[] files = rejectDir().listFiles();
         int count = 0;
         long bytes = 0L;
@@ -173,7 +173,7 @@ public final class DropStore {
     /**
      * 按自己的节拍检查拒收区上限（{@link #REJECT_AUDIT_EVERY_SCANS}）。由扫描节拍调用。
      *
-     * <p>不直接每 2 秒查：那个目录里可能躺着几百份文件，`listFiles()` 不是免费的，而它**99% 的时间
+     * <p>不直接每个扫描节拍查：那个目录里可能躺着几百份文件，`listFiles()` 不是免费的，而它**99% 的时间
      * 都不变**。真的变了（又拒收了一份）时，{@link #rejectInvalid} 那边会当场收口。
      */
     public static void maybeEnforceRejectLimit() {
@@ -203,7 +203,7 @@ public final class DropStore {
      * @return 删掉的文件数与释放的字节
      */
     public static synchronized Eviction enforceRejectLimit() {
-        long limit = DropLimit.rejectBytes();
+        long limit = ServerSettings.rejectBytes();
         File[] files = rejectDir().listFiles();
         if (files == null) {
             return Eviction.NONE;
@@ -262,7 +262,7 @@ public final class DropStore {
      * 按"格式"判会把它当成一个没有扩展名的怪文件挪走。
      *
      * @param singleFileLimit 本服单文件上限（{@link DropCapacity#singleFileLimit}）
-     * @param formats         投放口认的格式（{@link DropLimit#formats}，已归一化）
+     * @param formats         投放口认的格式（{@link ServerSettings#formats}，已归一化）
      * @return 挪走的文件数（0 = 没有不合格的）
      */
     public static int rejectInvalid(long singleFileLimit, List<String> formats) {
@@ -330,7 +330,7 @@ public final class DropStore {
      * @return 删掉的文件数与释放的字节
      */
     public static synchronized Eviction enforceLimit() {
-        long limit = DropLimit.bytes();
+        long limit = ServerSettings.bytes();
         File[] files = CatalogStore.musicDir().listFiles();
         if (files == null) {
             return Eviction.NONE;

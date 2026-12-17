@@ -393,29 +393,44 @@ public class SpeakerTileEntity extends TileEntity {
     }
 
     /**
-     * 时长上报：**只朝"更长"修正**，不朝短的改。
+     * 客户端时长上报的方块层兜底：**只认第一个有效值**，之后不再覆盖（不朝长改、也不朝短改）。
      *
-     * <p>值域兜底：上报来自客户端（服务端不解码），坏客户端能把时长写成 1 tick（每 10 tick 换歌）
-     * 或天文数字（永不换歌）。
+     * <p>服务端能从 `store/&lt;id&gt;.ogg` 页头算时长时走 {@link #applyKnownDuration(int)}，
+     * 那条路的值来自磁盘（可信）；本方法只给服务端读不出文件时的首报兜底用。
+     * 值域兜底：上报来自客户端，坏客户端能把时长写成 1 tick（每 0.5 秒换歌）或天文数字。
      *
-     * <p>为什么允许覆盖："只认第一个报上来的"不行：索引里可能留着早期版本记下的偏小值
-     * （估算出来的 / 换过文件内容但同名），于是一首歌没播完就被判定曲末、跳到下一首——
-     * 症状正是"换歌过早"。同一个曲目 id 就是同一份内容，真实时长只有一份，
-     * 取更大的那个不会错：偏大最多晚切一点，偏小会直接把歌截断。差 1 秒以内视为抖动，不覆盖。
+     * <p>为什么不能"只朝更长修正"：那等于把时长永久交给第一个伪造者——任何站在 48 格内的玩家
+     * 都能把曲目一路顶到 30 分钟上限，全服顺序播放跟着被拉长。
      */
     public void reportDuration(int ticks) {
         if (ticks < DURATION_MIN_TICKS || ticks > DURATION_MAX_TICKS) {
             return;
         }
-        long incoming = ticks * PlaybackTimeline.MILLIS_PER_TICK;
-        long current = timeline.durationMs();
-        if (current > 0L && incoming <= current + 1000L) {
+        if (timeline.durationMs() > 0L) {
             return;
         }
-        boolean revised = current > 0L;
+        timeline.setDurationMs(ticks * PlaybackTimeline.MILLIS_PER_TICK);
+        sync();
+    }
+
+    /**
+     * 应用服务端从曲目文件页头算出的权威时长（可向上或向下修正本方块已记的值）。
+     *
+     * <p>只由服务端内部调用（{@code PacketSpeakerAction} / {@code TimelineTicker}），参数不是
+     * 客户端原样上报的数；与 {@link #reportDuration(int)} 分开，避免把"允许覆盖"的口子开给上报路径。
+     */
+    public void applyKnownDuration(int ticks) {
+        if (ticks < DURATION_MIN_TICKS || ticks > DURATION_MAX_TICKS) {
+            return;
+        }
+        long incoming = ticks * PlaybackTimeline.MILLIS_PER_TICK;
+        long current = timeline.durationMs();
+        if (current == incoming) {
+            return;
+        }
         timeline.setDurationMs(incoming);
-        if (revised) {
-            Log.debug("duration revised on tile pos=" + pos + " name="
+        if (current > 0L) {
+            Log.debug("duration corrected on tile pos=" + pos + " name="
                 + currentTrack() + " " + current + "ms -> " + incoming + "ms");
         }
         sync();
@@ -554,8 +569,17 @@ public class SpeakerTileEntity extends TileEntity {
             // （D.21/D.28）。客户端只保留配置，不保留时钟。
             timeline = PlaybackTimeline.restore(PlaybackState.STOPPED, currentIndex, 0L, 0L, durationMs);
         } else {
+            long anchorTick = compound.getLong("Anchor");
+            if (state == PlaybackState.PLAYING && tracks.isEmpty()) {
+                // 在播却没有可播曲目（名单为空，或被读端过滤光——例如旧存档里只有 6.2.4 起拒收的
+                // Windows 保留设备名）：按坏数据降级成 STOPPED，blockstate playing 留给 Ticker 收口。
+                // 否则 Ticker 的 currentTrack() 为 null，解引用直接崩掉服务端 tick 循环。
+                state = PlaybackState.STOPPED;
+                baseMs = 0L;
+                anchorTick = PlaybackTimeline.NO_ANCHOR;
+            }
             timeline = PlaybackTimeline.restore(state, currentIndex, baseMs,
-                compound.getLong("Anchor"), durationMs);
+                anchorTick, durationMs);
         }
     }
 

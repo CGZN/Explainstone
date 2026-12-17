@@ -244,7 +244,7 @@ public final class UploadStore {
         }
         // 本服单文件上限 = min(协议 32 MiB, 投放口总上限)：管理员把总上限配得比 32 MiB 还小时，
         // 收下来也放不进投放口，不如在这里就拒（U4：拒绝要给提交者看，回执里带服务端的真实上限）
-        long singleFileLimit = DropCapacity.singleFileLimit(DropLimit.bytes());
+        long singleFileLimit = DropCapacity.singleFileLimit(ServerSettings.bytes());
         if (total > singleFileLimit) {
             send(player, new PacketUploadReply(PacketUploadReply.TOO_LARGE, singleFileLimit, 0L),
                 token);
@@ -280,7 +280,7 @@ public final class UploadStore {
             return;
         }
         // 全局上限**先判**：服务端爆盘比"你的配额满了"更根本，先回它才不至于让人换个账号再试
-        long storeLimit = DropLimit.storeBytes();
+        long storeLimit = ServerSettings.storeBytes();
         if (storeLimit > 0L) {
             long storeUsed = CatalogStore.storeBytes();
             if (storeUsed + total > storeLimit) {
@@ -390,8 +390,10 @@ public final class UploadStore {
             send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), job.token);
             return;
         }
-        // 最后一关：名字是 .ogg，内容也得像。只读 4 个字节——服务端没有解码器，也不需要。
-        // 客户端上传前已经用同一个判断提醒过一次（OggProbe），这里仍然要查：**客户端的话不能信**。
+        // 最后一关：名字是 .ogg，内容也得是真正的 Ogg（页结构 + Vorbis/Opus 标识头）。
+        // 口径必须与投放口扫描 / 认领（OggCodec.detect + AdoptRules）一致：只看前 4 字节 `OggS`
+        // 会放过"魔数后面全是垃圾"的文件，所有客户端下载后解码失败。客户端上传前也按同一判断提醒，
+        // 但**客户端的话不能信**，服务端落盘前再判一次。
         if (!OggProbe.looksLikeOgg(job.session.part())) {
             job.session.part().delete();
             Log.warn("upload not-ogg id=" + id.shortHex()

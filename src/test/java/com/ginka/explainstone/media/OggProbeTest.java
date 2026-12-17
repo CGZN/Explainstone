@@ -13,11 +13,11 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
- * "这文件像不像 ogg"的回归网。
+ * "这文件是不是 ogg"的回归网（与投放口 / 认领同一口径：Ogg 页结构 + Vorbis/Opus 标识头）。
  *
- * <p>这个判断只读 4 个字节，但它决定两件事：客户端要不要提醒"可能失败"、服务端收不收。
- * 判错的方向只有一种是致命的——**把非 ogg 判成 ogg**（于是坏文件进了列表，所有客户端解码失败）。
- * 反向判错（把 ogg 判成不像）只会多一句提醒，代价小得多，所以这里不做过松动。
+ * <p>这个判断决定两件事：客户端要不要提醒"可能失败"、服务端收不收。判错的方向只有一种是致命的——
+ * **把非 ogg 判成 ogg**（于是坏文件进了列表，所有客户端解码失败）。反向判错（把 ogg 判成不像）
+ * 只会多一句提醒，代价小得多，所以这里不做过松动。只带 `OggS` 魔数、后面是垃圾的文件必须拒收。
  */
 public class OggProbeTest {
 
@@ -45,21 +45,73 @@ public class OggProbeTest {
         return file;
     }
 
+    /** 手工拼一个一页一包的最小 Ogg 页（Vorbis 标识头 / OpusHead）。 */
+    private static byte[] page(byte[] packet) {
+        byte[] out = new byte[27 + 1 + packet.length];
+        out[0] = 'O';
+        out[1] = 'g';
+        out[2] = 'g';
+        out[3] = 'S';
+        out[4] = 0;      // version
+        out[5] = 0x02;   // BOS
+        out[26] = 1;     // page_segments
+        out[27] = (byte) packet.length;
+        System.arraycopy(packet, 0, out, 28, packet.length);
+        return out;
+    }
+
+    private static byte[] vorbisId() {
+        byte[] head = new byte[16];
+        head[0] = 1;
+        byte[] magic = "vorbis".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(magic, 0, head, 1, magic.length);
+        return head;
+    }
+
+    private static byte[] opusHead() {
+        byte[] head = new byte[19];
+        byte[] magic = "OpusHead".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(magic, 0, head, 0, magic.length);
+        head[8] = 1;
+        head[9] = 2;
+        return head;
+    }
+
     @Test
-    public void oggHeaderIsAccepted() throws IOException {
+    public void validVorbisPageIsAccepted() throws IOException {
+        assertTrue(OggProbe.looksLikeOgg(write("vorbis.ogg", page(vorbisId()))));
+    }
+
+    @Test
+    public void validOpusPageIsAccepted() throws IOException {
+        assertTrue(OggProbe.looksLikeOgg(write("opus.ogg", page(opusHead()))));
+    }
+
+    /** 只带魔数、后面全是任意字节：不是合法 Ogg 页，必须拒收（旧实现只看 4 字节会放过）。 */
+    @Test
+    public void magicWithGarbageIsRejected() throws IOException {
         byte[] content = new byte[64];
         content[0] = 'O';
         content[1] = 'g';
         content[2] = 'g';
         content[3] = 'S';
-        assertTrue(OggProbe.looksLikeOgg(write("a.ogg", content)));
+        assertFalse(OggProbe.looksLikeOgg(write("garbage.ogg", content)));
     }
 
-    /** 只认头 4 字节：后面是什么不管（真正的解码由客户端做）。 */
+    /** 只有 4 字节 `OggS`：页头都不够，不是 ogg。 */
     @Test
-    public void onlyTheFirstFourBytesMatter() throws IOException {
+    public void bareMagicIsRejected() throws IOException {
         byte[] content = "OggS".getBytes(StandardCharsets.US_ASCII);
-        assertTrue(OggProbe.looksLikeOgg(write("header-only.ogg", content)));
+        assertFalse(OggProbe.looksLikeOgg(write("header-only.ogg", content)));
+    }
+
+    /** 页头和 Vorbis 标识头开头对，但包体被截断：页结构不成立，拒收。 */
+    @Test
+    public void truncatedPageIsRejected() throws IOException {
+        byte[] bytes = page(vorbisId());
+        byte[] truncated = new byte[30];
+        System.arraycopy(bytes, 0, truncated, 0, truncated.length);
+        assertFalse(OggProbe.looksLikeOgg(write("truncated.ogg", truncated)));
     }
 
     /** 最常见的骗法：mp3 改名成 .ogg。 */

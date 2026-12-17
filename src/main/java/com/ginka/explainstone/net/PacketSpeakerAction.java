@@ -9,6 +9,7 @@ import com.ginka.explainstone.logic.TrackListPayload;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.playback.PlaybackTimeline;
 import com.ginka.explainstone.server.CatalogStore;
+import com.ginka.explainstone.server.ChunkBudget;
 import com.ginka.explainstone.server.Permissions;
 import com.ginka.explainstone.speaker.PlayMode;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
@@ -60,15 +61,15 @@ public class PacketSpeakerAction implements IMessage {
     /** 停止：位置归零。 */
     public static final byte STOP = 7;
     /**
-     * 客户端上报当前曲目的总 tick 数。
+     * 客户端上报当前曲目的总 tick 数（**只是兜底**）。
      *
-     * <p>时长只能由客户端提供：服务端手上的音频文件列表只有名字与字节数，`store/` 里的字节
-     * 服务端不解码（专用服不一定有 JOrbis），算不出播放长度。服务端拿到它就自己推进曲末（决策 N），
-     * 不再听客户端说"该换歌了"。
+     * <p>时长优先由服务端从 `store/&lt;id&gt;.ogg` 的 Ogg 页头/granule 算（{@code OggDuration}）：
+     * 服务端读文件就能知道，不再依赖客户端声明；只有文件读不出时长时，才把这条上报的首个有效值
+     * 写进 {@code index.ndjson}（{@code durationMs}，重启不丢）。**只认第一个有效值**，
+     * 后来者无论更大更小都不能覆盖——否则任何 48 格内的玩家都能把任意曲目钉到 30 分钟上限。
      *
-     * <p>收到后先写进 {@code index.ndjson} 的 {@code durationMs}（曲目属性、重启不丢），
-     * 再由 {@code TimelineTicker} 分发给同一首曲目的每个方块——只写上报的那一个方块是不够的，
-     * 其余方块永远不换歌。
+     * <p>收到后由 {@code TimelineTicker} 把权威时长分发给同一首曲目的每个方块——只写上报的
+     * 那一个方块是不够的，其余方块永远不换歌。
      */
     public static final byte REPORT_DURATION = 8;
     /**
@@ -158,7 +159,8 @@ public class PacketSpeakerAction implements IMessage {
      *
      * <p>它不是"改配置"，而是"补一条服务端拿不到的事实"：玩家点了播放就走开 20 格是常态，
      * 那时按 8 格拒收会让这一首永远拿不到时长，顺序模式就卡在这首不换。
-     * 放宽后最坏的滥用也就是让某首曲目的曲末提前或延后，且仍需站在 48 格内。
+     * 放宽后最坏的滥用也被拦住了：服务端能读文件页头时以文件为准，读不出也**只认第一个上报者**
+     * （不再只增不减），且整包有每玩家每 tick 的限速（{@link ChunkBudget}）。
      */
     private static final double MAX_DATA_DISTANCE_SQ = 48.0D * 48.0D;
     /**
@@ -334,6 +336,13 @@ public class PacketSpeakerAction implements IMessage {
 
     // ------------------------------------------------------------------ 处理
     private void handle(EntityPlayerMP player) {
+        // 整包限速（所有动作、含畸形包）：每玩家每 tick 最多 8 个（见 ChunkBudget）。
+        // 这条包能改方块状态、改/写全局索引、触发整目录扫描并广播给附近玩家；不限速时改过的
+        // 客户端按网络速度刷包就能把主线程 IO/广播占满。正常客户端一次点击只有一两条，
+        // 人类操作远低于这个额度；超额静默丢弃（回话只会让它立刻重试）。
+        if (player == null || !ChunkBudget.allowSpeakerAction(player.getUniqueID())) {
+            return;
+        }
         // 包本身就畸形（字段不足 / 字符串越界）：一个字都没读过，也就谈不上改什么
         if (malformed != null) {
             reject(player, PacketRejected.MALFORMED, malformed);
@@ -534,9 +543,8 @@ public class PacketSpeakerAction implements IMessage {
                 return;
             }
             case REPORT_DURATION: {
-                // 只允许"正在播"的方块上报的话，**播放前永远不知道时长**，界面上就是
-                // `进度=0s/0s`。所以停止态也允许上报——
-                // 时长是曲目属性、不是播放状态，早报晚报都不影响推进逻辑（Ticker 只在 PLAYING 时用）。
+                // 停止态也接受——时长是曲目属性、不是播放状态，早报晚报都不影响推进逻辑
+                // （Ticker 只在 PLAYING 时用）。
                 String reporting = tile.currentTrack();
                 if (reporting == null) {
                     return;
@@ -549,12 +557,19 @@ public class PacketSpeakerAction implements IMessage {
                         + " name=" + reporting);
                     break;
                 }
-                // 时长是曲目级属性：**写进 index.ndjson**（重启不丢），同曲的其它方块由
-                // TimelineTicker 从索引补齐（否则只有被上报的那一块会换歌）。
-                // 本方块仍然直接写入时间轴：索引那条路要等下一次广播，而玩家现在就看着界面。
+                // 先让索引决定权威值：服务端能从 store/<id>.ogg 页头算出时长时，客户端报的数
+                // 一概不作数（索引里旧值被写坏也会被改正）；只有读不出文件时才用首个有效上报。
                 CatalogStore.reportDuration(reporting,
                     (long) value * PlaybackTimeline.MILLIS_PER_TICK);
-                tile.reportDuration(value);
+                int authoritativeTicks = CatalogStore.durationTicksOf(reporting);
+                if (authoritativeTicks > 0) {
+                    // 本方块以索引里的权威值为准（含向下修正旧版本只增不减写坏的值）
+                    tile.applyKnownDuration(authoritativeTicks);
+                } else {
+                    // 列表外的名字（服务端没有这个文件/无法解析）：时长只留在本方块时间轴，
+                    // 且同样只认第一个有效上报（reportDuration 不再朝更长覆盖）
+                    tile.reportDuration(value);
+                }
                 break;
             }
             default:

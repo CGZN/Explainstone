@@ -19,14 +19,16 @@ import com.ginka.explainstone.util.Log;
  * <p>**为什么要有**：`store/` 是普通目录，实测有人当垃圾清过。清掉之后条目还挂在列表里，
  * 客户端点一次白等一次超时，症状是"列表里有歌、点下去没声音"，而管理员往往很久之后才发现。
  *
- * <p>**多久跑一次**：每 {@code CatalogStore.AUDIT_EVERY_SCANS} 次重扫（单人 5 秒、专用服 10 秒），
- * 启动时另有一次。判"在不在"用的是一次目录遍历（`list()` 拿名字集合），不是逐条 `isFile()`：
+ * <p>**多久跑一次**：每 {@code CatalogStore.AUDIT_EVERY_SCANS} 次重扫（默认单人 5 秒、专用服 10 秒，
+ * 随 {@code scanIntervalSeconds} 按比例变长），启动时另有一次。判"在不在"用的是一次目录遍历
+ * （`list()` 拿名字集合），不是逐条 `isFile()`：
  * 5000 首时前者是一趟 `readdir`、后者是 5000 次 `stat`。
  *
  * <p>**缺了怎么办**（判据全在 {@link EntityAudit}，那边有单测）：
  * <ul>
- *   <li>原件还在 → 补一份；每轮最多 {@link #MAX_RESTORES_PER_AUDIT} 个，因为一次补就是一次
- *       整文件复制（最长 32MB），而这段跑在主线程上；</li>
+ *   <li>原件还在 → 补一份；每轮最多 {@link #MAX_RESTORES_PER_AUDIT} 个——一次补就是一次
+ *       整文件复制（最长 32MB），复制本身在 {@code CatalogStore} 的后台线程上跑，这里只受理、
+ *       不阻塞 tick；名额防的是一轮把队列塞满、在机械盘上连续猛读；</li>
  *   <li>原件也不在 → **立刻下架**，且**不受上面那个名额限制**：下架只是改内存 + 落一次索引，
  *       没有复制。两件事共用一个名额，会让"`store/` 与投放口都被清空"的状态按 30 秒一首
  *       拖上几个小时——那正是这次要修的症状；</li>
@@ -70,6 +72,7 @@ final class EntityAuditor {
      * 日志里的 `catalog audit …` 与命令回话才不会出现两套口径。
      */
     private static int lastMissing;
+    /** 本轮受理的补拷贝数（复制在后台线程，不保证此刻已经落成）。 */
     private static int lastRestored;
     private static int lastDropped;
     private static int lastDeferred;
@@ -85,7 +88,10 @@ final class EntityAuditor {
      */
     interface Ops extends EntityAudit.Sources {
 
-        /** 补一份实体（`music/` 的原件 → `store/<id>.ogg`）；成了回 {@code true}。 */
+        /**
+         * 受理一份实体补拷贝（`music/` 的原件 → `store/<id>.ogg`，复制在后台线程）：
+         * 已受理或实体已就绪回 {@code true}，没有原件 / 队列满回 {@code false}。
+         */
         boolean restore(TrackId id, String name);
 
         /** 下架一首（改内存 + 记三本账）；成了回 {@code true}。 */

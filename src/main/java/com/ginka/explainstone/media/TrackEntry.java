@@ -6,9 +6,10 @@ package com.ginka.explainstone.media;
  * <p>对应服务端 {@code index.ndjson} 里的一个对象，同时也是客户端缓存索引的一行——两边结构一致，
  * 同步时不需要两套模型。
  *
- * <p><b>时长为什么由上传方提供</b>：专用服不一定加载得了 JOrbis（1.12.2 的 codec 库是客户端侧依赖），
- * 所以服务端不解码。时长只用于"曲末推进"和进度条总长，写错了最多让这一首提前/延后结束，
- * 所以服务端做区间校验（{@link #MIN_DURATION_MS}..{@link #MAX_DURATION_MS}）即可，不值得为它开解码器。
+ * <p><b>时长从哪来</b>：服务端不解码音频，但能从 {@code store/<id>.ogg} 的 Ogg 页头/granule
+ * 算出时长（{@link OggDuration}，不需要 JOrbis）。只有文件读不出时才回落到客户端首报
+ * （{@link #MIN_DURATION_MS}..{@link #MAX_DURATION_MS} 区间校验后只认第一个有效值）。
+ * 时长只用于"曲末推进"和进度条总长。
  *
  * <p>不可变对象：索引发生变化时换一个新实例，旧实例继续被正在播的会话安全引用。
  */

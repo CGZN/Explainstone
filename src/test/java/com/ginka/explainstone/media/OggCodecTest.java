@@ -149,7 +149,8 @@ public class OggCodecTest {
     /**
      * 魔数在缓冲区里、但页头被推到末尾（前面有垃圾）：必须判认不出，而不是抛越界。
      *
-     * <p>真实入口是玩家上传的文件——上传时只验前 4 字节 {@code OggS}，中间夹一段垃圾完全发得上来。
+     * <p>真实入口是玩家上传的文件——现在上传闸用的是同一个页结构判定（{@code OggProbe} 委托
+     * {@link OggCodec#detect(File)}），这里只是保证解析器本身不会因为坏缓冲越界。
      */
     @Test
     public void truncatedHeaderIsUnknownNotCrash() {

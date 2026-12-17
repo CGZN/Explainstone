@@ -44,9 +44,9 @@ public final class AudioStore {
     /**
      * 同一个 id 两次"重建实体"尝试之间的最小间隔（毫秒）。
      *
-     * <p>为什么需要：{@link #resolveById} 会在实体缺失时顺手从投放口复制一份回去，而它挂在
-     * **每一个分片请求**上。一份 5MB 的歌有 180 片；如果复制一直失败（原件被占用、盘满、权限），
-     * 没有这道闸就是 180 次整文件复制尝试，下一次播放再来 180 次——一次没声的歌能把盘磨穿。
+     * <p>为什么需要：{@link #resolveById} 会在实体缺失时顺手把补拷贝排进后台队列，而它挂在
+     * **每一个分片请求**上。一份 5MB 的歌有 180 片；如果原件不可用（被占用、盘满、权限），
+     * 没有这道闸就是 180 次补拷贝排队 / 重试日志，下一次播放再来 180 次——一次没声的歌能把盘磨穿。
      * 隔一分钟试一次足够了：真的修好了（解占用、腾空间），最多晚一分钟恢复。
      */
     private static final long RESTORE_COOLDOWN_MS = 60000L;
@@ -96,10 +96,11 @@ public final class AudioStore {
         if (isServable(canonical)) {
             return canonical;
         }
-        // 实体缺失（拷贝失败 / 被人当垃圾清掉）：先从投放口原件重建一份，重建不了再回落原件。
+        // 实体缺失（拷贝失败 / 被人当垃圾清掉）：先从投放口原件补一份（后台线程拷贝，不在这里等；
+        // 本次分片直接回落原件发，拷贝完成后的下一片自然改用实体）。
         // 只回落不重建的话，"管理员后来删掉投放口原件"就会让这首彻底消失。
-        // 重建按 id 限速（见 RESTORE_COOLDOWN_MS）：这条路径挂在每个分片请求上，不对失败限次
-        // 就是"每片重试一次整文件复制"。
+        // 重建按 id 限速（见 RESTORE_COOLDOWN_MS）：这条路径挂在每个分片请求上，不限制
+        // 就是"每片排一次整文件复制"。
         String name = CatalogStore.nameOf(id);
         if (canRestoreNow(id) && CatalogStore.ensureEntity(id, name) && isServable(canonical)) {
             return canonical;

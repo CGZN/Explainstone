@@ -1,41 +1,29 @@
 package com.ginka.explainstone.server;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.logic.AdoptRules;
+import com.ginka.explainstone.logic.DropCapacity;
+import com.ginka.explainstone.logic.History;
+import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.media.CatalogScan;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.OggCodec;
-import com.ginka.explainstone.media.Hasher;
-import com.ginka.explainstone.logic.DeletedTracks;
-import com.ginka.explainstone.logic.AdoptRules;
-import com.ginka.explainstone.logic.DropCapacity;
-import com.ginka.explainstone.logic.EntityAudit;
-import com.ginka.explainstone.logic.History;
-import com.ginka.explainstone.logic.TrackNames;
+import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.TrackCatalog;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
@@ -65,8 +53,9 @@ import com.ginka.explainstone.util.Log;
  * 对外的 {@link #version()} 是每次登记/改名 +1 的整数——协议要用 `>` 比较，日志要能看出"第几次变更"。
  *
  * <p>线程：对外方法全部在主线程（ServerTick / 登录事件 / 包处理）调用，并且 `synchronized`；
- * 只有 {@link HashPipeline} 的后台任务 跑在后台线程，它不碰任何静态状态，结果经 HashPipeline 的结果队列 队列交回。
- * 复制实体（{@link StoreFiles#copy}）可能同时来自后台与主线程，锁在 {@code StoreFiles} 里。
+ * 后台线程有两类：{@link HashPipeline} 的哈希任务（不碰静态状态，结果经结果队列交回），
+ * 以及 {@link #RESTORE_EXECUTOR} 的实体补拷贝（只写 `store/` 文件、清时长缓存与自己的在途登记，
+ * 不改索引 / 账本）。复制实体（{@link StoreFiles#copy}）可能同时来自这几条线，锁在 {@code StoreFiles} 里。
  */
 public final class CatalogStore {
 
@@ -89,7 +78,7 @@ public final class CatalogStore {
      */
     /**
      * 上一次打过的"被忽略文件"清单。只在**发生变化**时打日志：目录里有几个常驻的 `.txt`
-     * 不该每 2 秒刷一行，但"刚丢了首 `.mp3` 进来"必须立刻看得见。
+     * 不该每个扫描节拍刷一行，但"刚丢了首 `.mp3` 进来"必须立刻看得见。
      */
     private static String lastSkippedLog;
 
@@ -100,7 +89,7 @@ public final class CatalogStore {
     private static int scanCount;
 
     /**
-     * 实体审计的间隔（次重扫）。专用服 5 × 2 秒 = 10 秒、单人 5 × 1 秒 = 5 秒：`store/` 里少了一份，
+     * 实体审计的间隔（次重扫）。默认专用服 5 × 2 秒 = 10 秒、单人 5 × 1 秒 = 5 秒（随扫描间隔按比例变长）：`store/` 里少了一份，
      * 一两轮扫描内就下架，又不至于每 tick 都去遍历目录。判"在不在"只看一次 `list()` 的名字集合，不逐条 stat。
      */
     private static final int AUDIT_EVERY_SCANS = 5;
@@ -114,18 +103,13 @@ public final class CatalogStore {
     private static final HashPipeline HASH = new HashPipeline();
 
     /**
-     * 复制实体的互斥。后台哈希线程会顺手把 {@code store/<id>.ogg} 落实体，主线程的
-     * {@link #ensureEntity} 也会——两条线同时复制同一个 id 会抢同一个 {@code .ogg.copy} 临时文件，
-     * 谁后改名谁就把对方那份写到一半的内容顶掉。
-     */
-    /**
      * 扫描路径攒下的"要落盘"标记（{@link #flushDeferred()} 一次提交）。
      *
      * <p>攒的是 {@link #DIRTY_INDEX} 里那批**变过的 id**，不是整份快照：一次拖进 50 首，
-     * 2 秒后只编 50 行（约 10KB），写成本只与"改了几条"有关，与库的总规模无关
+     * 1–2 秒后只编 50 行（约 10KB），写成本只与"改了几条"有关，与库的总规模无关
      * （整份快照的写法在 5000 首的服上改一首也要写 1 MB）。
      *
-     * <p>上传/下架这类玩家显式动作不等这 2 秒（走 {@code saveIndexNow}），但仍然异步。
+     * <p>上传/下架这类玩家显式动作不等这 1–2 秒（走 {@code saveIndexNow}），但仍然异步。
      */
     private static boolean indexSaveDeferred;
 
@@ -145,7 +129,7 @@ public final class CatalogStore {
      * 上一次提交出去的索引版本号。
      *
      * <p>追加写只在版本变了时才带一条 `v` 行：不带的话重启会读回旧版本号，客户端列表版本回退
-     * （表现为"明明加了歌，客户端还是老的"）。每 2 秒都带一条又太浪费（一天几万行）。
+     * （表现为"明明加了歌，客户端还是老的"）。每个扫描节拍都带一条又太浪费（一天几万行）。
      */
     /**
      * 单次增量最多编多少行。超过就改成整份压缩：一次写 500 条 put 行（约 100KB）未必比
@@ -156,6 +140,53 @@ public final class CatalogStore {
 
     /** 上一次扫描的指纹；{@link Long#MIN_VALUE} = 还没扫过。 */
     private static long lastFingerprint = Long.MIN_VALUE;
+
+    /**
+     * id → 服务端从 `store/&lt;id&gt;.ogg` 页头算出的时长（毫秒；0 = 读不出、退回首报兜底）。
+     *
+     * <p>只为"一会话不重复读文件尾"：同一 id 的内容寻址实体不会变。{@link #reset()} 时清空，
+     * 换存档后重新读；键/值在主线程同步方法里读写，后台补拷贝成功时也会移除对应项，所以用并发映射。
+     */
+    private static final Map<TrackId, Long> SERVER_DURATIONS =
+        new ConcurrentHashMap<TrackId, Long>();
+
+    /**
+     * 实体补拷贝的后台线程：单线程 daemon、优先级低一档。
+     *
+     * <p>为什么不能在调用线程上拷：{@link #ensureEntity} 的调用方都在服务端 tick 线程
+     * （实体审计每 5–10 秒最多补一份、下载路径按分片请求触发），一次整文件复制最长 32 MiB；
+     * 机械盘上足以把 tick 卡住数秒。复制只写 `store/<id>.ogg.copy` 再原子改名成实体，
+     * 不碰索引与任何账本；单线程也让机械盘上不会多路复制互相打散寻道。
+     */
+    private static final ExecutorService RESTORE_EXECUTOR = Executors.newSingleThreadExecutor(
+        new ThreadFactory() {
+            private int index;
+
+            @Override
+            public synchronized Thread newThread(Runnable task) {
+                Thread thread = new Thread(task, "explainstone-restore-" + (++index));
+                thread.setDaemon(true);
+                thread.setPriority(Thread.NORM_PRIORITY - 1);
+                return thread;
+            }
+        });
+
+    /**
+     * 最多同时挂多少个补拷贝任务（排队 + 正在拷）。
+     *
+     * <p>上限只为防"一次要补几十首 / 恶意逐 id 请求分片"把队列撑大：满额时 {@link #ensureEntity}
+     * 直接回 false，由下一轮审计或 60 秒冷却后的请求再试；下载路径此时仍会回落投放口原件，不影响播放。
+     */
+    private static final int MAX_PENDING_RESTORES = 8;
+
+    /**
+     * 已经受理、正在排队或拷贝中的实体 id（hex）。
+     *
+     * <p>并发集合：主线程在类锁内添加，后台任务结束后移除。作用有两个：同一 id 不重复排
+     * （否则两路会抢同一个 `<id>.ogg.copy` 临时名），以及给队列一个在途计数。
+     */
+    private static final Set<String> RESTORES =
+        Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     /** 读盘失败后隔多久再试（毫秒）：别每个 tick 都去撞同一个坏文件。 */
     private static final long LOAD_RETRY_MS = 5000L;
@@ -190,7 +221,7 @@ public final class CatalogStore {
     /** "索引丢了但有实体"那行错误日志只打一次：它不是自愈状态，每 5 秒刷一行只会淹没别的东西。 */
     private static boolean indexMissingLogged;
 
-    /** 自上次广播以来有没有变化（由 {@link CatalogTicker} 每 2 秒收一次）。 */
+    /** 自上次广播以来有没有变化（由 {@link CatalogTicker} 在看家节拍收一次）。 */
     private static boolean dirty;
 
     /**
@@ -509,7 +540,12 @@ public final class CatalogStore {
         return IndexLedger.CATALOG.entryByName(name) != null;
     }
 
-    /** 曲目的时长（tick）；索引里没有、或还不知道，返回 0。 */
+    /**
+     * 曲目的时长（tick）；索引里没有、或还不知道，返回 0。
+     *
+     * <p>时长优先来自服务端对 `store/&lt;id&gt;.ogg` 页头的解析（{@link OggDuration}），
+     * 只有解析不出时才回落到客户端首报（{@link #reportDuration}）的值。
+     */
     public static synchronized int durationTicksOf(String name) {
         bootstrap();
         TrackId id = name == null ? null : IndexLedger.CATALOG.resolveName(name);
@@ -523,10 +559,57 @@ public final class CatalogStore {
 
     // ------------------------------------------------------------------ 查询
 
-    /** 时长：服务端不解码，一律 0；客户端 `REPORT_DURATION` 写进索引后才非 0。 */
+    /** 时长：以索引里的值为准（新登记由 {@link OggDuration} 解析，读不出才靠客户端首报）。 */
     private static long durationOf(TrackId id) {
         TrackEntry existing = IndexLedger.CATALOG.entry(id);
         return existing == null ? 0L : existing.durationMs();
+    }
+
+    /**
+     * 记下（或读回缓存）服务端从 `store/&lt;id&gt;.ogg` 页头算出的时长；0 = 读不出。
+     *
+     * <p>单独缓存是因为 {@link #reportDuration} 可能被不同客户端反复调用：同一份内容寻址实体
+     * 的页头不会变，不能每收一条上报就读一次文件尾。
+     */
+    private static long serverDurationOf(TrackId id, File file) {
+        if (id == null) {
+            return 0L;
+        }
+        Long cached = SERVER_DURATIONS.get(id);
+        if (cached != null) {
+            return cached.longValue();
+        }
+        long ms = OggDuration.durationMsOf(file);
+        SERVER_DURATIONS.put(id, Long.valueOf(ms));
+        return ms;
+    }
+
+    /**
+     * 把索引里某条曲目的时长改成服务端从文件页头算出的值（可能是向下修正旧版本被写坏的值）。
+     * 只有解析出有效时长、且与索引现值不同时才落盘。
+     */
+    private static void correctDuration(TrackId id, String name, long authoritativeMs, boolean immediate) {
+        if (id == null || authoritativeMs <= 0L) {
+            return;
+        }
+        TrackEntry existing = IndexLedger.CATALOG.entry(id);
+        if (existing == null || existing.durationMs() == authoritativeMs) {
+            return;
+        }
+        long old = existing.durationMs();
+        IndexLedger.CATALOG.updateDuration(id, authoritativeMs);
+        IndexLedger.bump();
+        dirty = true;
+        IndexLedger.mark(id);
+        if (immediate) {
+            saveIndexNow();
+        } else {
+            saveIndexDeferred();
+        }
+        Log.info("catalog duration name=" + name + " id=" + id.shortHex()
+            + " ms=" + authoritativeMs + " source=ogg-page"
+            + (old > 0L ? " (revised from " + old + "ms)" : "")
+            + " version=" + IndexLedger.version());
     }
 
     /**
@@ -625,7 +708,7 @@ public final class CatalogStore {
     /**
      * 保证"索引读过 + 目录至少扫过一次"。
      *
-     * <p>用途：第一次有人要列表/要文件时，不必等 {@link CatalogTicker} 的 2 秒节拍。
+     * <p>用途：第一次有人要列表/要文件时，不必等 {@link CatalogTicker} 的扫描节拍（默认 1–2 秒，间隔见 `settings.json`）。
      * **注意它不负责算哈希**——哈希要按 tick 摊（决策 AG），所以刚扫描完的那一瞬间列表可能还短，
      * 几秒后才补齐；这是有意的，不要为了"立刻完整"把哈希塞进这条路。
      */
@@ -806,7 +889,7 @@ public final class CatalogStore {
     private static boolean scanOnce(boolean periodicAudit) {
         bootstrap();
         if (!IndexLedger.trusted) {
-            // **基线不可信时一次都不扫**。这条路径每 2 秒来一次，而 bootstrap 每 5 秒
+            // **基线不可信时一次都不扫**。这条路径每个扫描节拍来一次（默认 1–2 秒），而 bootstrap 每 5 秒
             // 会把内存表清空重读（它必须从零开始，否则重试成功时旧内容会叠在新数据上）。两者一撞，
             // 就出现"版本从 1 一路涨到 N、5 秒后又归零"的震荡：客户端每 5 秒收到一份空目录，
             // 界面上勾着的曲目全部变成"已不在目录"。
@@ -815,11 +898,11 @@ public final class CatalogStore {
             // 恢复可信后 bootstrap 会把指纹作废，第一次扫描仍然会把这些文件重新排队。
             return false;
         }
-        // **投放口容量与格式治理放在扫描之前**（U3/U4）：格式不在 `limit.json` 的
+        // **投放口容量与格式治理放在扫描之前**（U3/U4）：格式不在 `settings.json` 的
         // `dropFormats` 里的、超单文件上限的都先挪进 rejected/，超总量的按加入时间挤掉最老的。
         // 放在扫描之后的话，"这一轮看到的目录"已经包含了马上要被挪走的文件，指纹与入队都得重算一遍。
-        long singleFileLimit = DropCapacity.singleFileLimit(DropLimit.bytes());
-        DropStore.rejectInvalid(singleFileLimit, DropLimit.formats());
+        long singleFileLimit = DropCapacity.singleFileLimit(ServerSettings.bytes());
+        DropStore.rejectInvalid(singleFileLimit, ServerSettings.formats());
         DropStore.enforceLimit();
         CatalogScan.Snapshot snapshot = CatalogScan.scan(musicDir(), singleFileLimit);
         lastScanFiles = snapshot.entries().size();
@@ -862,7 +945,7 @@ public final class CatalogStore {
     /**
      * 管理员要的"现在立刻重扫一遍"（{@code /es server rescan}；OP 与控制台可用）。
      *
-     * <p>与每 2 秒的自动扫描是**同一条路**，只是把"指纹没变就提前返回"这一步跳过：
+     * <p>与每 1–2 秒一轮的自动扫描（间隔见 `settings.json`）是**同一条路**，只是把"指纹没变就提前返回"这一步跳过：
      * 扫描、投放口治理、拒收区上限、实体审计全部照旧跑一遍，因此不会出现"手动重扫和平时扫出
      * 两种结果"这种第二套口径。之后新增 / 变过的文件照常排队，哈希仍按 tick 摊开（不在这里
      * 抢主线程），所以命令回话先给"排队多少首"，几秒后列表才补齐。
@@ -943,7 +1026,7 @@ public final class CatalogStore {
      * 指出"放错地方"的文件：`store/` 里出现了不是本模组命名的 `.ogg`。
      *
      * <p>这类文件永远不会被扫描，症状与"根本没扫到"一模一样，所以必须留一行指名道姓的日志。
-     * 只在集合变化时打，避免每 2 秒刷。
+     * 只在集合变化时打，避免每个扫描节拍刷。
      */
     private static void warnStrayFiles() {
         StringBuilder found = new StringBuilder();
@@ -1066,7 +1149,7 @@ public final class CatalogStore {
     /** 登记一条算好的结果（主线程，且已经轮到它）。 */
     private static void applyHashed(HashPipeline.Result done) {
         if (done.error != null) {
-            // 记下这次看到的时间：文件没再被改动就不再反复重试（否则每 2 秒刷一行日志）。
+            // 记下这次看到的时间：文件没再被改动就不再反复重试（否则每个扫描节拍刷一行日志）。
             // 正在被拷贝的文件大小/mtime 还在变，下一轮自然会重试。
             IndexLedger.MTIME.put(done.name, Long.valueOf(done.mtimeMs));
             Log.error("hash failed name=" + done.name, done.error);
@@ -1106,9 +1189,11 @@ public final class CatalogStore {
             return;
         }
         evictSameName(name, id);
-        // 编码在登记时认一次：投放口那份就在手上，读 8KB 页头，比之后再去 store/ 读一遍更省
-        TrackEntry entry = new TrackEntry(id, name, source.length(), durationOf(id),
-            OggCodec.detect(source));
+        // 编码在登记时认一次：投放口那份就在手上，读 8KB 页头，比之后再去 store/ 读一遍更省。
+        // 时长同理：从同一份文件的 Ogg 页头/granule 算出来，不依赖客户端上报。
+        long parsedDuration = serverDurationOf(id, source);
+        TrackEntry entry = new TrackEntry(id, name, source.length(),
+            parsedDuration > 0L ? parsedDuration : durationOf(id), OggCodec.detect(source));
         TrackCatalog.AddResult result = IndexLedger.CATALOG.add(entry);
         switch (result) {
             case ADDED:
@@ -1117,6 +1202,9 @@ public final class CatalogStore {
                 break;
             case ALREADY_PRESENT:
                 settleAlreadyPresent(name, source, id);
+                // 旧索引里可能留着客户端写坏的时长（例如 30 分钟上限）：重扫到这份文件时
+                // 用页头算出的权威值改正（涨版本号与落盘由 correctDuration 处理）
+                correctDuration(id, name, parsedDuration, false);
                 break;
             case NAME_TAKEN:
                 // 两个不同内容抢同一个名字：保留先来的，拒后来的（决策 O：名字全局唯一）
@@ -1165,8 +1253,11 @@ public final class CatalogStore {
                 + " id=" + id.shortHex() + " (name taken)");
             return TrackCatalog.AddResult.NAME_TAKEN;
         }
-        TrackCatalog.AddResult result = IndexLedger.CATALOG.add(new TrackEntry(id, name, sizeBytes, 0L,
-            codecOf(id)));
+        // 时长从刚落到 store/ 的实体页头算（不是客户端在 DONE 里声明的）；
+        // 上传通道不信任客户端的任何声明，和编码一样只认磁盘上的字节。
+        long parsedDuration = serverDurationOf(id, new File(audioDir(), id.hex() + ".ogg"));
+        TrackCatalog.AddResult result = IndexLedger.CATALOG.add(new TrackEntry(id, name, sizeBytes,
+            parsedDuration, codecOf(id)));
         if (result == TrackCatalog.AddResult.ADDED || result == TrackCatalog.AddResult.RENAMED) {
             IndexLedger.IDS.put(name, id);
             // 上传历史从这里开始记（U12）：latest.log 会轮转，旧账留不住，历史文件不会。
@@ -1250,6 +1341,7 @@ public final class CatalogStore {
             return;
         }
         IndexLedger.CATALOG.remove(previous);
+        SERVER_DURATIONS.remove(previous);
         IndexLedger.IDS.remove(name);
         // 旧 id 从列表里消失了：追加写要把它编成一条 `del`，否则重启后它会"复活"
         IndexLedger.mark(previous);
@@ -1398,7 +1490,9 @@ public final class CatalogStore {
             Log.warn("catalog adopt skip name taken id=" + id.shortHex());
             return;
         }
-        TrackEntry entry = new TrackEntry(id, name, bytes, durationOf(id), codec);
+        long parsedDuration = serverDurationOf(id, file);
+        TrackEntry entry = new TrackEntry(id, name, bytes,
+            parsedDuration > 0L ? parsedDuration : durationOf(id), codec);
         if (IndexLedger.CATALOG.add(entry) != TrackCatalog.AddResult.ADDED) {
             Log.warn("catalog adopt skip add refused id=" + id.shortHex()
                 + " name=" + name);
@@ -1702,6 +1796,7 @@ public final class CatalogStore {
      */
     private static void dropEntry(String name, TrackId id, String actor) {
         IndexLedger.CATALOG.remove(id);
+        SERVER_DURATIONS.remove(id);
         // 名字反查表里这个 id 可能有多个名字（别名副本）：一次摘干净，别留"指向不存在 id"的键
         java.util.List<String> knownNames = IndexLedger.namesOf(id);
         if (knownNames.isEmpty()) {
@@ -1731,21 +1826,23 @@ public final class CatalogStore {
      * <p>为什么不再用内存表：那套在重启后清空，于是"服务端明明知道这首歌多长"这件事
      * 每重启一次就要靠客户端再报一遍；没人报就一直 0，方块在顺序模式下不换歌。
      *
-     * <p>三条规矩：
+     * <p>四条规矩：
      * <ul>
      *   <li>**只在列表里查得到 id 时才记**：列表外的名字没有 id，也就没有地方持久化。
      *       这类名字（只有客户端本地有这个文件）的时长只留在那个方块自己的时间轴上，
      *       不跨方块补齐——它们本来也发不出文件；</li>
-     *   <li>**只朝"更长"修正**：已经有值时不接受更短的（差 1 秒内算抖动）。若"只认第一个"，
-     *       但索引里可能留着早期版本记下的偏小值，于是歌没播完就被判曲末、跳到下一首——
-     *       实测症状正是"换歌过早"。同一 id 是同一份内容，真实时长只有一份，取大者不会错：
-     *       偏大最多晚切一点，偏小会把歌截断；</li>
-     *   <li>**值域夹过再用**：上报来自客户端，坏值能把时长写成 1 tick（每 0.5 秒换歌）。</li>
+     *   <li>**服务端能读文件就只认文件**：`store/&lt;id&gt;.ogg` 的 Ogg 页头/granule 算出的时长
+     *       （{@link OggDuration}）是权威值；索引里的旧值若与它不同（包括旧版本被客户端写坏的、
+     *       只增不减留下的 30 分钟），直接改正——向上向下都改；</li>
+     *   <li>**服务端读不出时只认第一个上报者**：上报来自客户端，任何 48 格内的玩家都能伪造；
+     *       已有值就不再被后来的上报覆盖（先前 0.12.6 的"只朝更长修正"能被恶意客户端一路顶到
+     *       30 分钟上限并持久进全局索引）。值域仍先夹进 1 秒–30 分钟；</li>
+     *   <li>**值域夹过再用**：坏值能把时长写成 1 tick（每 0.5 秒换歌）或天文数字。</li>
      * </ul>
      *
      * @param name       曲目名（方块 NBT 里存的那个名字）
      * @param durationMs 毫秒；≤0 直接忽略
-     * @return 是否已经把"这个时长"记在索引里
+     * @return 条目存在且值有效（已记录 / 已有一份权威值）时为 true
      */
     public static synchronized boolean reportDuration(String name, long durationMs) {
         bootstrap();
@@ -1758,13 +1855,23 @@ public final class CatalogStore {
             // 列表外的名字：不是错误，只是没有可持久化的位置（见方法注释第一条）
             return false;
         }
+        long authoritative = serverDurationOf(id, new File(audioDir(), id.hex() + ".ogg"));
+        long old = existing.durationMs();
+        if (authoritative > 0L) {
+            // 服务端自己能从文件页头算出时长：客户端报什么都不作数；若与索引里的旧值不同
+            // （旧版本只增不减写坏的 / 客户端首报的估计值），以文件为准改正并落盘。
+            if (old != authoritative) {
+                correctDuration(id, name, authoritative, true);
+            }
+            return true;
+        }
         long clamped = TrackEntry.clampDuration(durationMs);
         if (clamped <= 0L) {
             return false;
         }
-        long old = existing.durationMs();
-        if (old > 0L && clamped <= old + 1000L) {
-            // 已经够用：更短的值一律不采信（会让歌提前被切），1 秒内的差视为抖动
+        if (old > 0L) {
+            // 服务端读不出文件时：**只认第一个上报者**；后来的（无论更大更小）一律不覆盖。
+            // 否则任何 48 格内的玩家都能把任意曲目永久写成 30 分钟，全服顺序播放跟着中招。
             return true;
         }
         IndexLedger.CATALOG.updateDuration(id, clamped);
@@ -1775,18 +1882,23 @@ public final class CatalogStore {
         IndexLedger.mark(id);
         saveIndexNow();
         Log.info("catalog duration name=" + name + " id=" + id.shortHex()
-            + " ms=" + clamped + (old > 0L ? " (revised from " + old + "ms)" : "") + " version=" + IndexLedger.version());
+            + " ms=" + clamped + " source=client-first version=" + IndexLedger.version());
         return true;
     }
 
     /**
-     * 保证 `store/<id>.ogg` 存在；投放口里还有原件就重新复制一份。
+     * 保证 `store/<id>.ogg` 存在；投放口里还有原件就把补拷贝排进后台线程。
      *
      * <p>为什么需要：`store/` 是服务端实体，但它是普通目录，人可能删掉/搬走里面的文件
      * （实测有人把 `store/*.ogg` 当垃圾清了）。实体没了只靠"回落投放口原件"能播，
-     * 可一旦管理员再删掉投放口原件，这首就彻底没了。这里在发文件前顺手补回来。
+     * 可一旦管理员再删掉投放口原件，这首就彻底没了。这里在发文件前或实体审计时排一次补拷贝。
      *
-     * @return 实体是否可用
+     * <p><b>不要在调用线程上拷</b>：调用方全在服务端 tick 线程（审计每 5–10 秒最多挑一份、
+     * 下载按分片请求触发），而整文件复制最长 32 MiB，机械盘上会卡 tick 数秒。这里只做 stat 与
+     * 把任务交给 {@link #RESTORE_EXECUTOR}，立刻返回；同一 id 在途时不重复排，队列满额时拒绝。
+     *
+     * @return 实体当前已经可用，或补拷贝已受理（排队 / 正在拷）。**此刻能不能发文件仍要自己看
+     *         `store/<id>.ogg` 是否存在且非空**（{@code AudioStore} 会继续回落投放口原件）
      */
     public static synchronized boolean ensureEntity(TrackId id, String name) {
         bootstrap();
@@ -1797,6 +1909,11 @@ public final class CatalogStore {
         if (target.isFile() && target.length() > 0L) {
             return true;
         }
+        String key = id.hex();
+        if (RESTORES.contains(key)) {
+            // 已经排过了：本次不重复排，也不在这里等拷贝结束
+            return true;
+        }
         File source = name == null ? null : new File(musicDir(), name);
         if (source == null || !source.isFile() || source.length() <= 0L) {
             // 0 字节当"还在拷贝"：复制过去也是个空文件，等于把"缺失"变成"损坏"
@@ -1805,15 +1922,54 @@ public final class CatalogStore {
         if (!audioDir().isDirectory() && !audioDir().mkdirs()) {
             return false;
         }
-        try {
-            StoreFiles.copy(source, target);
-            Log.debug("catalog entity restored id=" + id.shortHex()
-                + " name=" + name);
-            return true;
-        } catch (IOException e) {
-            Log.warn("entity restore failed id=" + id.shortHex(), e);
+        if (RESTORES.size() >= MAX_PENDING_RESTORES) {
+            Log.warn("catalog entity restore queue full id=" + id.shortHex()
+                + " pending=" + RESTORES.size());
             return false;
         }
+        RESTORES.add(key);
+        try {
+            RESTORE_EXECUTOR.execute(restoreTask(id, name, source, target));
+        } catch (RuntimeException e) {
+            // 线程池拒收（理论上不会发生）也不能把在途登记留在集合里挡住后续重试
+            RESTORES.remove(key);
+            Log.warn("entity restore schedule failed id=" + id.shortHex(), e);
+            return false;
+        }
+        Log.debug("catalog entity restore queued id=" + id.shortHex() + " name=" + name
+            + " pending=" + RESTORES.size());
+        return true;
+    }
+
+    /**
+     * 后台补拷贝：只写实体文件，不碰索引 / 账本；成败都清掉在途登记。
+     *
+     * <p>与 {@link HashPipeline} 的后台任务同一条纪律：异常必须自己吞掉并记日志，
+     * 否则线程池会静默吞掉（Worker 重开），日志里什么都看不到。
+     */
+    private static Runnable restoreTask(final TrackId id, final String name,
+                                        final File source, final File target) {
+        final String key = id.hex();
+        return new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    StoreFiles.copy(source, target);
+                    // 之前读不出时长（文件缺失被缓存成 0）的，实体补回来以后要重新解析页头
+                    SERVER_DURATIONS.remove(id);
+                    Log.debug("catalog entity restored id=" + id.shortHex()
+                        + " name=" + name);
+                } catch (IOException e) {
+                    Log.warn("entity restore failed id=" + id.shortHex()
+                        + " name=" + name, e);
+                } catch (Throwable e) {
+                    Log.warn("entity restore failed id=" + id.shortHex()
+                        + " name=" + name, e);
+                } finally {
+                    RESTORES.remove(key);
+                }
+            }
+        };
     }
 
     /** 账本变过了（记了一条 `deleted` 或抹掉一条）。 */
@@ -1925,7 +2081,7 @@ public final class CatalogStore {
 
     // ── ⑧ 落盘、版本与脏标记 ─────────────────────────────────────────────────────
 
-    /** 取走"有没有变化"的标记：{@link CatalogTicker} 每 2 秒用它决定要不要广播。 */
+    /** 取走"有没有变化"的标记：{@link CatalogTicker} 在看家节拍用它决定要不要广播。 */
     public static synchronized boolean takeDirty() {
         boolean was = dirty;
         dirty = false;
@@ -1958,6 +2114,7 @@ public final class CatalogStore {
         flushDeferred();
         WriteQueue.flushAndWait(FLUSH_TIMEOUT_MS);
         IndexLedger.CATALOG.clear();
+        SERVER_DURATIONS.clear();
         IndexLedger.IDS.clear();
         IndexLedger.MTIME.clear();
         IndexLedger.OWNERS.clear();
@@ -1993,7 +2150,7 @@ public final class CatalogStore {
     }
 
     /**
-     * 把攒下的变更交给 {@link WriteQueue}（{@link CatalogTicker} 每 2 秒调一次）。
+     * 把攒下的变更交给 {@link WriteQueue}（{@link CatalogTicker} 每个看家节拍调一次）。
      *
      * <p><b>这里只编码增量行，不写盘</b>：一次上传/扫描改几条就编几条（几十到几百字节），
      * 与库的总规模无关。序列化与写盘仍在

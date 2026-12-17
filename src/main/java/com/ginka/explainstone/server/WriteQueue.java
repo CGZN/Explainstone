@@ -128,7 +128,7 @@ public final class WriteQueue {
      * 压缩正在写（已取走、还没写完）。
      *
      * <p>{@link #shouldCompact} 必须看它：{@code APPENDED} 要等写**成功**才减，
-     * 而写一份全量可能要好几百毫秒。不看的话，写线程还没写完，调用方每 2 秒就会再判一次
+     * 而写一份全量可能要好几百毫秒。不看的话，写线程还没写完，调用方每个看家节拍就会再判一次
      * "该压了"，每次都拍一份全表快照（几千条 POJO 的拷贝），白白做几遍。
      */
     private static final boolean[] COMPACTING = new boolean[SLOTS];
@@ -304,7 +304,7 @@ public final class WriteQueue {
             COMPACT[slot] = snapshot;
             RETRIED[slot] = false;
             // 快照本身就是全量，写出去之后基线自然重建（大小在写成功时更新）；
-            // 这里先清标记，避免 flushDeferred 每 2 秒都再提交一份同样的快照
+            // 这里先清标记，避免 flushDeferred 每个看家节拍都再提交一份同样的快照
             REBUILD[slot] = false;
             if (urgent) {
                 WHEN[slot].touchNow(now);
@@ -366,7 +366,7 @@ public final class WriteQueue {
      * 这个槽是不是已经有一份全量在排队 / 正在写了。
      *
      * <p>给"基线丢了"的看门狗用：那份快照写完就把基线立回去了，看门狗在它落地之前
-     * 每 2 秒再拍一份只是白白拷贝一遍全表。
+     * 每个看家节拍再拍一份只是白白拷贝一遍全表。
      */
     public static boolean compactQueued(Kind kind) {
         if (kind == null) {
@@ -381,7 +381,7 @@ public final class WriteQueue {
     /**
      * 这个文件的基线丢了吗：比已知基线**小**就是被删 / 被截断了。
      *
-     * <p>给 {@code CatalogStore.flushDeferred} 当看门狗用（每 2 秒一次、每个文件一次 stat）：
+     * <p>给 {@code CatalogStore.flushDeferred} 当看门狗用（每个看家节拍一次、每个文件一次 stat）：
      * 覆盖"没人写、只是文件被删"的情形——那种情形下没有 {@link #append}，写线程那条路根本
      * 不会被走到。文件比基线大不算（管理员手工补过行，下次写成功时基线会自动校正）。
      */
@@ -702,7 +702,7 @@ public final class WriteQueue {
                             + " actual=" + Ndjson.sizeOf(file(task.kind))
                             + " -> full rewrite requested");
                     }
-                    // 兜底排一次：调用方的看门狗（每 2 秒）万一看不到这个标记，
+                    // 兜底排一次：调用方的看门狗（每个看家节拍）万一看不到这个标记，
                     // 5 秒后自己再撞一次也不会写坏任何东西（仍然是退回来）
                     WHEN[slot].retry(System.currentTimeMillis(), RETRY_MS);
                 } else if (written < 0L) {

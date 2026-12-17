@@ -48,11 +48,12 @@ public class PacketUploadReply implements IMessage {
     /** 其它中止（text = 原因，只进日志与提示）。 */
     public static final byte ABORTED = 14;
     /**
-     * 名字像 `.ogg`、内容不像：收齐后看头 4 字节不是 `OggS`。
+     * 名字像 `.ogg`、内容不是真正的 Ogg：收齐后按页结构判定认不出 Vorbis / Opus
+     * （{@code OggCodec.detect} 返回 UNKNOWN，与投放口 / 认领同一口径）。
      *
-     * <p>为什么要这一道：服务端不解码音频（专用服不一定有 JOrbis），但**头 4 字节是免费的**。
-     * 少了它，把一个 `.mp3` 改成 `.ogg` 就能进列表，之后每个客户端都在解码时失败——
-     * 而失败发生在别人机器上，且永远自愈不了（文件名与 sha1 都是"对的"）。
+     * <p>为什么要这一道：服务端不解码音频（专用服不一定有 JOrbis），但**读第一页页头是免费的**。
+     * 少了它，把一个 `.mp3` 改成 `.ogg`（或在 `OggS` 后面塞垃圾）就能进列表，之后每个客户端都在
+     * 解码时失败——而失败发生在别人机器上，且永远自愈不了（文件名与 sha1 都是"对的"）。
      */
     public static final byte NOT_OGG = 15;
     /**
@@ -66,7 +67,7 @@ public class PacketUploadReply implements IMessage {
      */
     public static final byte NEED_CONFIRM = 16;
     /**
-     * 服务端的**曲库**满了（`limit.json` 的 `storeLimitBytes`）：a = 已用 + 本次，b = 上限。
+     * 服务端的**曲库**满了（`settings.json` 的 `storeLimitBytes`）：a = 已用 + 本次，b = 上限。
      *
      * <p>与 {@link #QUOTA_BYTES}（"你自己的配额满了"）分开：两种处置完全不同——前者要找管理员，
      * 后者自己删几首就行。旧客户端收到不认识的 code 会落到通用"已中止"，不会崩。

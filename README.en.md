@@ -27,7 +27,7 @@ This mod is a from-scratch reimplementation that follows the gameplay of the **n
 - **Automatic registration of new songs**: drop `.ogg` files into `music/` — no game restart needed, they usually show up in the list within a second or two. Files with the wrong format or an oversized file are moved into `rejected/`, and the upload page lists them at the bottom with the reason.
 - **Support for a modern codec**: Opus-encoded audio can be played back; it takes little space and sounds good.
 - **Solid multiplayer support**: a client can upload songs from its local `music/` to the server, and also automatically downloads songs queued by other players. The playlist, the current track and the playback position are all decided by the server; everyone standing nearby hears the same position. There are a few compatibility restrictions — please read the documentation carefully.
-- **Optional library cap**: the server owner can set a limit for the whole library in `limit.json` (`0` = unlimited); `/es server usage` shows how much is used and how much is left.
+- **Optional library cap**: the server owner can set a limit for the whole library in `settings.json` (`0` = unlimited); `/es server usage` shows how much is used and how much is left.
 
 ## Requirements
 
@@ -109,8 +109,10 @@ Everything lives under `config/explainstone/`:
 | `index.ndjson` | Server | Track index (name, size, duration, source, codec), one track per line |
 | `deleted.ndjson` | Server | Removal log: which contents were deleted, used to tell players "the admin unlisted this" |
 | `history.ndjson` | Server | Content history: which names a piece of content has had, and who uploaded it |
-| `limit.json` | Server | Limits: per-player bytes / tracks, drop-folder total, library total, hashing threads |
+| `settings.json` | Server | Limits and settings: per-player bytes / tracks, drop-folder total, library total, hashing threads, interval for rescanning `music/` (`scanIntervalSeconds`, 0 = automatic) |
 | `cache/` | Client | The multiplayer library: cache of audio downloaded from servers (`<sha1>.ogg`); `/es adoptcache` moves the ones the local library lacks into `store/` |
+
+The legacy `limit.json` is renamed to `settings.json` on first read (contents preserved; missing fields take defaults).
 
 **Deleting songs takes two different actions**:
 
@@ -131,6 +133,7 @@ On a multiplayer server a client does not do this on other players' behalf: a de
 - Although it has been tested in practice and code-reviewed, the mod may still contain undiscovered bugs.
 - When the server (including the integrated server in singleplayer) drops ticks, progress reconciliation triggers frequently, which sounds like repeated slight position jumps.
 - **Only the Ogg container (`.ogg`) is accepted, with Vorbis and Opus codecs**. Files such as mp3 / flac / wav are not converted automatically.
+- **File names cannot be Windows reserved device names** (such as `CON.ogg`, `PRN.ogg`, `AUX.ogg`, `NUL.ogg`, `COM1.ogg`–`COM9.ogg`, `LPT1.ogg`–`LPT9.ogg`): such files are not registered and cannot be uploaded; rename them to use them.
 - **Use mono files if you want positional audio**: OpenAL only spatializes mono sources, so stereo sources sound like background music stuck to your face.
   Convert with `ffmpeg -i in.ogg -ac 1 out.ogg` (mono sources have had real positional audio since 3.0, verified in practice).
 - **Multiplayer requires 6.2.2**: the server's `acceptableRemoteVersions` is `[6.2.2,7.0.0)`, so **any client older than 6.2.2 is rejected at login when joining a 6.2.2 server**; upgrade both ends to 6.2.2 or later.

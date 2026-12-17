@@ -102,6 +102,17 @@ public class LocalTrackStatusTest {
     }
 
     @Test
+    public void blockedWhenNameIsWindowsReservedDevice() {
+        // 投放口里真有这种文件（跨系统拷进来 / 归档解出来）时，界面必须标成不可上传，
+        // 不能让它看起来能点——Windows 上按这个名字开文件会落到设备而不是普通文件
+        List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
+            Collections.singletonList(file("CON.ogg", 10)), set(), null, null, null);
+        assertEquals(LocalTrackStatus.State.BLOCKED, rows.get(0).state);
+        assertEquals("bad_name", rows.get(0).reason);
+        assertFalse(rows.get(0).actionable());
+    }
+
+    @Test
     public void blockedWhenTooLarge() {
         List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
             Collections.singletonList(file("a.ogg", LocalTrackStatus.MAX_BYTES + 1L)),

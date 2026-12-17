@@ -18,9 +18,15 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  * 服务端音频文件列表的**热更新驱动**：定时重扫，变了就喊一嗓子。
  *
  * <p>这条链的出口是"管理员把歌拷进去，两端都不用重启"——那件事只能靠轮询发现，因为文件系统不会
- * 通知我们。重扫间隔按两端分档：**单人（集成服务端）1 秒、专用服 2 秒**。单人只有自己一个人在玩，
- * 扫描就是几趟目录列举，调快一倍换来"丢完歌就看见"；专用服那边可能是网络盘、几千首、多人同时在线，
- * 余量留给它们。
+ * 通知我们。**重扫是唯一在 tick 线程上做目录 IO 的节拍**：一轮是"拒收治理 + 限额 + 目录列举 +
+ * 逐文件 stat"多趟，耗时随 `music/` 里的文件数增长（几百首以内通常是毫秒级，几千首或网络盘上
+ * 会明显变重）。
+ *
+ * <p>重扫间隔按两端默认分档：**单人（集成服务端）1 秒、专用服 2 秒**；服主可在
+ * `config/explainstone/settings.json` 的 `scanIntervalSeconds` 覆盖（0 / 缺项 = 上述默认，
+ * 1–300 秒）。`scanIntervalSeconds` 只管扫描本身；**目录变化的补发广播与索引落盘仍按固定
+ * 1 秒 / 2 秒的看家节拍走**，不跟着扫描间隔一起变慢，否则调大扫描间隔会把"改完多久落盘 / 多久
+ * 通知客户端"也一起拖长。
  *
  * <p>**广播与重扫解耦**：登记一旦完成（哈希队列跑空）当拍就喊，不等重扫节拍；只有在一批文件还在
  * 陆续登记时才退回按节拍喊（否则客户端会被拉着反复拉整份列表）。见 {@link #onServerTick}。
@@ -34,16 +40,12 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
 @Mod.EventBusSubscriber(modid = Explainstone.MODID)
 public final class CatalogTicker {
 
-    /** 专用服的重扫间隔（tick）。2 秒：补歌后去点列表，基本感觉不到延迟。 */
-    private static final int INTERVAL_DEDICATED = 40;
+    /** 默认节拍（tick）：集成服务端 1 秒、专用服 2 秒。 */
+    private static final int DEFAULT_TICKS_INTEGRATED = 20;
+    private static final int DEFAULT_TICKS_DEDICATED = 40;
 
-    /**
-     * 单人（集成服务端）的重扫间隔：1 秒。
-     *
-     * <p>一次重扫是"拒收治理 + 限额 + 目录列举"三趟，几百首时不到 1 毫秒，1 秒一次毫无压力。
-     * 收益是把"丢进 music/ → 列表里出现"这头的等待从最多 2 秒压到最多 1 秒。
-     */
-    private static final int INTERVAL_INTEGRATED = 20;
+    /** 每秒的 tick 数：`scanIntervalSeconds` 换算成扫描间隔用。 */
+    private static final int TICKS_PER_SECOND = 20;
 
     /** 自己数 tick，不去读 `MinecraftServer` 的计数器——那个字段的映射名在各版本里不一样。 */
     private static int tickCounter;
@@ -54,13 +56,26 @@ public final class CatalogTicker {
     /**
      * 服务端关停：把重扫节拍归零。
      *
-     * <p>不归零的后果很轻（下一个世界最多晚 2 秒扫第一次），但保留它会让"世界一加载就扫"
-     * 这件事变得看运气——计数器停在 39 时下一个世界第一个 tick 就扫，停在 1 时要等 39 tick。
+     * <p>不归零的后果很轻（下一个世界最多晚一个间隔扫第一次），但保留它会让"世界一加载就扫"
+     * 这件事变得看运气——计数器停在间隔前一位时下一个世界第一个 tick 就扫，否则要等一整轮。
      * 归零后行为固定，排查时不用猜。
      */
     public static void reset() {
         tickCounter = 0;
         ChunkBudget.reset();
+    }
+
+    /**
+     * 重扫投放口之间的 tick 数。
+     *
+     * @param dedicated         是否专用服（决定自动档的默认间隔）
+     * @param configuredSeconds `settings.json` 的 `scanIntervalSeconds`；0 = 自动
+     */
+    static int scanIntervalTicks(boolean dedicated, int configuredSeconds) {
+        if (configuredSeconds > 0) {
+            return configuredSeconds * TICKS_PER_SECOND;
+        }
+        return dedicated ? DEFAULT_TICKS_DEDICATED : DEFAULT_TICKS_INTEGRATED;
     }
 
     @SubscribeEvent
@@ -84,24 +99,32 @@ public final class CatalogTicker {
         // 删除账本的下发：内部只在第 200 拍（10 秒）比一次版本，变了才推
         DeletedSync.tick();
         tickCounter++;
-        int interval = server.isDedicatedServer() ? INTERVAL_DEDICATED : INTERVAL_INTEGRATED;
-        boolean beat = tickCounter % interval == 0;
+        boolean dedicated = server.isDedicatedServer();
+        int housekeepingInterval = dedicated ? DEFAULT_TICKS_DEDICATED : DEFAULT_TICKS_INTEGRATED;
+        boolean housekeepingBeat = tickCounter % housekeepingInterval == 0;
+        // 扫描间隔可配（settings.json 的 scanIntervalSeconds）；看家节拍固定，不跟着变慢
+        int scanInterval = scanIntervalTicks(dedicated, ServerSettings.scanIntervalSeconds());
+        boolean scanBeat = tickCounter % scanInterval == 0;
         // 目录变了就喊，**不等重扫节拍**：哈希队列一跑空（这批文件都登记完了）就当拍广播，
         // 单曲"扫描那一拍 + 2 tick"就能通知到客户端。
-        // 队列还没空时退回按节拍喊：一批十几首同时落进来，若每登记一首就广播，客户端会被拉着
-        // 反复拉整份列表；按节拍则最多 1 秒（单人）/ 2 秒（专用服）见一次进度。
-        if ((beat || CatalogStore.hashQueueIdle()) && CatalogStore.takeDirty()) {
+        // 队列还没空时退回按看家节拍喊：一批十几首同时落进来，若每登记一首就广播，客户端会被拉着
+        // 反复拉整份列表；按节拍则最多 1–2 秒见一次进度。
+        if ((housekeepingBeat || CatalogStore.hashQueueIdle()) && CatalogStore.takeDirty()) {
             announce(server);
         }
-        if (!beat) {
+        if (!housekeepingBeat && !scanBeat) {
             return;
         }
         // 扫投放口：新文件入队，下一 tick 开始算
-        CatalogStore.refreshIfChanged();
+        if (scanBeat) {
+            CatalogStore.refreshIfChanged();
+        }
         // 扫描路径这一拍里可能登记了十几首（每首都只标记了"要写盘"）：这里把攒下的脏 id
         // **编成增量行**交出去；文件长了该压缩时才拍一份全量快照。序列化 + 写 + 改名
         // 都在 explainstone-writer 上，并且再叠 1–2 秒 debounce（内容一直变也不会被饿死，见 WriteSchedule）
-        CatalogStore.flushDeferred();
+        if (housekeepingBeat) {
+            CatalogStore.flushDeferred();
+        }
     }
 
     /** 喊一嗓子"目录有新版本"，只发版本号；落后的客户端自己来要全量。 */
@@ -125,7 +148,7 @@ public final class CatalogTicker {
         CatalogStore.ensureScanned();
         PacketCatalogDigest.announce(player);
         // 玩家进入时也扫一次 `store/` 的孤儿（残片 / 没被引用的实体 → `rejected/`）。
-        // 用登录这种"人员变动"的时刻而不是每 2 秒一次：`store/` 可能有几千个文件，
+        // 用登录这种"人员变动"的时刻而不是每个扫描节拍：`store/` 可能有几千个文件，
         // 一趟 listFiles 不该挂在扫描节拍上
         CatalogStore.sweepOrphans("login");
         // 删除账本仍不在这里主动塞：客户端的 ClientSession 收到握手就发 id 28 来要一份，

@@ -64,7 +64,7 @@ public final class HashPipeline {
      * 同时在飞的默认上限：2。
      *
      * <p>每个任务是"读一遍源文件 + 写一份实体"，两路刚好喂住 CPU 与磁盘；再多会把机械盘 / 网络盘
-     * 的寻道打散，整批反而更慢。只剩一首时仍只有一路。可用 {@code limit.json} 的
+     * 的寻道打散，整批反而更慢。只剩一首时仍只有一路。可用 {@code settings.json} 的
      * {@code hashThreads} 覆盖，见 {@link #threadLimit}。
      */
     private static final int DEFAULT_IN_FLIGHT = 2;
@@ -97,7 +97,7 @@ public final class HashPipeline {
      * 待算的名字。按名字去重（同一份文件"排进去了还没算完"时被再次发现，不该排第二遍），
      * 但保留插入顺序。
      *
-     * <p>用 {@link LinkedHashSet} 而不是 {@code ArrayList}：扫描路径每 2 秒会对**每个**条目做一次
+     * <p>用 {@link LinkedHashSet} 而不是 {@code ArrayList}：扫描路径每个扫描节拍会对**每个**条目做一次
      * "在不在队列里"的询问——{@code List.contains} 是 O(n)，5000 个文件就是每秒数百万次字符串
      * 比较，纯 CPU 的假风暴。
      */
@@ -118,7 +118,7 @@ public final class HashPipeline {
 
     /** 这一拍允许多少个任务同时跑（0 以下不可能出现，调用方保证）。 */
     public int threadLimit(boolean allowParallel) {
-        int configured = DropLimit.hashThreads();
+        int configured = ServerSettings.hashThreads();
         if (configured > 0) {
             return Math.min(configured, POOL_MAX);
         }

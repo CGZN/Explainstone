@@ -146,6 +146,29 @@ public class SpeakerTileEntityNbtTest {
     }
 
     @Test
+    public void playingWithNoValidTracksDegradesToStopped() {
+        // 旧存档里只有被读端过滤掉的曲名（6.2.4 起拒收的 Windows 保留设备名）：
+        // 名单清空后 State=PLAYING 不能留着，否则 Ticker 拿不到当前曲目会 NPE 崩服
+        NBTTagList list = new NBTTagList();
+        list.appendTag(new NBTTagString("con.ogg"));
+        NBTTagCompound tag = new NBTTagCompound();
+        tag.setTag("Tracks", list);
+        tag.setInteger("State", PlaybackState.PLAYING.ordinal());
+        tag.setLong("Anchor", 1234L);
+        tag.setLong("ElapsedMs", 500L);
+        tag.setLong("DurationMs", 3000L);
+
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(BlockPos.ORIGIN);
+        tile.readFromNBT(tag);
+
+        assertTrue(tile.tracks().isEmpty());
+        assertEquals(PlaybackState.STOPPED, tile.state());
+        assertEquals(0L, tile.anchorTick());
+        assertEquals(0L, tile.elapsedMs(9999L));
+    }
+
+    @Test
     public void emptyListSurvivesRoundTrip() {
         SpeakerTileEntity source = new SpeakerTileEntity();
         source.setPos(new BlockPos(0, 0, 0));

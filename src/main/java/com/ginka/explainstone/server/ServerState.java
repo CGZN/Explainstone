@@ -16,7 +16,7 @@ import com.ginka.explainstone.util.Log;
  * <ul>
  *   <li>{@link UploadStore#reset()} —— 先断文件句柄（它持着 {@code .part} 的 {@code FileOutputStream}）；</li>
  *   <li>{@link CatalogStore#reset()} —— 索引、名字/来源表、mtime 表、待哈希队列、删除账本；</li>
- *   <li>{@link DropLimit#reset()} —— 投放口与拒收区上限的缓存（换存档后要重新读配置）；</li>
+ *   <li>{@link ServerSettings#reset()} —— 投放口与拒收区上限的缓存（换存档后要重新读配置）；</li>
  *   <li>{@link DropStore#reset()} —— 拒收区上限的检查节拍；</li>
  *   <li>{@link TimelineTicker#reset()} —— "这条提示已经打过"的标记；</li>
  *   <li>{@link CatalogTicker#reset()} —— 重扫节拍计数器。</li>
@@ -53,7 +53,7 @@ public final class ServerState {
             @Override
             public void run() {
                 // 投放口上限是"每份配置一份"的缓存：换存档 / 换服之后要重新读盘
-                DropLimit.reset();
+                ServerSettings.reset();
             }
         });
         resetQuietly("drop store", new Runnable() {

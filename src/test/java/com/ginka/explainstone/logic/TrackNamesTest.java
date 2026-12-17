@@ -1,7 +1,9 @@
 package com.ginka.explainstone.logic;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -77,6 +79,41 @@ public class TrackNamesTest {
         assertNull(TrackNames.sanitize("a\tb.ogg"));
         assertNull(TrackNames.sanitize("a\u0000b.ogg"));
         assertNull(TrackNames.sanitize("a\u007Fb.ogg"));
+    }
+
+    /**
+     * Windows 保留设备名带任何扩展名都仍解析成设备（{@code CON.ogg} 等价于 {@code CON}），
+     * 文件建不出来也读不出来；必须在进列表 / 上传之前拦掉，否则就是"能添加、播不了"。
+     */
+    @Test
+    public void rejectsWindowsReservedDeviceNames() {
+        String[] reserved = {
+            "CON.ogg", "prn.ogg", "Aux.ogg", "NUL.ogg",
+            "COM1.ogg", "com9.OGG", "LPT1.ogg", "lpt9.ogg",
+            "NUL.tar.ogg", "CON .ogg",
+            "COM\u00B9.ogg", "com\u00B2.ogg", "LPT\u00B3.ogg",
+            "CONIN$.ogg", "CONOUT$.ogg", "CLOCK$.ogg"
+        };
+        for (String name : reserved) {
+            assertNull(name, TrackNames.sanitize(name));
+            assertTrue(name, TrackNames.isReservedDeviceName(name));
+        }
+        assertTrue(TrackNames.isReservedDeviceName("CON"));
+        assertTrue(TrackNames.isReservedDeviceName("CON.txt"));
+        assertTrue(TrackNames.isReservedDeviceName("con .ogg"));
+    }
+
+    @Test
+    public void acceptsNamesThatOnlyLookReserved() {
+        String[] allowed = {
+            "CONx.ogg", "xCON.ogg", "CONSOLE.ogg", "CON2.ogg", "MY CON.ogg",
+            "COM0.ogg", "COM10.ogg", "LPT0.ogg", "LPT10.ogg",
+            "AUXiliary.ogg", "null.ogg", ".CON.ogg"
+        };
+        for (String name : allowed) {
+            assertEquals(name, TrackNames.sanitize(name));
+            assertFalse(name, TrackNames.isReservedDeviceName(name));
+        }
     }
 
     @Test

@@ -139,6 +139,9 @@ public final class CatalogScan {
         if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".ogg")) {
             return "不是 .ogg";
         }
+        if (TrackNames.isReservedDeviceName(name)) {
+            return "Windows 保留设备名";
+        }
         return "名字不合法";
     }
 

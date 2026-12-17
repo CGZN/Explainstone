@@ -4,7 +4,7 @@ package com.ginka.explainstone.logic;
  * 一份待写内容的"什么时候该写"：**静默 1 秒后写，但最迟不超过 2 秒**。
  *
  * <p>为什么要有上限：纯 debounce 只要内容一直变就永远不写。扫描路径正好会这样——管理员往
- * {@code music/} 里拖 500 首，每 2 秒都有新登记，纯 debounce 能让 {@code index.ndjson} 十分钟
+ * {@code music/} 里拖 500 首，每个扫描节拍都有新登记，纯 debounce 能让 {@code index.ndjson} 十分钟
  * 不落盘，中途崩一次就是十分钟的白干；而"内容一直在变"恰恰说明这段时间最该写。
  *
  * <p>为什么要有下限：一次扫描可能连登记几十首，每首写一遍就是几十次全量序列化 + 落盘（那才是
@@ -58,7 +58,7 @@ public final class WriteSchedule {
     /**
      * 内容变了一次（普通提交）。
      *
-     * <p>已经在等写的时候**不重置上限的起点**：否则"每 2 秒来一次"的扫描会让上限永远够不着，
+     * <p>已经在等写的时候**不重置上限的起点**：否则"每个扫描节拍来一次"的扫描会让上限永远够不着，
      * 退化成纯 debounce。
      */
     public void touch(long nowMs) {

@@ -114,7 +114,7 @@ public final class AdminService {
         reply(sender, "msg.explainstone.admin.usage_rejected",
             rejected.files, rejected.mib(), rejected.limitMib(), rejected.freeMib());
         // 曲库（store/）单独一行：它是唯一"删了就下架"的地方，不到爆盘没人会想起它
-        long storeLimit = DropLimit.storeBytes();
+        long storeLimit = ServerSettings.storeBytes();
         int tracks = CatalogStore.trackCount();
         long storeUsed = CatalogStore.storeBytes();
         if (storeLimit > 0L) {
@@ -135,7 +135,7 @@ public final class AdminService {
     }
 
     /**
-     * 立刻重扫投放口与实体目录：等于是把每 2 秒的自动扫描提前跑一次，外加一次实体审计。
+     * 立刻重扫投放口与实体目录：等于是把下一次自动扫描（默认每 1–2 秒的扫描节拍）提前跑一次，外加一次实体审计。
      *
      * <p>回话里的数字都是"这一次看到的"：投放口文件数、新排队待哈希数、`store/` 缺 / 补 / 摘 /
      * 暂缓数。**不给"已登记 N 首"**——哈希按 tick 摊开，命令返回的那一刻还没算完，报一个会变的

@@ -9,7 +9,7 @@ import java.util.List;
  * 投放口（{@code music/}）的容量规则：**谁该被挤掉**。
  *
  * <p>纯逻辑，不碰磁盘、不引用 Minecraft——判据可以拿临时数据断言，不用起服务端。
- * 真正的删文件在 {@code server.DropStore}，配置读写在 {@code server.DropLimit}。
+ * 真正的删文件在 {@code server.DropStore}，配置读写在 {@code server.ServerSettings}。
  *
  * <p><b>为什么"最老"不能看文件 mtime</b>（PLAN §4.13 U3 限制③）：资源管理器拷文件会保留源文件的
  * 修改时间，一首 2019 年的歌今天拷进来，mtime 还是 2019——按 mtime 排序会先挤掉"刚放进来但文件很老"

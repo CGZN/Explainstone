@@ -15,37 +15,60 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
 /**
- * 投放口与拒收区容量、以及**投放口支持的格式**的配置读写：`config/explainstone/limit.json`。
+ * 服务端设置读写：`config/explainstone/settings.json`（投放口与拒收区容量、投放口格式、
+ * 哈希线程数、重扫投放口的间隔）。
  *
  * <p><b>为什么单独一个文件</b>：`index.ndjson` 是数据、`history.ndjson` 是历史，改坏了都要心疼；
- * 这个文件只有两个上限和一份格式名单，改坏了最坏就是回默认值，不该和它们挤在一起。
+ * 这个文件只有容量上限、格式名单与几个节拍选项，改坏了最坏就是回默认值，不该和它们挤在一起。
  *
- * <p><b>文件不在就写一份默认值</b>：不写的话，管理员根本不知道有这些开关——"上限"与"格式名单"
- * 都是隐性行为，发现不了就等于没有。写出来的那份带 `_comment` 字段（Gson 读不认的字段会忽略），
- * 说明单位、下限与格式的写法。
+ * <p><b>旧文件名 `limit.json`</b>：6.2.3 起改名成 `settings.json`（内容从"只有上限"扩到也管扫描节拍）。
+ * 首次读取时若发现只有旧文件 `limit.json`，原地重命名为 `settings.json`（内容原样保留，管理员写的
+ * `_comment` 与旧字段都不动），之后按新文件读；重命名失败则退回直接读旧文件并记一行 WARN，不写默认值
+ * 把旧配置顶掉。两份都在时以 `settings.json` 为准、旧文件原样留着并记一行提示——管理员改旧文件
+ * 看不到效果时必须能从日志里找到原因。
  *
- * <p><b>老文件缺字段按默认值</b>：4.2.5 才有 `rejectLimitBytes`，4.2.8 才有 `dropFormats`。已经存在的
- * `limit.json` 里只有旧字段时，缺的那几项按默认走，**不回头改写人家的文件**——那会把管理员手写的
- * 注释、格式一并冲掉，而且他改的值本来就还在。
+ * <p><b>文件不在就写一份默认值</b>：不写的话，管理员根本不知道有这些开关——"上限"、"格式名单"与
+ * "扫描节拍"都是隐性行为，发现不了就等于没有。写出来的那份带 `_comment` 字段（Gson 读不认的字段
+ * 会忽略），说明单位、取值范围与格式的写法。
+ *
+ * <p><b>老文件缺字段按默认值</b>：4.2.5 才有 `rejectLimitBytes`，4.2.8 才有 `dropFormats`，
+ * 5.0.2 才有 `hashThreads`，6.2.3 才有 `scanIntervalSeconds`。已经存在的文件里只有旧字段时，缺的
+ * 那几项按默认走，**不回头改写人家的文件**——那会把管理员手写的注释、格式一并冲掉，而且他改的
+ * 值本来就还在。
  *
  * <p><b>格式条目只认本构建真的能收的</b>：写成 {@code ["ogg","mp3"]} 也不会让模组突然能播 mp3，
  * 只会让 mp3 文件留在投放口里变成一首谁也播不了的歌。所以本构建不支持的格式**忽略并记一行 WARN**
  * （判据见 {@link DropFormats#normalize}）。改名册之后**重启生效**。
  *
- * <p><b>读一次就缓存</b>：它在扫描节拍里被调用（每 2 秒），每 tick 读盘没有意义。改完配置重启生效——
- * 这句话同时写在文件注释里，免得有人改完看不到效果。
+ * <p><b>读一次就缓存</b>：它在扫描节拍里被调用（默认每 1–2 秒），每 tick 读盘没有意义。改完配置
+ * 重启生效——这句话同时写在文件注释里，免得有人改完看不到效果。
  *
  * <p>文件结构：
  * <pre>
  *   { "_comment": "...", "dropLimitBytes": 1073741824, "storeLimitBytes": 0,
- *     "rejectLimitBytes": 536870912, "dropFormats": ["ogg"] }
+ *     "rejectLimitBytes": 536870912, "dropFormats": ["ogg"], "hashThreads": 0,
+ *     "scanIntervalSeconds": 0 }
  * </pre>
  */
-final class DropLimit {
+final class ServerSettings {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    /** 一份配置的三个值（读一次盘同时拿到，免得同一份文件读三遍）。 */
+    /** 当前文件名；4.2.0–6.2.2 叫 `limit.json`（见类注释的迁移规则）。 */
+    private static final String FILE_NAME = "settings.json";
+
+    /** 旧文件名：只在"新文件不存在"时读一次并改名成新文件。 */
+    private static final String LEGACY_FILE_NAME = "limit.json";
+
+    /**
+     * `scanIntervalSeconds` 的上限：300 秒（5 分钟）。
+     *
+     * <p>再大就接近"等于关掉热更新"了，而投放口本来就是给"拷进去就该出现在列表里"用的；
+     * 超过上限按 300 算并记一行 WARN。
+     */
+    static final int MAX_SCAN_INTERVAL_SECONDS = 300;
+
+    /** 一份配置的全部值（读一次盘同时拿到，免得同一份文件读多遍）。 */
     static final class Values {
         /** 投放口（`music/`）总上限，已过 {@link DropCapacity#sanitizeLimit}。 */
         final long dropBytes;
@@ -57,25 +80,33 @@ final class DropLimit {
         final List<String> formats;
         /** 哈希线程数；<b>0 = 自动</b>（集成服务端 2、专用服 1），1–8 之间有效。 */
         final int hashThreads;
+        /** 重扫 `music/` 的间隔（秒）；<b>0 = 自动</b>（集成服务端 1 秒、专用服 2 秒）。 */
+        final int scanIntervalSeconds;
 
         Values(long dropBytes, long storeBytes, long rejectBytes, List<String> formats,
-               int hashThreads) {
+               int hashThreads, int scanIntervalSeconds) {
             this.dropBytes = dropBytes;
             this.storeBytes = storeBytes;
             this.rejectBytes = rejectBytes;
             this.formats = formats == null || formats.isEmpty() ? DropFormats.DEFAULTS : formats;
             this.hashThreads = hashThreads;
+            this.scanIntervalSeconds = scanIntervalSeconds;
         }
     }
 
     /** 缓存；{@code null} = 还没读过。{@link #reset()} 之后重新读。 */
     private static Values cached;
 
-    private DropLimit() {
+    private ServerSettings() {
     }
 
     static File file() {
-        return new File(new File(Explainstone.configDir, Explainstone.MODID), "limit.json");
+        return new File(new File(Explainstone.configDir, Explainstone.MODID), FILE_NAME);
+    }
+
+    /** 旧版 `limit.json`：只在迁移与"两份都在"的日志里用到。 */
+    static File legacyFile() {
+        return new File(new File(Explainstone.configDir, Explainstone.MODID), LEGACY_FILE_NAME);
     }
 
     /** 投放口总上限（字节），已过 {@link DropCapacity#sanitizeLimit}。 */
@@ -109,6 +140,17 @@ final class DropLimit {
         return values().hashThreads;
     }
 
+    /**
+     * 重扫投放口的间隔（秒）；**0 = 自动**（集成服务端 1 秒、专用服 2 秒）。
+     *
+     * <p>为什么放在这份文件里：重扫跑在服务端 tick 线程上，一轮是"拒收治理 + 限额 + 目录列举"
+     * 多趟 IO 加逐文件 stat，耗时随 `music/` 里的文件数增长；几百首以内默认值无感，几千首或网络盘上
+     * 就该由服主把间隔调大。它同样是"服主按自己的盘与曲库规模该改的那一栏"，和容量放一起。
+     */
+    static synchronized int scanIntervalSeconds() {
+        return values().scanIntervalSeconds;
+    }
+
     /** 哈希线程数：缺项 / 负数 / 0 都是"自动"；上限 8。 */
     private static int hashThreads(Integer configured) {
         if (configured == null) {
@@ -119,6 +161,29 @@ final class DropLimit {
             return 0;
         }
         return Math.min(value, 8);
+    }
+
+    /**
+     * 扫描间隔（秒）：缺项 / 0 = 自动；负数按自动处理并告警（几乎一定是手滑）；
+     * 超过 {@link #MAX_SCAN_INTERVAL_SECONDS} 按上限算并告警（否则管理员以为设了更大的值）。
+     */
+    private static int scanIntervalSeconds(Integer configured, File file) {
+        if (configured == null) {
+            return 0;
+        }
+        int value = configured.intValue();
+        if (value < 0) {
+            Log.warn("settings scanIntervalSeconds negative, using auto configured=" + value
+                + " file=" + file.getAbsolutePath());
+            return 0;
+        }
+        if (value > MAX_SCAN_INTERVAL_SECONDS) {
+            Log.warn("settings scanIntervalSeconds too large, capped value=" + value
+                + " max=" + MAX_SCAN_INTERVAL_SECONDS
+                + " file=" + file.getAbsolutePath());
+            return MAX_SCAN_INTERVAL_SECONDS;
+        }
+        return value;
     }
 
     /** 服务端关停时清缓存：换存档 / 重进世界后重新读一次盘，行为不依赖"上一次进程里读到了什么"。 */
@@ -135,35 +200,101 @@ final class DropLimit {
 
     private static Values load() {
         File file = file();
+        File legacy = legacyFile();
+        // 迁移：只有旧文件时先把它改成新名字（内容一个字节不动）。改成了就按新文件继续读；
+        // 改失败（只读目录 / 被占用）则退回读旧文件并告警——不能转而写一份默认 settings.json，
+        // 那会让管理员原来的上限全部失效。
+        if (!file.isFile() && legacy.isFile()) {
+            if (migrateLegacy(legacy, file)) {
+                Log.info("settings migrated " + LEGACY_FILE_NAME + " -> " + FILE_NAME
+                    + " file=" + file.getAbsolutePath());
+            } else {
+                return loadLegacyFallback(legacy, file);
+            }
+        }
         if (!file.isFile()) {
-            Values written = writeDefault();
-            Log.info("drop limit bytes=" + written.dropBytes
+            Values written = writeDefault(file);
+            Log.info("settings defaults drop=" + written.dropBytes
                 + " reject=" + written.rejectBytes
                 + " formats=" + written.formats
+                + " scanInterval=" + describeInterval(written.scanIntervalSeconds)
                 + " source=default file=" + file.getAbsolutePath());
             return written;
         }
+        if (legacy.isFile()) {
+            Log.info("settings: both " + FILE_NAME + " and " + LEGACY_FILE_NAME
+                + " exist, using " + FILE_NAME + " (legacy file ignored) file="
+                + file.getAbsolutePath());
+        }
         Model model = readConfigured(file);
         if (model == null) {
-            Log.warn("drop limit unusable, using defaults bytes=" + DropCapacity.DEFAULT_BYTES
+            Log.warn("settings unusable, using defaults drop=" + DropCapacity.DEFAULT_BYTES
                 + " reject=" + DropCapacity.DEFAULT_REJECT_BYTES
                 + " formats=" + DropFormats.DEFAULTS
                 + " file=" + file.getAbsolutePath());
-            return new Values(DropCapacity.DEFAULT_BYTES, 0L, DropCapacity.DEFAULT_REJECT_BYTES,
-                DropFormats.DEFAULTS, 0);
+            return defaults();
         }
         Values values = new Values(dropLimit(model.dropLimitBytes, file),
             storeLimit(model.storeLimitBytes, file),
             rejectLimit(model.rejectLimitBytes, file),
             formats(model.dropFormats, file),
-            hashThreads(model.hashThreads));
-        Log.info("drop limit bytes=" + values.dropBytes + " source=file"
+            hashThreads(model.hashThreads),
+            scanIntervalSeconds(model.scanIntervalSeconds, file));
+        Log.info("settings drop=" + values.dropBytes + " source=file"
             + " store=" + (values.storeBytes == 0L ? "unlimited" : values.storeBytes)
             + " reject=" + values.rejectBytes
             + " formats=" + values.formats
             + " hashThreads=" + (values.hashThreads == 0 ? "auto" : values.hashThreads)
+            + " scanInterval=" + describeInterval(values.scanIntervalSeconds)
             + " file=" + file.getAbsolutePath());
         return values;
+    }
+
+    /** 旧文件重命名失败：直接读它（行为与升级前一致），并让调用方知道新文件没写成。 */
+    private static Values loadLegacyFallback(File legacy, File target) {
+        Log.warn("settings migration failed, reading legacy " + LEGACY_FILE_NAME
+            + " (will retry next start) source=" + legacy.getAbsolutePath()
+            + " target=" + target.getAbsolutePath());
+        Model model = readConfigured(legacy);
+        if (model == null) {
+            Log.warn("legacy settings unusable, using defaults file=" + legacy.getAbsolutePath());
+            return defaults();
+        }
+        return new Values(dropLimit(model.dropLimitBytes, legacy),
+            storeLimit(model.storeLimitBytes, legacy),
+            rejectLimit(model.rejectLimitBytes, legacy),
+            formats(model.dropFormats, legacy),
+            hashThreads(model.hashThreads),
+            scanIntervalSeconds(model.scanIntervalSeconds, legacy));
+    }
+
+    /** 把旧文件原地改名成新文件；目标已存在或改名失败返回 false（不覆盖已有的新文件）。 */
+    private static boolean migrateLegacy(File legacy, File target) {
+        if (target.isFile()) {
+            return false;
+        }
+        try {
+            Files.move(legacy.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            return true;
+        } catch (IOException atomicFailed) {
+            try {
+                Files.move(legacy.toPath(), target.toPath());
+                return true;
+            } catch (IOException e) {
+                Log.warn("settings rename failed legacy=" + legacy.getAbsolutePath()
+                    + " target=" + target.getAbsolutePath(), e);
+                return false;
+            }
+        }
+    }
+
+    private static Values defaults() {
+        return new Values(DropCapacity.DEFAULT_BYTES, 0L, DropCapacity.DEFAULT_REJECT_BYTES,
+            DropFormats.DEFAULTS, 0, 0);
+    }
+
+    private static String describeInterval(int seconds) {
+        return seconds == 0 ? "auto" : seconds + "s";
     }
 
     /**
@@ -183,7 +314,7 @@ final class DropLimit {
     /** 拒收区上限：同上，但下限是 {@link DropCapacity#MIN_REJECT_BYTES}（与投放口不同）。 */
     private static long rejectLimit(Long configured, File file) {
         if (configured == null) {
-            // 4.2.5 之前写下的 limit.json 里没有这个字段：按默认走，不回头改人家的文件
+            // 4.2.5 之前写下的配置文件里没有这个字段：按默认走，不回头改人家的文件
             return DropCapacity.DEFAULT_REJECT_BYTES;
         }
         long value = configured.longValue();
@@ -252,10 +383,10 @@ final class DropLimit {
             String text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
             return GSON.fromJson(text, Model.class);
         } catch (IOException e) {
-            Log.warn("drop limit read failed", e);
+            Log.warn("settings read failed", e);
             return null;
         } catch (RuntimeException e) {
-            Log.warn("drop limit corrupt", e);
+            Log.warn("settings corrupt", e);
             return null;
         }
     }
@@ -265,13 +396,11 @@ final class DropLimit {
      *
      * <p>写失败只记一行——配置读不到时会回默认值，容量治理照常工作，不该因此让服务端起不来。
      */
-    private static Values writeDefault() {
-        Values values = new Values(DropCapacity.DEFAULT_BYTES, 0L,
-            DropCapacity.DEFAULT_REJECT_BYTES, DropFormats.DEFAULTS, 0);
-        File file = file();
+    private static Values writeDefault(File file) {
+        Values values = defaults();
         File parent = file.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            Log.warn("drop limit dir create failed: " + parent);
+            Log.warn("settings dir create failed: " + parent);
             return values;
         }
         String json = "{\n"
@@ -280,7 +409,7 @@ final class DropLimit {
             + "quarantine folder (config/explainstone/rejected); dropFormats = file extensions "
             + "the drop folder accepts (lower-case, no dot). Files with any other extension are "
             + "moved to rejected/ on the next scan. Values below the minimum are raised to it. "
-            + "Restart to apply. music min: " + DropCapacity.MIN_BYTES
+            + "music min: " + DropCapacity.MIN_BYTES
             + ", rejected min: " + DropCapacity.MIN_REJECT_BYTES
             + ", this build ingests: " + DropFormats.DEFAULTS + ". storeLimitBytes = total size of "
             + "the catalog itself (config/explainstone/store), where the songs live; 0 = unlimited. "
@@ -288,12 +417,18 @@ final class DropLimit {
             + "means unlisting it for every player). hashThreads = how many "
             + "tracks are hashed in parallel while importing; 0 = auto (2 on an integrated "
             + "server, 1 on a dedicated one). Raise it only if the audio folder sits on an SSD/NVMe; "
-            + "on a spinning disk or a network share keep it at 1. Max 8.\",\n"
+            + "on a spinning disk or a network share keep it at 1. Max 8. "
+            + "scanIntervalSeconds = how often the server rescans the drop folder (music/) "
+            + "for changes; 0 = auto (1 s on an integrated server, 2 s on a dedicated one), "
+            + "otherwise 1-" + MAX_SCAN_INTERVAL_SECONDS + ". The scan runs on the server tick thread "
+            + "and stats every file, so raise it if music/ holds thousands of songs or sits on a "
+            + "slow/network disk. All settings are read once; restart to apply.\",\n"
             + "  \"dropLimitBytes\": " + values.dropBytes + ",\n"
             + "  \"storeLimitBytes\": " + values.storeBytes + ",\n"
             + "  \"rejectLimitBytes\": " + values.rejectBytes + ",\n"
             + "  \"dropFormats\": [\"" + DropFormats.OGG + "\"],\n"
-            + "  \"hashThreads\": " + values.hashThreads + "\n"
+            + "  \"hashThreads\": " + values.hashThreads + ",\n"
+            + "  \"scanIntervalSeconds\": " + values.scanIntervalSeconds + "\n"
             + "}\n";
         File tmp = new File(file.getPath() + ".tmp");
         try {
@@ -305,7 +440,7 @@ final class DropLimit {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {
-            Log.warn("drop limit write failed file=" + file.getAbsolutePath(), e);
+            Log.warn("settings write failed file=" + file.getAbsolutePath(), e);
             tmp.delete();
         }
         return values;
@@ -319,5 +454,7 @@ final class DropLimit {
         List<String> dropFormats;
         /** 可选：哈希线程数，0 / 缺项 = 自动。 */
         Integer hashThreads;
+        /** 可选：重扫 `music/` 的间隔（秒），0 / 缺项 = 自动。 */
+        Integer scanIntervalSeconds;
     }
 }

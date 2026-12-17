@@ -418,8 +418,9 @@ public final class Uploader {
                 mib(singleFileLimit)));
             return;
         }
-        // **上传前先看一眼头 4 字节**：扩展名是 .ogg、内容却不是（最常见的是 mp3 改名），
-        // 服务端收齐后会拒收。这里**不阻断**（玩家可能就是想在服务端那边拿个明确的"不收"），
+        // **上传前按 Ogg 页结构看一眼**（与投放口/认领同一口径，见 OggProbe）：扩展名是 .ogg、
+        // 内容却不是（最常见的是 mp3 改名，或只在开头塞了 `OggS` 的垃圾），服务端收齐后会拒收。
+        // 这里**不阻断**（玩家可能就是想在服务端那边拿个明确的"不收"），
         // 但必须当场说一句，别让他等十几秒才看到失败。
         if (!OggProbe.looksLikeOgg(file)) {
             notify(quiet, GuiText.format("msg.explainstone.upload.not_ogg_hint", name));
@@ -879,7 +880,7 @@ public final class Uploader {
                 askConfirm(current, true);
                 return;
             case PacketUploadReply.TOO_LARGE:
-                // 服务端给的是**它自己的**单文件上限（可能小于 32 MiB，见 DropLimit）；记下来，
+                // 服务端给的是**它自己的**单文件上限（可能小于 32 MiB，见 ServerSettings）；记下来，
                 // 界面下次重排就直接标「不可上传」，不必再点一次挨一遍同样的拒绝
                 if (message.firstNumber() > 0L) {
                     singleFileLimit = message.firstNumber();

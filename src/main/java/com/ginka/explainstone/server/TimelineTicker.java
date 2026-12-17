@@ -6,6 +6,7 @@ import java.util.List;
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.block.SpeakerBlock;
 import com.ginka.explainstone.playback.PlaybackState;
+import com.ginka.explainstone.playback.PlaybackTimeline;
 import com.ginka.explainstone.speaker.PlayMode;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
 import com.ginka.explainstone.util.Log;
@@ -28,9 +29,9 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  * <p>每 10 tick 检查一次（0.5 秒精度）：足够让所有人"同时"曲终，又不必每 tick 遍历方块实体。
  * 用 {@code getTotalWorldTime()} 而不是 {@code getWorldTime()}——后者会被 {@code /time set} 改。
  *
- * <p><b>时长从哪来</b>：客户端上报（它是唯一有音频文件的一端）。现在它落在
- * **`index.ndjson` 的 `durationMs`**（曲目属性，重启不丢）而不是内存表——同曲多块时只有一块
- * 收到过上报，其余方块靠这里从索引补齐，否则它们永远不换歌。
+ * <p><b>时长从哪来</b>：服务端优先从 `store/&lt;id&gt;.ogg` 的 Ogg 页头/granule 算
+ * （{@code OggDuration}，写进 **`index.ndjson` 的 `durationMs`**，重启不丢）；只有文件读不出
+ * 时长时才回落到客户端首报（首个有效值，之后不再覆盖）。同曲多块时其余方块每拍按索引对齐。
  */
 @Mod.EventBusSubscriber(modid = Explainstone.MODID)
 public final class TimelineTicker {
@@ -106,8 +107,16 @@ public final class TimelineTicker {
             // 不这么做的表现是"界面已经显示『已不在目录』，声音却还在放"（V71 实测）。
             // **只在目录可信时判**：不可信时表是空的，拿它当"没有这首"会把在播的方块全停掉
             String playingName = tile.currentTrack();
-            if (!playingName.isEmpty() && CatalogStore.isTrusted()
-                && !CatalogStore.hasTrack(playingName)) {
+            if (playingName == null) {
+                // 在播但列表为空（曲名全被读端过滤掉，例如旧存档里只有 6.2.4 起被拒的
+                // Windows 保留设备名）：没有可播的曲目，先收口成停止，别让这里的解引用崩掉整个 tick 循环
+                Log.warn("播放状态却没有曲目（列表为空），停止播放 pos=" + tile.getPos());
+                tile.stop(now);
+                world.setBlockState(tile.getPos(),
+                    state.withProperty(SpeakerBlock.PLAYING, Boolean.FALSE), 3);
+                continue;
+            }
+            if (CatalogStore.isTrusted() && !CatalogStore.hasTrack(playingName)) {
                 Log.warn("曲目已不在目录，停止播放 pos=" + tile.getPos()
                     + " name=" + playingName + " reason=catalog-missing");
                 tile.stop(now);
@@ -126,13 +135,17 @@ public final class TimelineTicker {
                 // 时钟被回拨：这一 tick 不做判定
                 continue;
             }
+            // 时长是曲目级属性：同曲多块时只有一块收到过上报、或本块还停在客户端首报的
+            // 兜底值上——每一拍都以索引为权威对齐一次（applyKnownDuration 相同就不写不广播）。
+            // 索引里的值来自服务端对文件页头的解析（OggDuration），读不出才是客户端首报。
+            int catalogTicks = CatalogStore.durationTicksOf(playingName);
+            if (catalogTicks > 0
+                && tile.durationMs() != catalogTicks * PlaybackTimeline.MILLIS_PER_TICK) {
+                tile.applyKnownDuration(catalogTicks);
+            }
             if (tile.durationMs() <= 0L) {
-                // 时长是曲目级属性：自己没收到上报（同曲多块时只有一块被上报过）就从索引补齐，
-                // 否则这一块永远不会换歌。reportDuration 对重复上报与非法值都会自己拒绝。
-                tile.reportDuration(CatalogStore.durationTicksOf(tile.currentTrack()));
-                if (tile.durationMs() <= 0L) {
-                    continue;
-                }
+                // 索引里也还没有时长：这一拍不判曲末，等客户端上报（或下一次索引解析）
+                continue;
             }
             // 时间轴的唯一判据：已播 >= 时长（由 PlaybackTimeline 算，不手算 tick 差）
             if (tile.elapsedMs(now) < tile.durationMs()) {

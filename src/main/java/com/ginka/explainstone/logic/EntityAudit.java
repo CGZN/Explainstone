@@ -122,7 +122,8 @@ public final class EntityAudit {
      * @param items      索引里的全部条目
      * @param storeNames `store/` 当前的文件名集合；**{@code null} = 读不出名单**，此时一条结论都不下
      *                   （与"目录是空的"不同：空的就该补/该下架，读不出不该动）
-     * @param maxRestores 本轮最多尝试补几个（每次尝试都是一次整文件复制，跑在主线程上）
+     * @param maxRestores 本轮最多尝试补几个（每次尝试都可能排一次整文件复制；复制跑在后台线程，
+     *                    名额限的是"一轮最多补几份"，别一次把补拷贝队列塞满）
      * @param sources    原件还在不在
      */
     public static Plan plan(List<Item> items, Set<String> storeNames, int maxRestores,
