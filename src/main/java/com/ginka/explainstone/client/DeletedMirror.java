@@ -10,6 +10,7 @@ import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketDeletedRequest;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * 客户端对**删除账本**的唯一持有者：一份 10 秒更新的简表（只记 sha1）+ 按需去要。
@@ -53,11 +54,7 @@ public final class DeletedMirror {
     private static final DeletedView VIEW = new DeletedView();
 
     /** 请求发送的后台线程：一条就够（请求本身没有返回值，顺序也不重要）。 */
-    private static final ExecutorService ASKER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "explainstone-deleted-ask");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final ExecutorService ASKER = Threads.single("explainstone-deleted-ask");
 
     private static final Object LOCK = new Object();
     private static long lastAskMs = Long.MIN_VALUE;
@@ -131,7 +128,7 @@ public final class DeletedMirror {
             lastAskMs = now;
         }
         try {
-            ASKER.submit(() -> {
+            ClientThreads.execute(ASKER, () -> {
                 try {
                     ModNetwork.sendToServer(new PacketDeletedRequest());
                 } catch (RuntimeException e) {

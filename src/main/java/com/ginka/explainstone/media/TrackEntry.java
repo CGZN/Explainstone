@@ -99,6 +99,11 @@ public final class TrackEntry {
         return new TrackEntry(id, name, sizeBytes, newDurationMs, codec);
     }
 
+    /** 同一 id 换编码（旧索引缺 codec 字段，后台解析文件头后回填）。名字、体积、时长不变。 */
+    public TrackEntry withCodec(Codec newCodec) {
+        return new TrackEntry(id, name, sizeBytes, durationMs, newCodec);
+    }
+
     @Override
     public String toString() {
         return name + " (" + id.shortHex() + ", " + sizeBytes + "B, " + durationMs + "ms"

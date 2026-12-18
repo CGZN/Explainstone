@@ -16,8 +16,8 @@ import java.io.RandomAccessFile;
  * </ul>
  * 这些都是容器页头，不需要 JOrbis / Concentus；前 8 KB + 末尾 256 KB 各读一次即可。
  * 末尾窗口找不到首条流的末页（链式文件）时回退整文件顺序扫描，规则与播放端共用
- * {@link #lastGranuleOf(byte[])}；首页与识别的页都校验 CRC，OpusHead 用 {@link OpusHeadInfo}
- * 与探针 / 解码器同一套校验。
+ * {@link #lastGranuleOf(byte[])}；首页与识别的页都校验 CRC，OpusHead / Vorbis 标识头分别用
+ * {@link OpusHeadInfo} / {@link VorbisHeadInfo} 与探针 / 解码器同一套校验。
  * 读不出、页结构不成立或 granule 缺失时返回 0（时长保持未知；客户端上报只在方块自己的
  * 时间轴上兜底，不写全局索引），不抛异常。
  *
@@ -138,7 +138,7 @@ public final class OggDuration {
     /**
      * 整份字节里**首条逻辑流**最后一个有效页的 granule（客户端播放端 / 服务端回退共用）。
      *
-     * <p>规则与原先客户端 {@code OggPages.lastGranule} 一致：从第一个 {@code OggS} 确定 serial，
+     * <p>规则：从第一个 {@code OggS} 确定 serial，
      * 只认这条流；granule 为 -1 的页跳过；跳过别的 serial（chained 文件）；页体超出数据的截断页
      * 不采信（它的 granule 可能是"解码器声称的总数"，但没有对应音频）。
      *
@@ -156,6 +156,11 @@ public final class OggDuration {
             int start = indexOfMagic(data, position);
             if (start < 0 || start + HEADER_BYTES > data.length) {
                 break;
+            }
+            if (data[start + 4] != 0) {
+                // 版本字节不是 0 的页不是本格式的有效页（与尾窗路径同口径）：它的 granule 不采信
+                position = start + OGG_MAGIC.length;
+                continue;
             }
             int segments = data[start + 26] & 0xFF;
             int lacingStart = start + HEADER_BYTES;
@@ -226,15 +231,25 @@ public final class OggDuration {
             if (!reader.readFully(lacing, segments)) {
                 break;
             }
-            int crc = crcBytes(0, OGG_MAGIC, 0, OGG_MAGIC.length);
+            int crc = OggCrc.update(0, OGG_MAGIC, 0, OGG_MAGIC.length);
             for (int i = 0; i < header.length; i++) {
                 // 校验和字段（页内 22..25 = header[18..21]）按 0 参与
-                crc = crcByte(crc, i >= 18 && i < 22 ? 0 : header[i]);
+                crc = OggCrc.update(crc, i >= 18 && i < 22 ? 0 : header[i]);
             }
-            crc = crcBytes(crc, lacing, 0, lacing.length);
+            crc = OggCrc.update(crc, lacing, 0, lacing.length);
             int bodyBytes = 0;
             for (int i = 0; i < segments; i++) {
                 bodyBytes += lacing[i] & 0xFF;
+            }
+            if (header[0] != 0) {
+                // 版本字节不是 0 的页不是本格式的有效页（与尾窗路径同口径）：跳过页体、不采信 granule
+                int[] ignoredCrc = new int[1];
+                long skippedBytes = reader.skipAndCrc(bodyBytes, 0, ignoredCrc);
+                if (skippedBytes < bodyBytes) {
+                    break;
+                }
+                position = start + HEADER_BYTES + (long) segments + bodyBytes;
+                continue;
             }
             int[] crcOut = new int[1];
             long skipped = reader.skipAndCrc(bodyBytes, crc, crcOut);
@@ -269,21 +284,6 @@ public final class OggDuration {
             position = next;
         }
         return granule;
-    }
-
-    private static int crcByte(int crc, int b) {
-        crc ^= (b & 0xFF) << 24;
-        for (int bit = 0; bit < 8; bit++) {
-            crc = (crc & 0x80000000) != 0 ? (crc << 1) ^ 0x04C11DB7 : crc << 1;
-        }
-        return crc;
-    }
-
-    private static int crcBytes(int crc, byte[] data, int offset, int length) {
-        for (int i = 0; i < length; i++) {
-            crc = crcByte(crc, data[offset + i]);
-        }
-        return crc;
     }
 
     /** 顺序读文件的 64KB 缓冲器（只在 {@link #lastGranuleOfFile} 里用）。 */
@@ -343,9 +343,7 @@ public final class OggDuration {
                     break;
                 }
                 int take = (int) Math.min(remaining, (long) (length - index));
-                for (int i = 0; i < take; i++) {
-                    crc = crcByte(crc, buf[index + i]);
-                }
+                crc = OggCrc.update(crc, buf, index, take);
                 index += take;
                 cursor += take;
                 remaining -= take;
@@ -477,10 +475,10 @@ public final class OggDuration {
                 return new FirstPage(Codec.OPUS, serial, 0, info.preSkip());
             }
         }
-        if (packetLength >= OggCodec.VORBIS_ID_BYTES && data[bodyStart] == 1
-            && matches(data, bodyStart + 1, 6, "vorbis".getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
-            int rate = readIntLe(data, bodyStart + 12);
-            return new FirstPage(Codec.VORBIS, serial, rate, 0);
+        // 与 OggCodec / 解码器共用完整 30 字节 Vorbis 标识头校验（版本 / 声道 / 采样率 / 块大小 / framing）
+        VorbisHeadInfo vorbis = VorbisHeadInfo.parse(data, bodyStart, packetLength);
+        if (vorbis.isValid()) {
+            return new FirstPage(Codec.VORBIS, serial, vorbis.sampleRate(), 0);
         }
         return null;
     }

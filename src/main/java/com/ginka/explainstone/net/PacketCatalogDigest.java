@@ -89,7 +89,7 @@ public class PacketCatalogDigest implements IMessage {
 
     /** 通知这个玩家"有新版本"，不带载荷。 */
     public static void announce(EntityPlayerMP player) {
-        CatalogStore.ensureScanned();
+        CatalogStore.requestEnsureScannedAsync();
         if (!CatalogStore.isTrusted()) {
             // 基线不可信：连"有新版本"都不要喊（版本此刻是 0，喊了只会把客户端引得白问一趟，
             // 见 sendCatalog 那段注释）。恢复可信后第一次恢复登记会把 dirty 置上，那时才通告
@@ -111,7 +111,7 @@ public class PacketCatalogDigest implements IMessage {
      * @param capabilities 客户端能力位（{@link Capability}）；老客户端的请求读不到 → 0 → 藏起 Opus
      */
     public static void sendCatalog(EntityPlayerMP player, int knownVersion, int capabilities) {
-        CatalogStore.ensureScanned();
+        CatalogStore.requestEnsureScannedAsync();
         if (!CatalogStore.isTrusted()) {
             // **基线不可信时没有"可信的目录"**。这时内存里的表是空的（或只有半份），
             // 但"空"不等于"服务端真的没有歌"：发给客户端会把方块列表里的每一首都标成

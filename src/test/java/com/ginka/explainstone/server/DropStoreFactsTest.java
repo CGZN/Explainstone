@@ -98,6 +98,42 @@ public class DropStoreFactsTest {
         assertTrue(b.isFile());
     }
 
+    /**
+     * 占用统计按目录指纹 + 5 秒 TTL 缓存；本类动过目录内容（这里走 purge）之后必须**显式**作废，
+     * 否则目录 mtime 被还原时会把旧占用值继续报出来（TTL 还没过）。
+     */
+    @Test
+    public void usageCacheIsInvalidatedByPurge() throws Exception {
+        clean();
+        File ogg = writeFile(new File(musicDir(), "a.ogg"), 128);
+        assertTrue(ogg.isFile());
+        File reject = new File(rejectDir(), "bad.mp3");
+        assertTrue(rejectDir().isDirectory() || rejectDir().mkdirs());
+        writeFile(reject, 16);
+        long musicMtime = musicDir().lastModified();
+        long rejectMtime = rejectDir().lastModified();
+
+        DropStore.Usage before = DropStore.usage();
+        DropStore.Usage rejectBefore = DropStore.rejectUsage();
+        assertEquals(1, before.files);
+        assertEquals(128L, before.bytes);
+        assertEquals(1, rejectBefore.files);
+        assertEquals(16L, rejectBefore.bytes);
+
+        DropStore.PurgeResult purged = DropStore.purge();
+        assertEquals(1, purged.files);
+        assertEquals(1, purged.rejectFiles);
+
+        // 把目录 mtime 还原：若缓存没被显式作废，指纹与 TTL 都还在，会读到旧的 1 个文件
+        musicDir().setLastModified(musicMtime);
+        rejectDir().setLastModified(rejectMtime);
+
+        DropStore.Usage after = DropStore.usage();
+        assertEquals("purge 后 usage 缓存必须被作废", 0, after.files);
+        assertEquals(0L, after.bytes);
+        assertEquals("purge 后 rejectUsage 缓存必须被作废", 0, DropStore.rejectUsage().files);
+    }
+
     private static void clean() {
         CatalogStore.reset();
         DropStore.reset();

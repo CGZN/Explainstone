@@ -14,18 +14,17 @@ import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
 import com.ginka.explainstone.playback.SeekPlan;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * 驱动一路声源：对账追赶、建源、曲末自愈、失败归因。
  *
- * <p>原来这些方法住在 {@code SpeakerPlayback} 里（{@code drive} / {@code open} / {@code blocked}
- * / {@code reportDurationIfNeeded} / {@code durationMsOf}），与"扫方块、分组、算增益、发状态包"
- * 混在一个类。搬出来之后，{@code SpeakerPlayback} 只回答"这一 tick 有哪几组、各自多响"，
- * **"怎么让这一组出声"全在这里**。
+ * <p>{@code SpeakerPlayback} 只回答"这一 tick 有哪几组、各自多响"，
+ * **"怎么让这一组出声"全在这里**：对账追赶、建源、曲末自愈、失败归因。
  *
- * <p>它是**无状态**的：音频后端与"是否挂起"都从参数进来，不读任何静态字段。所以它不持有
- * 播放调度的状态，也不需要单例——这也是能整块搬走的前提。打开失败的冷却（按文件指纹 +
- * {@code RetryBackoff} 退避）记在 {@link SourceGroup} 上，本类不另存静态表。
+ * <p>它**不持有播放调度状态**：音频后端与"是否挂起"都从参数进来，也不保存按曲目 / 方块区分的
+ * 静态表（唯一的静态成员是投递后台读盘任务的 {@link #OPENER} 队列）。打开失败的冷却（按文件指纹 +
+ * {@code RetryBackoff} 退避）记在 {@link SourceGroup} 上。
  *
  * <p>线程：{@link #drive} 只在客户端主线程调用（{@code SpeakerPlayback.tick}）。后台打开时
  * 只有读盘 / 解容器的 {@link AsyncAudioBackend#prepareTrack} 在 {@code explainstone-open}
@@ -42,24 +41,33 @@ final class PlaybackDriver {
     private static final int FINISHED_GRACE_TICKS = 40;
 
     /**
+     * 后台打开任务的看门狗时限（毫秒，按 {@link #drive} 的单调时钟）。
+     *
+     * <p>准备卡在挂起的网络盘 / 超长队列里时，这一组不能永远停在"打开中"：超过时限就取消任务、
+     * 写阻断原因并按打开失败进入冷却；排队中的任务看到取消标记会直接跳过读盘。
+     */
+    static final long OPEN_TIMEOUT_MS = 10_000L;
+
+    /**
      * 后台读盘/解容器（{@link AsyncAudioBackend#prepareTrack}）：单线程串行，避免多个方块同时
      * 建源时把磁盘打满；结果由 {@link PendingOpen} 交回主线程，再在 {@link #drive} 里建 AL 声源。
      */
-    private static final ExecutorService OPENER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "explainstone-open");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final ExecutorService OPENER = Threads.single("explainstone-open");
 
     /** 一次后台打开任务：主线程投出，后台线程填结果，主线程下一次 {@link #drive} 取走。 */
     static final class PendingOpen {
+        /** 投出任务的时刻（{@link #drive} 的单调时钟毫秒）：看门狗判"准备超时"用。 */
+        long requestedAtMs;
         /**
-         * 投出这个任务的那一 tick 算好的起播点（毫秒）：后台读盘 / 解容器要花退几十到几百毫秒，
-         * 期间 {@code group.elapsedMs} 仍在按本设备时钟前进。若等完成后再算，这段准备时间会被当成
-         * "已经播过"而从开头跳过（Opus 尤其明显：打开时要扫整份文件算末页 granule）。
-         * 与旧同步打开同口径——在"决定开这一路"的时刻定起点，准备本身不吞开头。
+         * 投出这次后台准备的那一 tick 定下的起播点（毫秒）。
+         *
+         * <p>后台读盘 / 解容器（Opus 打开时要扫整份文件算末页 granule）跨过的 tick 里
+         * {@code group.elapsedMs} 仍按本设备时钟前进，但这段准备时间没有出声：完成时按它建源，
+         * 曲目从决定打开的位置起播，不会把开头几十到几百毫秒当成"已播"跳过。
          */
         long startMs;
+        /** 已被作废（换歌 / 断线 / 重来 / 增益归零 / 超时）：排队中的任务看到它就跳过读盘。 */
+        volatile boolean cancelled;
         boolean done;
         PreparedAudio prepared;
         Throwable error;
@@ -68,13 +76,14 @@ final class PlaybackDriver {
     private PlaybackDriver() {
     }
 
-    /** 作废一个还没建声源的后台打开任务（换歌 / 断线 / 重来）：已备好的结果在这里丢弃。 */
+    /** 作废一个还没建声源的后台打开任务（换歌 / 断线 / 重来 / 超时）：置取消标记并丢弃已备好的结果。 */
     static void cancelPendingOpen(SourceGroup group) {
         PendingOpen pending = group.pendingOpen;
         group.pendingOpen = null;
         if (pending == null) {
             return;
         }
+        pending.cancelled = true;
         synchronized (pending) {
             if (pending.prepared != null) {
                 pending.prepared.discard();
@@ -115,7 +124,11 @@ final class PlaybackDriver {
 
         if (group.audio == null) {
             if (gain <= 0f) {
-                // 音量为 0 就不建源：建了也只是白占 AL 资源
+                // 音量为 0 就不建源：建了也只是白占 AL 资源。
+                // 在途的后台打开也要作废：备好的整文件音频没人用，恢复音量后会拿过期的起点去建源
+                if (group.pendingOpen != null) {
+                    cancelPendingOpen(group);
+                }
                 blocked(group, "增益为 0（方块音量或唱片机分类音量为 0）");
                 return;
             }
@@ -182,33 +195,47 @@ final class PlaybackDriver {
             requestOpen(backend, group, nowMs);
             return false;
         }
-        PreparedAudio prepared;
-        Throwable error;
-        long startMs;
+        PreparedAudio prepared = null;
+        Throwable error = null;
+        long startMs = 0L;
+        boolean timedOut = false;
         synchronized (pending) {
             if (!pending.done) {
+                if (nowMs - pending.requestedAtMs > OPEN_TIMEOUT_MS) {
+                    timedOut = true;
+                } else {
+                    return false;
+                }
+            } else if (group.pendingOpen != pending) {
                 return false;
+            } else {
+                group.pendingOpen = null;
+                prepared = pending.prepared;
+                pending.prepared = null;
+                error = pending.error;
+                startMs = pending.startMs;
             }
-            if (group.pendingOpen != pending) {
-                return false;
-            }
-            group.pendingOpen = null;
-            prepared = pending.prepared;
-            pending.prepared = null;
-            error = pending.error;
-            startMs = pending.startMs;
+        }
+        if (timedOut) {
+            // 看门狗：准备卡住也不能让这一组永远停在"打开中"——取消任务并按打开失败冷却
+            cancelPendingOpen(group);
+            blocked(group, "音频打开超时");
+            group.noteOpenFailed(nowMs);
+            return false;
         }
         if (error != null) {
-            gateOpenFailure(group, error);
+            failOpen(group, error);
             group.noteOpenFailed(nowMs);
             return false;
         }
         if (prepared == null) {
-            blocked(group, "音频打开结果为空");
             group.dispose();
+            blocked(group, "音频打开结果为空");
             group.noteOpenFailed(nowMs);
             return false;
         }
+        // 起播点在投出后台任务那一 tick 已定死：准备期间 elapsedMs 照常前进但没出声，
+        // 按它起播才不会把开头几十到几百毫秒当成"已播"跳过。
         boolean opened = openPrepared(prepared, group, startMs);
         if (!opened) {
             prepared.discard();
@@ -220,44 +247,65 @@ final class PlaybackDriver {
         return true;
     }
 
-    /** 把后台 prepare 抛出的失败按原来的两类口径落到阻断原因 / 缓存怀疑 / 冷却。 */
-    private static void gateOpenFailure(SourceGroup group, Throwable error) {
+    /**
+     * 打开失败的统一出口（同步打开 / 后台准备 / 主线程建源共用）：写阻断原因、
+     * 内容损坏才怀疑缓存文件、收掉这一组（顺带作废在途任务）。
+     */
+    private static void failOpen(SourceGroup group, Throwable error) {
+        // 先收掉这一组（dispose 会清 blockedReason），再把原因写回去，别让失败原因记完就被抹掉
+        group.dispose();
         if (error instanceof IOException) {
             blocked(group, "打不开音频文件：" + describe((Exception) error));
+            // 打不开的若是缓存文件，说明盘上那份已不是它该有的内容（决策 AQ）。
+            // 只有"内容解不开"才去怀疑文件；"这一版不支持"或读盘失败都不能删玩家的歌。
             if (error instanceof AudioException && ((AudioException) error).isCorrupt()) {
                 CacheVerifier.suspect(group.track, group.file);
             }
         } else {
+            // 声卡一侧彻底崩了时不要把客户端拖崩
             blocked(group, "创建音频源失败：" + error);
         }
-        group.dispose();
     }
 
     /** 后台 prepare：读盘、解容器（不含任何 AL 调用），完成后把结果交给主线程。 */
     private static void requestOpen(final AsyncAudioBackend backend, final SourceGroup group,
                                     long nowMs) {
         final PendingOpen pending = new PendingOpen();
+        pending.requestedAtMs = nowMs;
         // 起点在投出任务这一 tick 就定死：后台 prepare 耗时（读盘 / Opus 扫整份文件 granule）
         // 不该被算进"已播"，否则建源时从更靠后的位置起播，开头被吞几十到几百毫秒。
         pending.startMs = startTargetOf(group);
         group.pendingOpen = pending;
         final File file = group.file;
         try {
-            OPENER.execute(new Runnable() {
+            ClientThreads.execute(OPENER, new Runnable() {
                 @Override
                 public void run() {
+                    if (pending.cancelled) {
+                        Log.debug("后台打开任务已取消，未开始读盘 曲目「" + group.track + "」");
+                        return;
+                    }
                     PreparedAudio prepared = null;
                     Throwable error = null;
                     try {
                         prepared = backend.prepareTrack(file);
-                    } catch (Throwable t) {
-                        error = t;
+                    } catch (Exception e) {
+                        // 只把常规失败（IO / 运行时异常）当作打开失败；Error 不吞（不进入退避重试）
+                        error = e;
                     }
                     synchronized (pending) {
-                        if (group.pendingOpen != pending) {
-                            // 期间换歌 / 断线 / 重来：结果作废，已分配的内存直接还给 GC
+                        if (pending.cancelled || group.pendingOpen != pending) {
+                            // 期间换歌 / 断线 / 重来 / 超时：结果作废，已分配的内存直接还给 GC；
+                            // 失败与弃用的结果都留一行日志，别让后台异常静默消失
                             if (prepared != null) {
                                 prepared.discard();
+                            }
+                            if (error != null) {
+                                Log.warn("后台打开任务已作废，丢弃失败结果 曲目「"
+                                    + group.track + "」", error);
+                            } else if (prepared != null) {
+                                Log.debug("后台打开任务已作废，丢弃已备好的结果 曲目「"
+                                    + group.track + "」");
                             }
                             return;
                         }
@@ -277,7 +325,7 @@ final class PlaybackDriver {
     /**
      * 用后台备好的数据在主线程建一路声源，并 seek 到"这一组已经播了多少"。
      *
-     * @param startMs 投出后台任务那一 tick 定下的起播点（见 {@link PendingOpen#startMs}）
+     * @param startMs 投出后台任务那一 tick 定下的起播点（后台准备耗时不吞开头）
      */
     private static boolean openPrepared(PreparedAudio prepared, SourceGroup group, long startMs) {
         group.startOffsetMs = startMs;
@@ -289,16 +337,8 @@ final class PlaybackDriver {
             Log.debug("建源 曲目「" + group.track + "」from=" + startMs
                 + "ms pos=" + group.pos);
             return true;
-        } catch (IOException e) {
-            blocked(group, "打不开音频文件：" + describe(e));
-            if (e instanceof AudioException && ((AudioException) e).isCorrupt()) {
-                CacheVerifier.suspect(group.track, group.file);
-            }
-            group.dispose();
-            return false;
-        } catch (RuntimeException e) {
-            blocked(group, "创建音频源失败：" + e);
-            group.dispose();
+        } catch (IOException | RuntimeException e) {
+            failOpen(group, e);
             return false;
         }
     }
@@ -327,19 +367,8 @@ final class PlaybackDriver {
             Log.debug("建源 曲目「" + group.track + "」from=" + startMs
                 + "ms pos=" + group.pos);
             return true;
-        } catch (IOException e) {
-            blocked(group, "打不开音频文件：" + describe(e));
-            // 打不开的若是缓存文件，说明盘上那份已不是它该有的内容（决策 AQ）。
-            // 只有"内容解不开"才去怀疑文件；"这一版不支持"或读盘失败都不能删玩家的歌。
-            if (e instanceof AudioException && ((AudioException) e).isCorrupt()) {
-                CacheVerifier.suspect(group.track, group.file);
-            }
-            group.dispose();
-            return false;
-        } catch (RuntimeException e) {
-            // 声卡一侧彻底崩了时不要把客户端拖崩
-            blocked(group, "创建音频源失败：" + e);
-            group.dispose();
+        } catch (IOException | RuntimeException e) {
+            failOpen(group, e);
             return false;
         }
     }

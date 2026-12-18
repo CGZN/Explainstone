@@ -355,13 +355,24 @@ public final class SpeakerPlayback {
         tickGroups(minecraft, category);
     }
 
-    /** Esc：所有自建源一起暂停（保留位置），并把"本来在响"的方块记进挂起集合。 */
+    /** Esc：所有自建源一起暂停（保留位置），并把"本来要在响"的方块记进挂起集合。 */
     private static void suspendSources() {
-        for (SourceGroup group : GROUPS.values()) {
+        suspendGroups(GROUPS);
+    }
+
+    /**
+     * 挂起这些组（Esc 用）：已建声源的暂停并记进挂起集合；还在后台打开中的组没有声源可停，
+     * 但同样要记——否则恢复时不会为这个位置重取快照，它会带着挂起前的旧快照从旧进度建源。
+     */
+    static void suspendGroups(Map<BlockPos, SourceGroup> groups) {
+        for (SourceGroup group : groups.values()) {
+            if (group.audio == null && group.pendingOpen == null) {
+                continue;
+            }
             if (group.audio != null) {
                 group.audio.pause();
-                ClientSuspension.suspend(group.pos);
             }
+            ClientSuspension.suspend(group.pos);
         }
     }
 

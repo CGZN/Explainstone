@@ -15,7 +15,8 @@ import io.github.jaredmdobson.concentus.OpusException;
 
 /**
  * {@code OpusPcmSource} 要把 Concentus 的 {@code AssertionError}（{@code Inlines.OpusAssert} 抛的是
- * Error）转成统一的“流损坏”运行时异常：曲目分析（只 catch Exception）和下载校验都靠这层兜住。
+ * Error）转成统一的“流损坏”运行时异常：播放与曲目分析（只 catch Exception）都靠这层兜住。
+ * 下载校验不调用 {@code PcmSource.read}（只算哈希 / 探针）。
  */
 public class OpusPcmSourceAssertionTest {
 

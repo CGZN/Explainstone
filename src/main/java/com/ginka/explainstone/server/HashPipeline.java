@@ -18,6 +18,7 @@ import com.ginka.explainstone.media.OggCodec;
 import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * 导入时的哈希调度面：**待算队列、在飞名单、算完的结果、线程池、代次**。
@@ -88,19 +89,8 @@ public final class HashPipeline {
     private static final int POOL_MAX = 8;
 
     /** 后台线程池：常驻 daemon、空闲不做事、优先级比常规低一档。 */
-    private static final ExecutorService HASHER = Executors.newFixedThreadPool(POOL_MAX,
-        new ThreadFactory() {
-            private int index;
-
-            @Override
-            public synchronized Thread newThread(Runnable task) {
-                Thread thread = new Thread(task, "explainstone-hash-" + (++index));
-                thread.setDaemon(true);
-                // 低一档：导入跑满时先让渲染线程与服务端 tick 拿到核（单人下它们同一个 JVM）
-                thread.setPriority(Thread.NORM_PRIORITY - 1);
-                return thread;
-            }
-        });
+    private static final ExecutorService HASHER = Threads.fixed(
+        "explainstone-hash", POOL_MAX, Thread.NORM_PRIORITY - 1);
 
     /**
      * 待算的名字。按名字去重（同一份文件"排进去了还没算完"时被再次发现，不该排第二遍），
@@ -124,6 +114,47 @@ public final class HashPipeline {
 
     /** 代次：{@link #reset()} 时 +1，用来作废在飞任务的结果。 */
     private int epoch;
+
+    /**
+     * 后台任务的调度口子（单测注入）：把 `HASHER.execute` 换成测试自己的队列 / 同步执行。
+     * 默认 `null` = 照常交给 `explainstone-hash` 线程池。
+     */
+    interface TaskQueue {
+        void execute(Runnable task);
+    }
+
+    private static volatile TaskQueue taskQueue;
+
+    /** 单测注入调度口子（传 `null` 恢复真实线程池）。 */
+    static void setTaskQueueForTest(TaskQueue queue) {
+        taskQueue = queue;
+    }
+
+    /** 实体页头解析口子（编码 / 时长）：单测可替换成抛异常的桩，验证解析失败只回落、不判死整条结果。 */
+    interface EntityProbe {
+        Codec codecOf(File entity);
+
+        long durationMsOf(File entity);
+    }
+
+    private static final EntityProbe REAL_PROBE = new EntityProbe() {
+        @Override
+        public Codec codecOf(File entity) {
+            return OggCodec.detect(entity);
+        }
+
+        @Override
+        public long durationMsOf(File entity) {
+            return OggDuration.durationMsOf(entity);
+        }
+    };
+
+    private static volatile EntityProbe entityProbe = REAL_PROBE;
+
+    /** 单测替换实体解析（传 `null` 恢复真实实现）。 */
+    static void setEntityProbeForTest(EntityProbe probe) {
+        entityProbe = probe == null ? REAL_PROBE : probe;
+    }
 
     /** 这一拍允许多少个任务同时跑（0 以下不可能出现，调用方保证）。 */
     public int threadLimit(boolean allowParallel) {
@@ -172,7 +203,13 @@ public final class HashPipeline {
     public void start(String name, File source) {
         submitted.add(name);
         Log.debug("hash start name=" + name + " inflight=" + submitted.size());
-        HASHER.execute(new Task(name, source, epoch));
+        Task task = new Task(name, source, epoch);
+        TaskQueue queue = taskQueue;
+        if (queue != null) {
+            queue.execute(task);
+        } else {
+            HASHER.execute(task);
+        }
     }
 
     /**
@@ -255,9 +292,18 @@ public final class HashPipeline {
                 tmp = null;   // 已经落成正式文件（或被判重合丢掉），finally 别再动它
                 // 编码与时长也从落好的实体读（8 KB 头 + 最多 256 KB 尾）：后台线程本来就在做文件 IO，
                 // 顺带读掉，主线程登记时不再为新曲目逐首碰盘（附录 G.1）。
+                // **解析单独 try/catch**（G.8 A2）：哈希与实体已经成功，解析抛异常只回落 UNKNOWN / 0，
+                // 不能把整条结果判死（否则实体已落盘却永远不登记，MTIME 又把重试也堵死）。
                 File entity = new File(StoreFiles.dir(), id.hex() + ".ogg");
-                codec = OggCodec.detect(entity);
-                durationMs = OggDuration.durationMsOf(entity);
+                try {
+                    EntityProbe probe = entityProbe;
+                    codec = probe.codecOf(entity);
+                    durationMs = probe.durationMsOf(entity);
+                } catch (Throwable t) {
+                    Log.warn("hash entity probe failed id=" + id.shortHex(), t);
+                    codec = Codec.UNKNOWN;
+                    durationMs = 0L;
+                }
             } catch (IOException e) {
                 error = e;
             } catch (RuntimeException e) {

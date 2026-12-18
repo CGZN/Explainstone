@@ -61,11 +61,7 @@ public class OggProbeTest {
     }
 
     private static byte[] vorbisId() {
-        byte[] head = new byte[16];
-        head[0] = 1;
-        byte[] magic = "vorbis".getBytes(StandardCharsets.US_ASCII);
-        System.arraycopy(magic, 0, head, 1, magic.length);
-        return head;
+        return TestOggPages.vorbisHead();
     }
 
     private static byte[] opusHead() {
@@ -97,6 +93,15 @@ public class OggProbeTest {
     @Test
     public void validVorbisPageIsAccepted() throws IOException {
         assertTrue(OggProbe.looksLikeOgg(write("vorbis.ogg", page(vorbisId()))));
+    }
+
+    /** 29 字节的截断 Vorbis 标识头与 Opus 同口径：上传前提示判定为"不是可播 ogg"。 */
+    @Test
+    public void truncatedVorbisHeadIsRejected() throws IOException {
+        byte[] full = vorbisId();
+        byte[] shortHead = new byte[29];
+        System.arraycopy(full, 0, shortHead, 0, shortHead.length);
+        assertFalse(OggProbe.looksLikeOgg(write("short-vorbis.ogg", page(shortHead))));
     }
 
     @Test

@@ -60,11 +60,14 @@ public final class CatalogIndex {
         /** id（40 位十六进制） → 来源记录；老 index 没有这几个字段时为空记录。 */
         public final java.util.Map<String, TrackOwner> owners;
         /**
-         * 有多少行是"没有 codec 字段、靠读文件头补出来的"。
+         * 有多少行是"没有 codec 字段、待后台读文件头补出来的"。
          *
-         * <p>大于 0 就说明索引该回写一次：不然每次启动都要再读一遍这些文件的页头。
+         * <p>读盘阶段不碰磁盘：这些条目先按 Vorbis 兜底，由 {@link #codecPending} 交给后台探测，
+         * 结果回到主线程后改正编码并记脏回写。
          */
         public final int codecBackfilled;
+        /** 缺 codec 字段、等待后台按文件头解析的曲目 id（列表只读）。 */
+        public final List<TrackId> codecPending;
         /**
          * 这次读的是**迁移前的整份 JSON**（{@code index.json}）。
          *
@@ -89,7 +92,8 @@ public final class CatalogIndex {
         public final int tailDropped;
 
         LoadResult(int version, int count, boolean ok, java.util.Map<String, Long> mtimes,
-                   java.util.Map<String, TrackOwner> owners, int codecBackfilled, boolean migrated,
+                   java.util.Map<String, TrackOwner> owners, int codecBackfilled,
+                   List<TrackId> codecPending, boolean migrated,
                    boolean fresh, int tailDropped) {
             this.version = version;
             this.count = count;
@@ -97,6 +101,7 @@ public final class CatalogIndex {
             this.mtimes = mtimes;
             this.owners = owners;
             this.codecBackfilled = codecBackfilled;
+            this.codecPending = codecPending;
             this.migrated = migrated;
             this.fresh = fresh;
             this.tailDropped = tailDropped;
@@ -154,13 +159,15 @@ public final class CatalogIndex {
 
     private static LoadResult empty(boolean ok, boolean migrated) {
         return new LoadResult(0, 0, ok, new java.util.HashMap<String, Long>(),
-            new java.util.HashMap<String, TrackOwner>(), 0, migrated, false, 0);
+            new java.util.HashMap<String, TrackOwner>(), 0, new ArrayList<TrackId>(),
+            migrated, false, 0);
     }
 
     /** 全新安装：没有任何索引文件（闸靠它区分"新装的服"与"索引丢了"）。 */
     private static LoadResult freshInstall() {
         return new LoadResult(0, 0, true, new java.util.HashMap<String, Long>(),
-            new java.util.HashMap<String, TrackOwner>(), 0, false, true, 0);
+            new java.util.HashMap<String, TrackOwner>(), 0, new ArrayList<TrackId>(),
+            false, true, 0);
     }
 
     // ------------------------------------------------------------------ 重放
@@ -321,6 +328,7 @@ public final class CatalogIndex {
         int backfilled = 0;
         Map<String, Long> mtimes = new java.util.HashMap<String, Long>();
         Map<String, TrackOwner> owners = new java.util.HashMap<String, TrackOwner>();
+        List<TrackId> pendingCodecs = new ArrayList<TrackId>();
         for (Row row : rows) {
             TrackId id = TrackId.parseOrNull(row.id);
             if (id == null || row.name == null || row.name.isEmpty()) {
@@ -337,13 +345,11 @@ public final class CatalogIndex {
             }
             Codec codec;
             if (row.codec == null) {
-                // 索引里没有这个字段，但曲目可能已经是 Opus——
-                // 一律按 Vorbis 兜底就会把已有的 Opus 曲目当成"谁都能播"，2.x 玩家又会点开没声。
-                // 所以这里读一次文件头（8KB）把它补对；读不到（实体被删）就当 Vorbis，不隐藏。
-                codec = OggCodec.detect(new File(CatalogStore.audioDir(), id.hex() + ".ogg"));
-                if (codec == Codec.UNKNOWN) {
-                    codec = Codec.VORBIS;
-                }
+                // 索引里没有这个字段，但曲目可能已经是 Opus——读盘阶段不在调用线程读文件头
+                // （B5：bootstrap 在主线程）。先按 Vorbis 兜底并记下 id，由后台线程读 8KB 页头，
+                // 结论回到主线程后再改正编码（Opus 会落盘回写；读不出 / Vorbis 保持兜底）。
+                codec = Codec.VORBIS;
+                pendingCodecs.add(id);
                 backfilled++;
             } else {
                 codec = Codec.parse(row.codec);
@@ -364,7 +370,7 @@ public final class CatalogIndex {
                 row.addedAt == null ? 0L : row.addedAt.longValue()));
         }
         return new LoadResult(Math.max(0, version), loaded, ok, mtimes, owners, backfilled,
-            migrated, false, tailDropped);
+            pendingCodecs, migrated, false, tailDropped);
     }
 
     // ------------------------------------------------------------------ 增量

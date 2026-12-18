@@ -131,7 +131,7 @@ public class PacketClientHello implements IMessage {
         // 不在这里发"你看不到 N 首"的聊天提示：FML 的版本门槛（`acceptableRemoteVersions`）
         // 已经把读不懂新包的客户端挡在登录之前。留一条日志就够了。
         if (!Capability.hasOpus(capabilities)) {
-            CatalogStore.ensureScanned();
+            CatalogStore.requestEnsureScannedAsync();
             int hidden = CatalogFilter.opusCount(CatalogStore.entries());
             Log.debug("client without opus cap player=" + player.getName()
                 + " caps=" + Capability.describe(capabilities) + " hidden=" + hidden);

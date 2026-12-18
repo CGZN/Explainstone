@@ -121,6 +121,7 @@ msg.explainstone.adoptcache.done=已收进曲库 %1$s 首（%2$s 份已从 cache
 msg.explainstone.adoptcache.done_unnamed=已收进曲库 %1$s 首（%2$s 份已从 cache/ 移走）。曲库本来就有 %3$s 首，略过 %4$s 个文件，%5$s 首失败；其中 %6$s 首没有名字，使用哈希文件名登记
 msg.explainstone.adoptcache.empty=没有可收的曲目：cache/ 里 %1$s 个文件均不可用
 msg.explainstone.adoptcache.blocked=没有收：索引文件丢失或无法读取，现在不能写曲库。请先使用 /es server adopt 恢复索引文件。
+msg.explainstone.adoptcache.busy=上一次收缓存还在后台进行中，请稍候再试
 msg.explainstone.adoptcache.singleplayer_only=这个动作只在单人存档里做：多人的曲库在服务端那台机器上
 msg.explainstone.adoptcache.host_only=只有服务器管理员能把本机 cache/ 收进这个存档的曲库
 
@@ -298,6 +299,7 @@ msg.explainstone.admin.rescan_blocked.sp=列表基线读不出来，现在不能
 msg.explainstone.admin.rescan_index_missing=索引读不出内容（索引文件丢失或被截断）、store/ 里还有实体：现在既不能重扫也不能写盘。用 /es server adopt 认领它们
 msg.explainstone.admin.adopt=已认领 %1$s 首（不合规删掉 %2$s 个、账本抹掉 %3$s 条、名字取自历史 %4$s 个）；索引已重建并写回盘
 msg.explainstone.admin.adopt_not_needed=现在不需要认领：adopt 只在索引读不出内容、store/ 里还有实体时才有事可做
+msg.explainstone.admin.adopt_busy=上一次认领还在后台进行中，请稍候再试
 msg.explainstone.admin.adopt_failed=没能认领：store/ 读不出名单，什么都没动，详情见服务端日志
 msg.explainstone.admin.adopt_failed.sp=没能认领：store/ 读不出名单，什么都没动，详情见日志
 msg.explainstone.admin.failed=管理动作执行失败，详情见服务端日志

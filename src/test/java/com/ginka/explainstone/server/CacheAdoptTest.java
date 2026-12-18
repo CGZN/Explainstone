@@ -113,11 +113,11 @@ public class CacheAdoptTest {
         bytes[3] = 'S';
         bytes[4] = 0;            // 页版本必须是 0
         bytes[26] = 1;           // 段表长度
-        bytes[27] = 7;           // 第一个包 7 字节，且在本页内结束
-        byte[] packet = {1, 'v', 'o', 'r', 'b', 'i', 's'};
+        bytes[27] = 30;          // 第一个包 30 字节（完整 Vorbis 标识头），且在本页内结束
+        byte[] packet = TestOggPages.vorbisHead();
         System.arraycopy(packet, 0, bytes, 28, packet.length);
-        bytes[40] = (byte) marker;
-        return TestOggPages.seal(bytes, 35);
+        bytes[60] = (byte) marker;
+        return TestOggPages.seal(bytes, 58);
     }
 
     private static File put(File dir, String name, byte[] content) throws Exception {

@@ -176,13 +176,35 @@ final class Ndjson {
      *
      * @return 最终文件字节数（写线程拿它更新基线）
      */
-    static long replace(File file, Writer content) throws IOException {
+    static File writeTemp(File file, Writer content) throws IOException {
         createParent(file);
         File tmp = new File(file.getPath() + ".tmp");
         try {
             try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp))) {
                 content.writeTo(out);
             }
+            return tmp;
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
+        } catch (RuntimeException e) {
+            // 调用方用这个口子传编码失败（WriteQueue.EncodeFailure）：同样别在盘上留半份临时文件
+            tmp.delete();
+            throw e;
+        }
+    }
+
+    /**
+     * 把 {@link #writeTemp} 写好的临时文件原子改名到目标位置（网络盘/旧 FAT 上退化成普通覆盖）。
+     *
+     * <p>拆成"写临时文件"与"提交改名"两步，是为了让调用方能在两者之间持有自己的锁：
+     * 代次判定与改名必须在同一个临界区里，否则换世界恰好落在判定与改名之间时，
+     * 旧世界的临时文件仍会盖住新世界的文件。
+     *
+     * @return 提交后的文件字节数（写线程拿它更新基线）
+     */
+    static long commitTemp(File tmp, File file) throws IOException {
+        try {
             long total = tmp.length();
             try {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING,
@@ -194,11 +216,12 @@ final class Ndjson {
         } catch (IOException e) {
             tmp.delete();
             throw e;
-        } catch (RuntimeException e) {
-            // 调用方用这个口子传编码失败（WriteQueue.EncodeFailure）：同样别在盘上留半份临时文件
-            tmp.delete();
-            throw e;
         }
+    }
+
+    /** 写临时文件再原子改名（{@link #writeTemp} + {@link #commitTemp} 的组合）。 */
+    static long replace(File file, Writer content) throws IOException {
+        return commitTemp(writeTemp(file, content), file);
     }
 
     /** 文件当前大小；不存在算 0（排障与压缩判据用）。 */

@@ -10,6 +10,7 @@ import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.OpusHeadInfo;
+import com.ginka.explainstone.media.VorbisHeadInfo;
 import com.jcraft.jogg.Packet;
 import com.jcraft.jogg.Page;
 import com.jcraft.jogg.StreamState;
@@ -39,7 +40,7 @@ public final class OggFile {
     private final int sampleRate;
     /**
      * Opus 的末页 granule（打开时算一次，之后每次开流复用）；非 Opus / 读不出为 {@code -1}。
-     * 原来每开一路 Opus 解码流都整文件扫一遍 granule——打开探针一次、起播再一次。
+     * 算一次就够：每开一路 Opus 解码流都整文件扫 granule 会在起播前多读一遍盘。
      */
     private final long opusGranule;
 
@@ -55,7 +56,7 @@ public final class OggFile {
      * 读文件、认编码、读出格式。
      *
      * @throws AudioException {@code CORRUPT}（不是 Ogg / 头部不成立）、{@code UNSUPPORTED}（认得出编码但解不了，
-     *                        例如多声道 Opus）、{@code IO}（读不到盘）
+     *                        例如多声道 Opus、Vorbis 头版本过新）、{@code IO}（读不到盘）
      */
     public static OggFile open(File file) throws IOException {
         // **先看长度再读**：正常一首 3–6MB，但一份被换掉 / 手改 / 拷错的文件可能是几个 GB，
@@ -180,12 +181,40 @@ public final class OggFile {
             }
             throw OpusHead.errorOf(info);
         }
-        // Vorbis 的标识头：0x01 后面跟 "vorbis"
-        if (length >= 7 && base[start] == 1 && matches(base, start + 1, length - 1, "vorbis")) {
-            return Codec.VORBIS;
+        // Vorbis 的标识头：与探针 / 时长解析共用完整 30 字节校验；不合格按解码异常类别抛出
+        if (length >= 1 && base[start] == 1
+            && matches(base, start + 1, length - 1, "vorbis")) {
+            VorbisHeadInfo info = VorbisHeadInfo.parse(base, start, length);
+            if (info.isValid()) {
+                return Codec.VORBIS;
+            }
+            throw errorOfVorbis(info);
         }
         throw new AudioException(AudioException.Kind.UNSUPPORTED,
             "认不出这种 Ogg 编码（不是 Vorbis，也不是 Opus）：" + name);
+    }
+
+    /** 把共用 Vorbis 校验的结论翻译成解码层的异常类别（{@code CORRUPT} / {@code UNSUPPORTED}）。 */
+    private static AudioException errorOfVorbis(VorbisHeadInfo info) {
+        switch (info.problem()) {
+            case TOO_SHORT:
+                return new AudioException(AudioException.Kind.CORRUPT, "Vorbis 标识头太短");
+            case NOT_VORBIS:
+                return new AudioException(AudioException.Kind.CORRUPT, "第一个包不是 Vorbis 标识头");
+            case VERSION_TOO_NEW:
+                return new AudioException(AudioException.Kind.UNSUPPORTED,
+                    "这份 Vorbis 用的头版本本版不认识（只认 0）");
+            case ZERO_CHANNELS:
+                return new AudioException(AudioException.Kind.CORRUPT, "Vorbis 头里的声道数是 0");
+            case BAD_SAMPLE_RATE:
+                return new AudioException(AudioException.Kind.CORRUPT, "Vorbis 头里的采样率不是正数");
+            case BAD_BLOCKSIZE:
+                return new AudioException(AudioException.Kind.CORRUPT, "Vorbis 头里的块大小不成立");
+            case BAD_FRAMING:
+                return new AudioException(AudioException.Kind.CORRUPT, "Vorbis 标识头缺少 framing 位");
+            default:
+                return new AudioException(AudioException.Kind.CORRUPT, "Vorbis 标识头不成立");
+        }
     }
 
     private static boolean matches(byte[] data, int offset, int length, String signature) {

@@ -105,10 +105,10 @@ public class StoreOrphanSweepTest {
         bytes[3] = 'S';
         bytes[4] = 0;
         bytes[26] = 1;
-        bytes[27] = 7;
-        byte[] packet = {1, 'v', 'o', 'r', 'b', 'i', 's'};
+        bytes[27] = 30;
+        byte[] packet = TestOggPages.vorbisHead();
         System.arraycopy(packet, 0, bytes, 28, packet.length);
-        return TestOggPages.seal(bytes, 35);
+        return TestOggPages.seal(bytes, 58);
     }
 
     private static File storeFile(String name, byte[] content) throws Exception {

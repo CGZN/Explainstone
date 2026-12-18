@@ -38,7 +38,7 @@ public final class TrackAnalysisCache {
         Executor mainThread = new Executor() {
             @Override
             public void execute(Runnable command) {
-                Minecraft.getMinecraft().addScheduledTask(command);
+                ClientThreads.postToMain(command);
             }
         };
         analyzer = new DecodeAnalyzer(backend, mainThread, new DecodeAnalyzer.FailureListener() {

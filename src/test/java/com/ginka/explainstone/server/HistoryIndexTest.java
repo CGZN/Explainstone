@@ -185,6 +185,38 @@ public class HistoryIndexTest {
         assertEquals(1, load.history.eventCount());
     }
 
+    /** 流式写盘（{@code encodeTo} 直接写文件）与 {@code load()} 的完整往返：事件与组原样回来。 */
+    @Test
+    public void compactedStreamWriteRoundTrips() throws Exception {
+        File file = HistoryIndex.file();
+        File parent = file.getParentFile();
+        if (parent != null) {
+            parent.mkdirs();
+        }
+        TrackId id = TrackId.parseOrNull(hex('9'));
+        History history = new History();
+        history.record(id, History.Kind.UPLOADED, "stream.ogg", "Steve", 1000L);
+        history.record(id, History.Kind.DELETED, "stream.ogg", "Alex", 2000L);
+
+        java.io.FileOutputStream out = new java.io.FileOutputStream(file);
+        try {
+            HistoryIndex.compacted(history).encodeTo(out);
+        } finally {
+            out.close();
+        }
+
+        HistoryIndex.Load load = HistoryIndex.load();
+        assertTrue(load.ok);
+        assertFalse(load.emptyFile);
+        assertEquals(1, load.history.groupCount());
+        assertEquals(2, load.history.eventCount());
+        History.Group group = load.history.group(id);
+        assertEquals("stream.ogg", group.events().get(0).name());
+        assertEquals(History.Kind.DELETED, group.events().get(1).kind());
+        assertEquals("Alex", group.events().get(1).who());
+        assertEquals(2000L, group.events().get(1).atMs());
+    }
+
     /** 0 字节 = 被清空：报 {@code emptyFile}，调用方据此重写一份带标记的空历史。 */
     @Test
     public void emptyFileIsReportedAsWiped() throws Exception {

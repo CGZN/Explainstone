@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -26,6 +27,7 @@ import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketFileChunk;
 import com.ginka.explainstone.net.PacketFileRequest;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 import net.minecraft.client.Minecraft;
 
@@ -54,15 +56,11 @@ public final class FileFetcher {
     /** 挂起后隔多久重新要（tick）：服务端也没有时就别每 tick 都问一遍。 */
     private static final int RETRY_COOLDOWN_TICKS = 200;
     /**
-     * 同一个下载任务的磁盘 IO 单线程：原来 {@code onChunk} 在主线程 seek/write 28KB、收尾时
-     * 关句柄 / 删旧文件 / 改名，网络盘或杀软扫描时直接卡帧。现在主线程只改状态机，磁盘操作
-     * 按到达顺序排给这条线程，结果再切回主线程。
+     * 同一个下载任务的磁盘 IO 单线程：在主线程 seek/write 28KB、收尾时关句柄 / 删旧文件 / 改名
+     * 遇到网络盘或杀软扫描会卡帧，所以主线程只改状态机，磁盘操作按到达顺序排给这条线程，
+     * 结果再切回主线程。
      */
-    private static final ExecutorService IO = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "explainstone-fetch-io");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final ExecutorService IO = Threads.single("explainstone-fetch-io");
     /**
      * 同一连接内**连续**超时几次才算"服务端不响应"（决策 AP）。
      *
@@ -74,7 +72,7 @@ public final class FileFetcher {
     private static final int MAX_ACTIVE = 1;
 
     /** 一首曲子的下载现场。{@code download} 为 null 表示"已请求第 0 片，还没收到"。 */
-    private static final class Job {
+    static final class Job {
         final String track;
         /** 这份曲目在服务端的身份（按它要文件）。 */
         final TrackId id;
@@ -161,30 +159,53 @@ public final class FileFetcher {
             }
             return;
         }
+        TickPlan plan = planTick(JOBS.values(), tick, resumed);
         if (resumed) {
             // 世界还在、连接刚回来：在途的那片已经丢了，服务端不会补发；不主动重发就得白等 5 秒
-            for (Job job : JOBS.values()) {
+            for (Job job : plan.resend) {
                 sendNext(job);
             }
             return;
         }
-        List<Job> stalled = new ArrayList<Job>();
-        List<Job> retry = new ArrayList<Job>();
-        for (Job job : JOBS.values()) {
-            if (job.waiting) {
-                if (tick >= job.retryAt) {
-                    retry.add(job);
-                }
-            } else if (tick - job.lastChunkTick > TIMEOUT_TICKS) {
-                stalled.add(job);
-            }
-        }
-        for (Job job : stalled) {
+        for (Job job : plan.stall) {
             stall(job);
         }
-        for (Job job : retry) {
+        for (Job job : plan.retry) {
             sendNext(job);
         }
+    }
+
+    /** 一 tick 里要对各任务做的事（由 {@link #planTick} 算出）。 */
+    static final class TickPlan {
+        final List<Job> resend = new ArrayList<Job>();
+        final List<Job> stall = new ArrayList<Job>();
+        final List<Job> retry = new ArrayList<Job>();
+    }
+
+    /**
+     * 算出这一 tick 各任务该做什么：正常时按超时判 {@code stall}、按冷却判重发（{@code retry}）；
+     * 重连后（{@code resumed}）一律重发在途请求。
+     *
+     * <p>正在后台收尾（{@code finalizing}）的任务两种情况下都跳过：最后一片已经到齐，
+     * 超时 / 重发 / 重试只会白耗下载额度，甚至把已改名落地的文件再记成一次失败。
+     */
+    static TickPlan planTick(Collection<Job> jobs, long nowTick, boolean resumed) {
+        TickPlan plan = new TickPlan();
+        for (Job job : jobs) {
+            if (job.finalizing) {
+                continue;
+            }
+            if (resumed) {
+                plan.resend.add(job);
+            } else if (job.waiting) {
+                if (nowTick >= job.retryAt) {
+                    plan.retry.add(job);
+                }
+            } else if (nowTick - job.lastChunkTick > TIMEOUT_TICKS) {
+                plan.stall.add(job);
+            }
+        }
+        return plan;
     }
 
     /** 有活动连接吗：没有连接就没有收发，一切计时都得停。 */
@@ -279,7 +300,7 @@ public final class FileFetcher {
     public static void onChunk(PacketFileChunk message) {
         Job job = jobFor(message.trackId());
         if (job == null || job.finalizing) {
-            // 已经收齐、正在后台写最后一片 / 校验改名：迟到的重复片直接忽略（旧同步实现已把 job 摘掉）
+            // 已经收齐、正在后台写最后一片 / 校验改名：迟到的重复片直接忽略，不打断收尾
             return;
         }
         job.lastChunkTick = tick;
@@ -425,7 +446,7 @@ public final class FileFetcher {
     private static void enqueueWrite(final Job job, final byte[] data, final int index,
                                      final boolean last) {
         try {
-            IO.execute(new Runnable() {
+            ClientThreads.execute(IO, new Runnable() {
                 @Override
                 public void run() {
                     writeChunk(job, data, index, last);
@@ -480,15 +501,30 @@ public final class FileFetcher {
         // 不校验的话，错内容会顶着正确的文件名一直播下去，永不自愈。
         String failure = null;
         TrackId actual = Hasher.finish(job.digest);
+        if (job.released) {
+            return;
+        }
         if (!actual.equals(job.id)) {
             failure = "内容校验失败（要的是 " + job.id.shortHex() + "，收到 "
                 + actual.shortHex() + "）";
         } else if (job.target == null || job.part == null) {
             failure = "收齐了但没有目标路径";
+        } else if (job.released) {
+            return;
         } else if (job.target.exists() && !job.target.delete()) {
             failure = "旧文件删不掉";
+        } else if (job.released) {
+            return;
         } else if (!job.part.renameTo(job.target)) {
             failure = "改名失败（可能被杀软占用）";
+        }
+        if (job.released) {
+            // 算摘要 / 删旧文件 / 改名之间被作废（reset / 换曲 / reload）：若改名已经落地，
+            // 这个成品不能留在缓存里冒充有效文件（清理任务只删 .part），直接删掉；失败也不上报
+            if (failure == null && job.target != null) {
+                job.target.delete();
+            }
+            return;
         }
         final String reason = failure;
         if (reason != null) {
@@ -513,10 +549,8 @@ public final class FileFetcher {
     }
 
     private static void postToMain(Runnable task) {
-        Minecraft minecraft = Minecraft.getMinecraft();
-        if (minecraft != null) {
-            minecraft.addScheduledTask(task);
-        }
+        // 统一走 ClientThreads：Minecraft 实例暂时为空时先排队，实例恢复后按顺序补投（不静默丢任务）
+        ClientThreads.postToMain(task);
     }
 
     /** 只在任务仍占着 JOBS 里这个 track 时收尾（作废后迟到的结果不能误伤同名新任务）。 */
@@ -553,7 +587,7 @@ public final class FileFetcher {
     private static void releaseJob(final Job job) {
         job.released = true;
         try {
-            IO.execute(new Runnable() {
+            ClientThreads.execute(IO, new Runnable() {
                 @Override
                 public void run() {
                     closeIo(job);

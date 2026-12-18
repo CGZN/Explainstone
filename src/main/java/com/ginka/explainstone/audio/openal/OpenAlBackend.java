@@ -45,7 +45,7 @@ public final class OpenAlBackend implements AsyncAudioBackend {
 
             @Override
             public void discard() {
-                // OggFile 只持有字节数组与格式信息，没有原生资源；丢掉引用即可回收
+                // OggFile 只持有字节数组与格式信息，没有原生资源可释放；调用方丢掉引用后由 GC 回收
             }
         };
     }

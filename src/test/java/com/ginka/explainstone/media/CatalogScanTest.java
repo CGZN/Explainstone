@@ -2,8 +2,13 @@ package com.ginka.explainstone.media;
 
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 
 import org.junit.After;
 import org.junit.Before;
@@ -12,6 +17,7 @@ import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -248,6 +254,41 @@ public class CatalogScanTest {
         assertTrue(listing.snapshot().isEmpty());
         assertEquals(CatalogScan.scan(dir, MAX_BYTES).fingerprint,
             listing.snapshot().fingerprint);
+    }
+
+    /**
+     * NIO 目录流迭代中途失败抛的是非受检 {@code DirectoryIteratorException}：契约要求按
+     * "读不出"返回 {@code null}（走保守分支），不能让异常穿过 inspect 打到登录 / 重扫调用方。
+     */
+    @Test
+    public void directoryIteratorFailureIsReportedAsUnreadable() throws Exception {
+        writeFile(new File(dir, "a.ogg"), 10);
+        List<CatalogScan.FileInfo> files = CatalogScan.listFiles(dir, new CatalogScan.DirOpener() {
+            @Override
+            public DirectoryStream<Path> open(Path path) {
+                return new DirectoryStream<Path>() {
+                    @Override
+                    public Iterator<Path> iterator() {
+                        return new Iterator<Path>() {
+                            @Override
+                            public boolean hasNext() {
+                                throw new DirectoryIteratorException(new java.io.IOException("gone"));
+                            }
+
+                            @Override
+                            public Path next() {
+                                throw new NoSuchElementException();
+                            }
+                        };
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+            }
+        });
+        assertNull("迭代中途失败必须按读不出处理，不能当空目录", files);
     }
 
     private static void writeFile(File file, int bytes) throws Exception {

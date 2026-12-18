@@ -78,10 +78,10 @@ public class DurationReportTest {
 
     /**
      * 一页最小 Vorbis 文件：采样率写在标识头第 12–15 字节，granulepos 写在页头第 6–13 字节。
-     * {@code sampleRate == 0} 时 OggCodec 认得出编码，但 OggDuration 算不出时长（退回客户端首报路径）。
+     * granule 为 0 时 OggCodec 认得出编码，但 OggDuration 算不出时长（退回客户端首报路径）。
      */
     private static byte[] vorbisPage(int sampleRate, long granule) {
-        byte[] bytes = new byte[44];
+        byte[] bytes = new byte[58];
         bytes[0] = 'O';
         bytes[1] = 'g';
         bytes[2] = 'g';
@@ -93,7 +93,7 @@ public class DurationReportTest {
         }
         bytes[14] = 1; // serial
         bytes[26] = 1; // 1 segment
-        bytes[27] = 16; // packet length
+        bytes[27] = 30; // packet length
         bytes[28] = 1;
         byte[] magic = "vorbis".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
         System.arraycopy(magic, 0, bytes, 29, magic.length);
@@ -102,6 +102,8 @@ public class DurationReportTest {
         bytes[41] = (byte) (sampleRate >>> 8);
         bytes[42] = (byte) (sampleRate >>> 16);
         bytes[43] = (byte) (sampleRate >>> 24);
+        bytes[56] = (byte) 0xB8; // blocksize
+        bytes[57] = 1; // framing
         return TestOggPages.seal(bytes);
     }
 
@@ -134,7 +136,7 @@ public class DurationReportTest {
     @Test
     public void clientReportNeverPersistsWhenServerCannotParseDuration() throws Exception {
         TrackId id = TrackId.parseOrNull(HEX_B);
-        byte[] bytes = vorbisPage(0, 0L); // 页结构认得出 Vorbis，但采样率 0 => 解析不出时长
+        byte[] bytes = vorbisPage(44100, 0L); // 页结构认得出 Vorbis，但缺 granule => 解析不出时长
         writeStore(HEX_B, bytes);
         CatalogStore.registerUploaded(id, "unknown.ogg", bytes.length, "bob",
             "uuid-b", 1L, true);

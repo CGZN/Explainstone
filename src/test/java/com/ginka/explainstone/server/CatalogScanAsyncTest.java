@@ -1,6 +1,5 @@
 package com.ginka.explainstone.server;
 
-import com.ginka.explainstone.media.TestOggPages;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -8,20 +7,27 @@ import static org.junit.Assert.fail;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
 
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
 import org.junit.Test;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.media.TestOggPages;
 import com.ginka.explainstone.testutil.ConfigDirRule;
 
 /**
  * 6.2.11 的周期扫描：目录列举与属性读取搬到后台线程后，**交回主线程的结果仍按原规则生效**
  * （新文件入哈希队列、不合格文件挪进 rejected/、下架的重扫会把目录里新放的东西登记上）。
  *
- * <p>用临时目录 + 真实文件跑：后台线程确实在跑 `CatalogScan.inspect`，不是只测一个空壳。
+ * <p>调度口子换成手动队列（{@link CatalogStore#setTaskQueueForTest} /
+ * {@link HashPipeline#setTaskQueueForTest}），提交 / 后台完成 / 主线程应用按确定步骤推进，
+ * 不靠真实线程与 sleep 轮询。
  */
 public class CatalogScanAsyncTest {
 
@@ -32,13 +38,56 @@ public class CatalogScanAsyncTest {
     @ClassRule
     public static final ConfigDirRule CONFIG = new ConfigDirRule();
 
+    /** 手动调度队列：只收任务，测试按需要逐个跑。 */
+    private static final class ManualQueue implements CatalogStore.TaskQueue {
+        final List<Runnable> tasks = new ArrayList<Runnable>();
+
+        @Override
+        public void execute(ExecutorService fallback, Runnable task) {
+            tasks.add(task);
+        }
+
+        void runNext() {
+            assertFalse("没有待执行的后台任务", tasks.isEmpty());
+            tasks.remove(0).run();
+        }
+
+        int size() {
+            return tasks.size();
+        }
+    }
+
+    private static final class ManualHashQueue implements HashPipeline.TaskQueue {
+        final List<Runnable> tasks = new ArrayList<Runnable>();
+
+        @Override
+        public void execute(Runnable task) {
+            tasks.add(task);
+        }
+
+        void runNext() {
+            assertFalse("没有待执行的哈希任务", tasks.isEmpty());
+            tasks.remove(0).run();
+        }
+    }
+
     @BeforeClass
     public static void setUp() throws Exception {
         root = CONFIG.root();
     }
 
+    @After
+    public void tearDown() {
+        CatalogStore.setTaskQueueForTest(null);
+        HashPipeline.setTaskQueueForTest(null);
+        HashPipeline.setEntityProbeForTest(null);
+        CatalogStore.reset();
+        DropStore.reset();
+        ServerSettings.reset();
+    }
+
     @AfterClass
-    public static void tearDown() {
+    public static void tearDownClass() {
         CatalogStore.reset();
     }
 
@@ -46,15 +95,20 @@ public class CatalogScanAsyncTest {
     public void backgroundScanQueuesAndRegistersNewFiles() throws Exception {
         clean();
         writeVorbis(new File(musicDir(), "ok.ogg"), 1);
+        ManualQueue queue = new ManualQueue();
+        ManualHashQueue hashes = new ManualHashQueue();
+        CatalogStore.setTaskQueueForTest(queue);
+        HashPipeline.setTaskQueueForTest(hashes);
 
         assertTrue("基线可信且有目录可扫：应受理后台扫描", CatalogStore.requestRefreshAsync());
-        pollUntil(new Condition() {
-            @Override
-            public boolean done() {
-                return CatalogStore.size() == 1 && CatalogStore.hashQueueIdle();
-            }
-        });
+        assertEquals("提交后应有一个后台扫描任务在排队", 1, queue.size());
+        queue.runNext();
+        CatalogStore.applyScanned();
+        runHashQueue(hashes);
+
+        assertEquals(1, CatalogStore.size());
         assertEquals("ok.ogg", CatalogStore.entries().get(0).name());
+        assertTrue(CatalogStore.hashQueueIdle());
     }
 
     @Test
@@ -65,25 +119,27 @@ public class CatalogScanAsyncTest {
         // 挪进 rejected/ 前有 5 秒 settle 窗口：把它拨老，模拟管理员拷进来的文件
         assertTrue(mp3.setLastModified(System.currentTimeMillis() - OLD_MS));
         writeVorbis(new File(musicDir(), "ok.ogg"), 2);
+        ManualQueue queue = new ManualQueue();
+        ManualHashQueue hashes = new ManualHashQueue();
+        CatalogStore.setTaskQueueForTest(queue);
+        HashPipeline.setTaskQueueForTest(hashes);
 
         assertTrue(CatalogStore.requestRefreshAsync());
-        final File rejected = new File(rejectDir(), "song.mp3");
-        pollUntil(new Condition() {
-            @Override
-            public boolean done() {
-                return rejected.isFile();
-            }
-        });
-        assertFalse("不合格文件应从投放口挪走", mp3.isFile());
-        assertEquals("治理动过文件的这一拍不应用旧快照，等下一拍重扫", 0, CatalogStore.size());
+        assertEquals(1, queue.size());
+        queue.runNext();
+        CatalogStore.applyScanned();
 
-        assertTrue("治理之后应能立刻再提交一次扫描", CatalogStore.requestRefreshAsync());
-        pollUntil(new Condition() {
-            @Override
-            public boolean done() {
-                return CatalogStore.size() == 1 && CatalogStore.hashQueueIdle();
-            }
-        });
+        final File rejected = new File(rejectDir(), "song.mp3");
+        assertTrue("不合格文件应从投放口挪走", rejected.isFile());
+        assertFalse(mp3.isFile());
+        assertEquals("治理动过文件的这一拍不应用旧快照，等下一拍重扫", 0, CatalogStore.size());
+        assertEquals("治理后当前调用已自动重排下一轮扫描（G.8 A3）", 1, queue.size());
+        assertFalse("已自动重排下一轮扫描，不应重复提交", CatalogStore.requestRefreshAsync());
+
+        queue.runNext();
+        CatalogStore.applyScanned();
+        runHashQueue(hashes);
+        assertEquals(1, CatalogStore.size());
         assertEquals("ok.ogg", CatalogStore.entries().get(0).name());
     }
 
@@ -103,22 +159,19 @@ public class CatalogScanAsyncTest {
         assertEquals(0, CatalogStore.size());
     }
 
-    private interface Condition {
-        boolean done();
-    }
-
-    /** 反复在主线程应用扫描结果 + 推哈希队列，直到条件成立或超时。 */
-    private static void pollUntil(Condition condition) throws Exception {
-        long deadline = System.currentTimeMillis() + 15_000L;
-        while (System.currentTimeMillis() < deadline) {
-            CatalogStore.applyScanned();
+    /** 推进哈希队列：投后台任务 → 跑哈希 → 主线程登记。 */
+    private static void runHashQueue(ManualHashQueue hashes) {
+        for (int i = 0; i < 8; i++) {
             CatalogStore.pumpHashQueue(true);
-            if (condition.done()) {
+            while (!hashes.tasks.isEmpty()) {
+                hashes.runNext();
+            }
+            CatalogStore.pumpHashQueue(true);
+            if (CatalogStore.hashQueueIdle()) {
                 return;
             }
-            Thread.sleep(5L);
         }
-        fail("15 秒内没有等到后台扫描结果应用");
+        fail("哈希队列未能推进到空闲");
     }
 
     private static void clean() {
@@ -170,7 +223,7 @@ public class CatalogScanAsyncTest {
 
     private static void writeVorbis(File file, int marker) throws Exception {
         byte[] bytes = vorbisPage();
-        bytes[40] = (byte) marker;
+        bytes[60] = (byte) marker;
         Files.write(file.toPath(), bytes);
     }
 
@@ -183,9 +236,9 @@ public class CatalogScanAsyncTest {
         bytes[3] = 'S';
         bytes[4] = 0;
         bytes[26] = 1;
-        bytes[27] = 7;
-        byte[] packet = {1, 'v', 'o', 'r', 'b', 'i', 's'};
+        bytes[27] = 30;
+        byte[] packet = TestOggPages.vorbisHead();
         System.arraycopy(packet, 0, bytes, 28, packet.length);
-        return TestOggPages.seal(bytes, 35);
+        return TestOggPages.seal(bytes, 58);
     }
 }

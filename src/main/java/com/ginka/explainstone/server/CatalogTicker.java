@@ -107,6 +107,10 @@ public final class CatalogTicker {
         CatalogStore.applyAdoptions();
         // 后台扫描交回的结果（每 tick 查一次空队列；就绪时在类锁内做纯内存的登记排队/审计）
         CatalogStore.applyScanned();
+        // 后台 codec 探测交回的结果（旧索引缺 codec 字段的条目）：改正编码并记脏回写
+        CatalogStore.applyCodecProbes();
+        // 后台清空交回的结果（/es clear）：主线程作废占用缓存并回话
+        DropStore.applyPurgeResults();
         // 上传会话的过期清理也走每 tick——它只判断"多久没片了"，不做 IO
         UploadStore.tick();
         // 删除账本的下发：内部只在第 200 拍（10 秒）比一次版本，变了才推
@@ -163,12 +167,12 @@ public final class CatalogTicker {
         // 也才知道可以要删除账本（门槛保证对端认识 27/28，不协商能力位，见 PacketServerHello 的类注释）
         ModNetwork.sendTo(player, new PacketServerHello(Protocol.PROTOCOL_VERSION,
             Permissions.level(player), Protocol.SESSION_NONE));
-        CatalogStore.ensureScanned();
+        CatalogStore.requestEnsureScannedAsync();
         PacketCatalogDigest.announce(player);
         // 玩家进入时也扫一次 `store/` 的孤儿（残片 / 没被引用的实体 → `rejected/`）。
         // 用登录这种"人员变动"的时刻而不是每个扫描节拍；`StoreFiles.sweep` 只按名字筛引用，
         // 几千个正常实体不逐个 stat，只有孤儿候选才碰盘。
-        CatalogStore.sweepOrphans("login");
+        CatalogStore.sweepOrphansAsync("login");
         // 删除账本仍不在这里主动塞：客户端的 ClientSession 收到握手就发 id 28 来要一份，
         // 那一次就是"当场拿到"，服务端这里多推一份只是重复
     }
@@ -184,7 +188,7 @@ public final class CatalogTicker {
             ChunkBudget.forget(event.player.getUniqueID());
             // 下线时清一次 `store/` 的孤儿。放在 cancel 之后：他正在传的那份 `.part`
             // 已经被删或至少不在写了，清扫不会撞上一个还开着的句柄
-            CatalogStore.sweepOrphans("logout");
+            CatalogStore.sweepOrphansAsync("logout");
         }
     }
 }

@@ -13,6 +13,7 @@ import java.util.concurrent.ThreadFactory;
 import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 import net.minecraft.client.Minecraft;
 import net.minecraftforge.fml.relauncher.Side;
@@ -48,14 +49,7 @@ public final class CacheVerifier {
     /** 怀疑失败之后的安静期：id → 到期的单调毫秒（见 {@link #isQuiet} / {@link #noteQuiet}）。 */
     private static final Map<TrackId, Long> QUIET_UNTIL = new HashMap<TrackId, Long>();
 
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(new ThreadFactory() {
-        @Override
-        public Thread newThread(Runnable task) {
-            Thread thread = new Thread(task, "explainstone-verify");
-            thread.setDaemon(true);
-            return thread;
-        }
-    });
+    private static final ExecutorService WORKER = Threads.single("explainstone-verify");
 
     private CacheVerifier() {
     }
@@ -101,7 +95,7 @@ public final class CacheVerifier {
         Log.debug("怀疑缓存文件已损坏 id=" + id.shortHex() + " name=" + track);
         final File target = file;
         final String name = track;
-        WORKER.execute(new Runnable() {
+        ClientThreads.execute(WORKER, new Runnable() {
             @Override
             public void run() {
                 TrackId actual = null;
@@ -113,7 +107,7 @@ public final class CacheVerifier {
                 }
                 final TrackId hash = actual;
                 final String failure = error;
-                Minecraft.getMinecraft().addScheduledTask(new Runnable() {
+                ClientThreads.postToMain(new Runnable() {
                     @Override
                     public void run() {
                         finish(name, target, id, hash, failure);

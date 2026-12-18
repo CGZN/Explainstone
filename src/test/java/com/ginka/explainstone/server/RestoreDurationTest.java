@@ -71,7 +71,7 @@ public class RestoreDurationTest {
      * 一页最小 Vorbis：采样率 44100、granule = 44100×5 → 时长 5000ms（与 {@code DurationReportTest} 同一构造）。
      */
     private static byte[] vorbisPage5s() {
-        byte[] bytes = new byte[44];
+        byte[] bytes = new byte[58];
         bytes[0] = 'O';
         bytes[1] = 'g';
         bytes[2] = 'g';
@@ -84,7 +84,7 @@ public class RestoreDurationTest {
         }
         bytes[14] = 1;
         bytes[26] = 1;
-        bytes[27] = 16;
+        bytes[27] = 30;
         bytes[28] = 1;
         byte[] magic = "vorbis".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
         System.arraycopy(magic, 0, bytes, 29, magic.length);
@@ -93,6 +93,8 @@ public class RestoreDurationTest {
         bytes[41] = (byte) (44100 >>> 8);
         bytes[42] = (byte) (44100 >>> 16);
         bytes[43] = (byte) (44100 >>> 24);
+        bytes[56] = (byte) 0xB8;
+        bytes[57] = 1;
         return TestOggPages.seal(bytes);
     }
 

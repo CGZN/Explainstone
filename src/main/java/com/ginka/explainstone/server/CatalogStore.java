@@ -2,6 +2,7 @@ package com.ginka.explainstone.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,6 +36,7 @@ import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.media.TrackOwner;
 import com.ginka.explainstone.playback.PlaybackTimeline;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * 服务端音频文件列表：内存索引 + 内容寻址实体 + 单调版本号（含 sha1 内容寻址）。
@@ -112,6 +114,31 @@ public final class CatalogStore {
     private static final HashPipeline HASH = new HashPipeline();
 
     /**
+     * 后台任务的调度口子（单测注入）：把 `ExecutorService.execute` 换成测试自己的队列 / 同步执行，
+     * 配合各状态机的 apply* 入口把「提交 → 后台完成 → 主线程应用」拆成确定的几步。
+     * 默认 `null` = 照常交给各自的后台线程池。
+     */
+    interface TaskQueue {
+        void execute(ExecutorService fallback, Runnable task);
+    }
+
+    private static volatile TaskQueue taskQueue;
+
+    /** 单测注入调度口子（传 `null` 恢复真实线程池）。 */
+    static void setTaskQueueForTest(TaskQueue queue) {
+        taskQueue = queue;
+    }
+
+    private static void dispatch(ExecutorService executor, Runnable task) {
+        TaskQueue queue = taskQueue;
+        if (queue != null) {
+            queue.execute(executor, task);
+        } else {
+            executor.execute(task);
+        }
+    }
+
+    /**
      * 周期扫描的后台线程（单线程 daemon、优先级低一档）：**只读**（列举 `music/`、每文件读一次属性、
      * 查 `store/` 是否有放错的文件），不碰索引 / 账本 / 任何静态状态；结果经 {@link #SCAN_RESULTS}
      * 交回主线程应用（登记排队、治理、日志与审计都在主线程做）。
@@ -121,18 +148,16 @@ public final class CatalogStore {
      * 卡住服务端 tick，也把登录 / 下线 / 包处理里所有 synchronized 入口一起排队。生产者在扫描
      * 节拍只提交任务，应用结果的路径每 tick 查一次空队列，通常什么都不做。
      */
-    private static final ExecutorService SCAN_EXECUTOR = Executors.newSingleThreadExecutor(
-        new ThreadFactory() {
-            private int index;
+    private static final ExecutorService SCAN_EXECUTOR = Threads.singleLow("explainstone-scan");
 
-            @Override
-            public synchronized Thread newThread(Runnable task) {
-                Thread thread = new Thread(task, "explainstone-scan-" + (++index));
-                thread.setDaemon(true);
-                thread.setPriority(Thread.NORM_PRIORITY - 1);
-                return thread;
-            }
-        });
+    /** 孤儿清扫的后台线程（B5：登录 / 下线只提交任务，不在 tick 线程列目录）。 */
+    private static final ExecutorService SWEEP_EXECUTOR = Threads.singleLow("explainstone-sweep");
+
+    /** 是否有一次孤儿清扫在途（同一时间最多一个）。 */
+    private static boolean orphanSweepRunning;
+
+    /** 孤儿清扫代次：{@link #reset()} 递增，旧世界的在途任务据此放弃。 */
+    private static int sweepEpoch;
 
     /** 是否有一次后台扫描在途（同一时间最多一个，避免扫描节拍比扫描本身还密时堆积）。 */
     private static boolean scanInFlight;
@@ -148,19 +173,30 @@ public final class CatalogStore {
     /** 后台扫描交回的结果队列（后台只放，主线程取）。 */
     private static final Queue<ScanResult> SCAN_RESULTS = new ConcurrentLinkedQueue<ScanResult>();
 
+    /** 等待轮到手动重扫的回调（B5：/es rescan 与全局同步不再在 tick 线程做全目录扫描）。 */
+    private static final ArrayDeque<Consumer<RescanResult>> PENDING_RESCANS =
+        new ArrayDeque<Consumer<RescanResult>>();
+
     /** 一次后台扫描的结果：扫描快照 + `store/` 名字集合与放错文件的信息。 */
     private static final class ScanResult {
         final int epoch;
         final int seq;
+        /** 提交这次扫描时的 `store/` 名册版本：应用时变了就不拿旧名字集合下审计结论（G.8 A1）。 */
+        final int storeRoster;
         /** {@code null} = 后台扫描本身失败（已经记过日志），主线程只负责清在途标记。 */
         final CatalogScan.Listing listing;
         final StoreView store;
+        /** 手动重扫的回调（非空 = 这一次扫描是 /es rescan 或全局同步发起的）。 */
+        final Consumer<RescanResult> rescanCallback;
 
-        ScanResult(int epoch, int seq, CatalogScan.Listing listing, StoreView store) {
+        ScanResult(int epoch, int seq, int storeRoster, CatalogScan.Listing listing, StoreView store,
+                   Consumer<RescanResult> rescanCallback) {
             this.epoch = epoch;
             this.seq = seq;
+            this.storeRoster = storeRoster;
             this.listing = listing;
             this.store = store;
+            this.rescanCallback = rescanCallback;
         }
     }
 
@@ -232,18 +268,7 @@ public final class CatalogStore {
      * <p>给 {@link #syncDurationFromFile} 的缓存未命中用（典型：重启后索引读回、进程内时长缓存是空的，
      * 第一次 `REPORT_DURATION` 才碰到某个 id）。解析要读 8 KB 头 + 最多 256 KB 尾，不能放在 tick 线程。
      */
-    private static final ExecutorService PROBE_EXECUTOR = Executors.newSingleThreadExecutor(
-        new ThreadFactory() {
-            private int index;
-
-            @Override
-            public synchronized Thread newThread(Runnable task) {
-                Thread thread = new Thread(task, "explainstone-probe-" + (++index));
-                thread.setDaemon(true);
-                thread.setPriority(Thread.NORM_PRIORITY - 1);
-                return thread;
-            }
-        });
+    private static final ExecutorService PROBE_EXECUTOR = Threads.singleLow("explainstone-probe");
 
     /** 已排队 / 正在后台解析时长的 id（hex）；同一 id 不重复排。 */
     private static final Set<String> DURATION_PENDING =
@@ -252,6 +277,48 @@ public final class CatalogStore {
     /** 后台时长解析的结果（后台放、主线程取，见 {@link #applyDurationSyncs()}）。 */
     private static final Queue<DurationDone> DURATION_DONE =
         new ConcurrentLinkedQueue<DurationDone>();
+
+    /** 时长探测自己的代次（决策 CR：不再复用补拷贝的 {@code restoreEpoch}）。 */
+    private static int durationEpoch;
+
+    /**
+     * 旧索引缺 codec 字段的后台探测（B5）：读盘阶段只把条目按 Vorbis 兜底并记下 id，
+     * 8KB 页头在后台线程读，结果由主线程 {@link #applyCodecProbes()} 改正编码并记脏回写。
+     */
+    private static final Set<String> CODEC_PENDING =
+        Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final Queue<CodecDone> CODEC_DONE = new ConcurrentLinkedQueue<CodecDone>();
+    private static int codecEpoch;
+
+    /** codec 探测口子（单测可替换成计数 / 指定返回值的桩）。 */
+    interface CodecProbe {
+        Codec detect(File entity);
+    }
+
+    private static final CodecProbe REAL_CODEC_PROBE = new CodecProbe() {
+        @Override
+        public Codec detect(File entity) {
+            return OggCodec.detect(entity);
+        }
+    };
+
+    private static volatile CodecProbe codecProbe = REAL_CODEC_PROBE;
+
+    static void setCodecProbeForTest(CodecProbe probe) {
+        codecProbe = probe == null ? REAL_CODEC_PROBE : probe;
+    }
+
+    private static final class CodecDone {
+        final int epoch;
+        final TrackId id;
+        final Codec codec;
+
+        CodecDone(int epoch, TrackId id, Codec codec) {
+            this.epoch = epoch;
+            this.id = id;
+            this.codec = codec;
+        }
+    }
 
     private static final class DurationDone {
         final int epoch;
@@ -273,34 +340,14 @@ public final class CatalogStore {
      * 机械盘上足以把 tick 卡住数秒。复制只写 `store/<id>.ogg.ogg.copy`（实体名 + `.ogg.copy`）再原子改名成实体，
      * 不碰索引与任何账本；单线程也让机械盘上不会多路复制互相打散寻道。
      */
-    private static final ExecutorService RESTORE_EXECUTOR = Executors.newSingleThreadExecutor(
-        new ThreadFactory() {
-            private int index;
+    private static final ExecutorService RESTORE_EXECUTOR = Threads.singleLow("explainstone-restore");
 
-            @Override
-            public synchronized Thread newThread(Runnable task) {
-                Thread thread = new Thread(task, "explainstone-restore-" + (++index));
-                thread.setDaemon(true);
-                thread.setPriority(Thread.NORM_PRIORITY - 1);
-                return thread;
-            }
-        });
+    private static final ExecutorService ADOPT_EXECUTOR = Threads.singleLow("explainstone-adopt");
 
-    private static final ExecutorService ADOPT_EXECUTOR = Executors.newSingleThreadExecutor(
-        new ThreadFactory() {
-            private int index;
-
-            @Override
-            public synchronized Thread newThread(Runnable task) {
-                Thread thread = new Thread(task, "explainstone-adopt-" + (++index));
-                thread.setDaemon(true);
-                thread.setPriority(Thread.NORM_PRIORITY - 1);
-                return thread;
-            }
-        });
-
-    /** 认领作业的代次：{@link #reset()} 递增；旧世界的后台扫描 / 复制结果一律丢弃。 */
-    private static volatile int adoptEpoch;
+    /** store 认领的代次：{@link #reset()} 递增；旧世界的后台扫描结果一律丢弃（决策 CR：与 cache 认领各用各的）。 */
+    private static volatile int storeAdoptEpoch;
+    /** cache 认领的代次：{@link #reset()} 递增；旧世界的后台扫描 / 复制结果一律丢弃。 */
+    private static volatile int cacheAdoptEpoch;
     private static boolean storeAdoptRunning;
     private static boolean cacheAdoptRunning;
     private static long storeAdoptJob;
@@ -484,7 +531,7 @@ public final class CatalogStore {
      * <p>为什么叫 `store/` 而不叫 `audio/`：它和投放口 `music/` 并排放在 config/explainstone/ 下，
      * 名字比 `music/` 更像"音频文件夹"时，有人会直接把 `.ogg` 拷进来，于是"补歌不生效、
      * 版本不变、日志一个字都没有"——扫描只认 `music/`。**不认旧目录 `audio/`，也不搬它**：
-     * 这里不考虑 0.x 的目录布局，放错地方的文件由 {@link #warnStrayFiles()} 指名报出来。
+     * 这里不考虑 0.x 的目录布局，放错地方的文件由 {@link #inspectStore} + {@link #applyStoreView} 指名报出来。
      */
     public static File audioDir() {
         return StoreFiles.dir();
@@ -512,6 +559,7 @@ public final class CatalogStore {
             return;
         }
         wakeSubsystems();
+        scheduleCodecProbes(loaded.pendingCodecs);
     }
 
     /**
@@ -614,7 +662,7 @@ public final class CatalogStore {
         // 一次中断事故里唯一能看的现场。启动与玩家进出各跑一次，见 {@code Explainstone#serverStarting}
         // 与 {@link CatalogTicker}。这里删的话，sweep 永远看不到它们
         auditEntities();
-        warnStrayFiles();
+        applyStoreView(inspectStore(audioDir()));
         if (!musicDir().isDirectory()) {
             // 目录整个不在（盘没挂、被改名、被删）：条目一律保留，但要让人知道"现在补不回来"
             Log.warn("catalog warn music-dir-missing dir="
@@ -693,14 +741,57 @@ public final class CatalogStore {
         if (!IndexLedger.trusted) {
             return false;
         }
+        return submitScanLocked(null);
+    }
+
+    /**
+     * 异步手动重扫（B5）：{@code /es server rescan} 与集成服的「全局同步」都改走这里。
+     * 重 IO（列目录 / 读属性 / 查 store/）在后台线程，主线程只在 {@link #applyScanned()} 里
+     * 应用结果并回调；回调在主线程执行，结果口径与同步 {@link #rescanNow()} 相同。
+     */
+    public static void rescanAsync(final Consumer<RescanResult> callback) {
+        if (callback == null) {
+            return;
+        }
+        RescanResult immediate = null;
+        synchronized (CatalogStore.class) {
+            bootstrap();
+            if (!IndexLedger.trusted) {
+                immediate = new RescanResult(false, IndexLedger.indexMissing, 0, 0, 0, 0, 0, 0);
+            } else {
+                PENDING_RESCANS.addLast(callback);
+                lastFingerprint = Long.MIN_VALUE;
+                submitPendingRescanLocked();
+            }
+        }
+        if (immediate != null) {
+            callback.accept(immediate);
+        }
+    }
+
+    /** 有空闲时依次把手动重扫排给后台（调用方持有类锁）。 */
+    private static void submitPendingRescanLocked() {
+        if (scanInFlight || PENDING_RESCANS.isEmpty()) {
+            return;
+        }
+        Consumer<RescanResult> callback = PENDING_RESCANS.removeFirst();
+        lastFingerprint = Long.MIN_VALUE;
+        if (!submitScanLocked(callback)) {
+            PENDING_RESCANS.addFirst(callback);
+        }
+    }
+
+    /** 提交一次后台扫描（调用方持有类锁且已确认可信 / 不在途）。 */
+    private static boolean submitScanLocked(final Consumer<RescanResult> rescanCallback) {
         final int epoch = scanEpoch;
         final int seq = ++scanSeq;
+        final int roster = StoreFiles.rosterVersion();
         final File music = musicDir();
         final File store = audioDir();
         final long singleFileLimit = DropCapacity.singleFileLimit(ServerSettings.bytes());
         scanInFlight = true;
         try {
-            SCAN_EXECUTOR.execute(new Runnable() {
+            dispatch(SCAN_EXECUTOR, new Runnable() {
                 @Override
                 public void run() {
                     CatalogScan.Listing listing = null;
@@ -716,7 +807,7 @@ public final class CatalogStore {
                         Log.warn("catalog store inspect failed dir=" + store.getAbsolutePath(), t);
                         storeView = new StoreView(null, 0, "");
                     }
-                    SCAN_RESULTS.add(new ScanResult(epoch, seq, listing, storeView));
+                    SCAN_RESULTS.add(new ScanResult(epoch, seq, roster, listing, storeView, rescanCallback));
                 }
             });
         } catch (RuntimeException e) {
@@ -730,12 +821,80 @@ public final class CatalogStore {
     /**
      * 主线程每 tick 调一次（{@link CatalogTicker}）：取回后台扫描结果并应用。
      *
-     * <p>常驻路径：通常第一步检查队列就是空的，几乎零成本。结果就绪时在类锁内做原本
-     * `scanOnce` 的后半段（应用治理、更新指纹、新名字入哈希队列、按节拍实体审计）——这些
-     * 都是内存操作；只有真的出现"不合格文件要挪走 / 超限要淘汰"时才在 tick 线程碰那几个文件，
-     * 且当拍不应用快照，下一拍重扫一遍干净的目录。
+     * <p>常驻路径：通常第一步检查队列就是空的，几乎零成本。治理（挪走不合格文件 / 淘汰超限）
+     * 与审计整理放在类锁之外：前者是文件操作，后者只读扫描列出的名字集合；只有更新指纹 /
+     * 排队 / 审计结论这几步才重新拿类锁并复核代次（B3：类锁内不再删挪文件）。
      */
-    static synchronized void applyScanned() {
+    static void applyScanned() {
+        while (true) {
+            ScanResult result = takeValidScan();
+            if (result == null) {
+                break;
+            }
+            boolean trusted = isTrustedForScan();
+            if (result.listing == null || !trusted) {
+                if (result.rescanCallback != null) {
+                    result.rescanCallback.accept(new RescanResult(false, isIndexMissingRead(),
+                        0, 0, 0, 0, 0, 0));
+                }
+                continue;
+            }
+            try {
+                if (runDropGovernance(result.listing)) {
+                    synchronized (CatalogStore.class) {
+                        if (result.rescanCallback != null) {
+                            PENDING_RESCANS.addFirst(result.rescanCallback);
+                            submitPendingRescanLocked();
+                        } else {
+                            // 治理动过文件：当前调用里立刻重排下一轮扫描，不等下一个最长 300 秒的节拍（G.8 A3）
+                            requestRefreshAsync();
+                        }
+                    }
+                    continue;
+                }
+                RescanResult rescan = null;
+                synchronized (CatalogStore.class) {
+                    if (result.epoch != scanEpoch || result.seq != scanSeq) {
+                        continue;
+                    }
+                    if (!IndexLedger.trusted) {
+                        if (result.rescanCallback != null) {
+                            result.rescanCallback.accept(new RescanResult(false, IndexLedger.indexMissing,
+                                0, 0, 0, 0, 0, 0));
+                        }
+                        continue;
+                    }
+                    boolean manual = result.rescanCallback != null;
+                    if (manual && result.storeRoster != StoreFiles.rosterVersion()) {
+                        // store/ 名册在扫描期间变了：旧名字集合不下审计结论，重扫一轮再回话
+                        PENDING_RESCANS.addFirst(result.rescanCallback);
+                        submitPendingRescanLocked();
+                        continue;
+                    }
+                    applyAsyncScanLocked(result, manual);
+                    if (manual) {
+                        rescan = buildRescanResultLocked();
+                    }
+                }
+                DropStore.maybeEnforceRejectLimit();
+                if (rescan != null) {
+                    result.rescanCallback.accept(rescan);
+                }
+            } catch (RuntimeException e) {
+                // 扫描结果应用失败不能把服务端 tick 带崩：下一拍还会重扫，记一行继续
+                Log.warn("catalog scan result apply failed", e);
+                if (result.rescanCallback != null) {
+                    result.rescanCallback.accept(new RescanResult(false, false, 0, 0, 0, 0, 0, 0));
+                }
+            }
+        }
+        synchronized (CatalogStore.class) {
+            submitPendingRescanLocked();
+        }
+    }
+
+    /** 取一个代次仍有效的结果并清在途标记（空队列 / 过时结果返回 null）。 */
+    private static synchronized ScanResult takeValidScan() {
         ScanResult result;
         while ((result = SCAN_RESULTS.poll()) != null) {
             if (result.epoch != scanEpoch || result.seq != scanSeq) {
@@ -743,39 +902,58 @@ public final class CatalogStore {
                 continue;
             }
             scanInFlight = false;
-            if (result.listing == null || !IndexLedger.trusted) {
-                continue;
-            }
-            try {
-                applyAsyncScan(result);
-            } catch (RuntimeException e) {
-                // 扫描结果应用失败不能把服务端 tick 带崩：下一拍还会重扫，记一行继续
-                Log.warn("catalog scan result apply failed", e);
-            }
+            return result;
         }
+        return null;
+    }
+
+    private static synchronized boolean isTrustedForScan() {
+        return IndexLedger.trusted;
+    }
+
+    private static synchronized boolean isIndexMissingRead() {
+        return IndexLedger.indexMissing;
+    }
+
+    /** 投放口治理（锁外，文件操作）：命中返回 true，调用方按原规则重排一轮扫描。 */
+    private static boolean runDropGovernance(CatalogScan.Listing listing) {
+        long singleFileLimit = DropCapacity.singleFileLimit(ServerSettings.bytes());
+        if (DropStore.rejectInvalid(listing.files(), singleFileLimit, ServerSettings.formats()) > 0) {
+            return true;
+        }
+        return DropStore.enforceLimit(listing.files(), ServerSettings.bytes()).files > 0;
     }
 
     /** 应用一次后台扫描结果（调用方持有类锁、且已确认代次与可信状态）。 */
-    private static void applyAsyncScan(ScanResult result) {
+    private static void applyAsyncScanLocked(ScanResult result, boolean manual) {
         CatalogScan.Listing listing = result.listing;
-        long singleFileLimit = DropCapacity.singleFileLimit(ServerSettings.bytes());
-        // 治理与同步路径同一条规则：不合格文件先挪进 rejected/，超总量按加入时间淘汰。
-        // 两者都只在真的命中时才做文件操作；命中了就等下一拍用干净目录重扫，不拿旧快照往下用。
-        if (DropStore.rejectInvalid(listing.files(), singleFileLimit, ServerSettings.formats()) > 0) {
-            return;
-        }
-        if (DropStore.enforceLimit(listing.files(), ServerSettings.bytes()).files > 0) {
-            return;
-        }
         CatalogScan.Snapshot snapshot = listing.snapshot();
         lastScanFiles = snapshot.entries().size();
         logSkipped(snapshot.skipped());
         applyStoreView(result.store);
-        if (++scanCount % AUDIT_EVERY_SCANS == 0) {
+        scanCount++;
+        if (manual) {
             auditEntities(listing, result.store);
+        } else if (scanCount % AUDIT_EVERY_SCANS == 0) {
+            if (result.storeRoster == StoreFiles.rosterVersion()) {
+                auditEntities(listing, result.store);
+            } else {
+                // 提交扫描之后 store/ 名册又变了（刚认领 / 刚收完上传）：这份旧名字集合会漏掉新实体，
+                // 拿它下审计结论会把刚收进来的歌误下架；这一轮不下结论，等下一次审计
+                Log.debug("catalog audit skipped: store roster changed since scan");
+            }
         }
-        DropStore.maybeEnforceRejectLimit();
         enqueueChanges(snapshot);
+    }
+
+    /** 手动重扫完成后的回话数字（与同步 {@link #rescanNow()} 同一组字段）。 */
+    private static RescanResult buildRescanResultLocked() {
+        Log.info("catalog rescan files=" + lastScanFiles + " queued=" + HASH.pendingSize()
+            + " missing=" + EntityAuditor.lastMissing() + " restored=" + EntityAuditor.lastRestored()
+            + " dropped=" + EntityAuditor.lastDropped() + " deferred=" + EntityAuditor.lastDeferred());
+        return new RescanResult(true, false, lastScanFiles, HASH.pendingSize(),
+            EntityAuditor.lastMissing(), EntityAuditor.lastRestored(),
+            EntityAuditor.lastDropped(), EntityAuditor.lastDeferred());
     }
 
     /**
@@ -996,6 +1174,20 @@ public final class CatalogStore {
         if (lastFingerprint == Long.MIN_VALUE) {
             refreshIfChanged();
         }
+    }
+
+    /**
+     * 首次登录时保证"索引读过 + 扫描已提交"（B5）：只提交后台扫描，不在 tick 线程列目录。
+     * 同步 {@link #ensureScanned()} 保留给单测与需要立即可见结果的路径。
+     *
+     * @return true = 真的提交了一轮后台扫描
+     */
+    public static synchronized boolean requestEnsureScannedAsync() {
+        bootstrap();
+        if (lastFingerprint != Long.MIN_VALUE) {
+            return false;
+        }
+        return requestRefreshAsync();
     }
 
     /** 曲库总占用（字节）：**索引里所有条目**的大小之和（不是 `store/` 目录的实测占用），
@@ -1325,13 +1517,64 @@ public final class CatalogStore {
     }
 
     /**
-     * 指出"放错地方"的文件：`store/` 里出现了不是本模组命名的 `.ogg`。
+     * 异步孤儿清扫（B5）：登录 / 下线不再在 tick 线程里列举 `store/` 并挪文件。
      *
-     * <p>这类文件永远不会被扫描，症状与"根本没扫到"一模一样，所以必须留一行指名道姓的日志。
-     * 只在集合变化时打，避免每个扫描节拍刷。
+     * <p>在类锁内取一份"哪些 id 还被引用"的快照与代次，重 IO（列目录、判孤儿、挪进 `rejected/`）
+     * 交给后台 `explainstone-sweep`；索引不可信时不做实体判定。同一时间最多一个在途，重复触发
+     * 直接忽略。{@link #reset()} 推进代次后旧世界的在途任务自行放弃。
      */
-    private static void warnStrayFiles() {
-        applyStoreView(inspectStore(audioDir()));
+    public static void sweepOrphansAsync(final String trigger) {
+        final boolean judge;
+        final Set<String> referenced;
+        final int epoch;
+        synchronized (CatalogStore.class) {
+            bootstrap();
+            if (orphanSweepRunning) {
+                return;
+            }
+            judge = IndexLedger.trusted && !IndexLedger.indexMissing;
+            referenced = new HashSet<String>();
+            if (judge) {
+                for (TrackEntry entry : IndexLedger.CATALOG.entries()) {
+                    referenced.add(entry.id().hex());
+                }
+            }
+            epoch = sweepEpoch;
+            orphanSweepRunning = true;
+        }
+        try {
+            dispatch(SWEEP_EXECUTOR, new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (epoch != sweepEpoch) {
+                            return;
+                        }
+                        StoreFiles.sweep(trigger, judge, new StoreFiles.Reference() {
+                            @Override
+                            public boolean contains(TrackId id) {
+                                return id != null && referenced.contains(id.hex());
+                            }
+                        });
+                    } catch (Throwable t) {
+                        Log.warn("catalog orphan sweep failed trigger=" + trigger, t);
+                    } finally {
+                        synchronized (CatalogStore.class) {
+                            if (epoch == sweepEpoch) {
+                                orphanSweepRunning = false;
+                            }
+                        }
+                    }
+                }
+            });
+        } catch (RuntimeException e) {
+            synchronized (CatalogStore.class) {
+                if (epoch == sweepEpoch) {
+                    orphanSweepRunning = false;
+                }
+            }
+            Log.warn("catalog orphan sweep schedule failed trigger=" + trigger, e);
+        }
     }
 
     /**
@@ -1342,7 +1585,7 @@ public final class CatalogStore {
      *
      * @param store `store/` 目录
      * @return {@code names == null} = 目录在但列举失败（实体审计据此不下结论）；目录不存在时
-     *         返回空名字集合（与旧实现 `store.listFiles()` 为 null 时的效果一致）
+     *         返回空名字集合
      */
     private static StoreView inspectStore(File store) {
         if (!store.isDirectory()) {
@@ -1478,9 +1721,11 @@ public final class CatalogStore {
     /** 登记一条算好的结果（主线程，且已经轮到它）。 */
     private static void applyHashed(HashPipeline.Result done) {
         if (done.error != null) {
-            // 记下这次看到的时间：文件没再被改动就不再反复重试（否则每个扫描节拍刷一行日志）。
-            // 正在被拷贝的文件大小/mtime 还在变，下一轮自然会重试。
-            IndexLedger.MTIME.put(done.name, Long.valueOf(done.mtimeMs));
+            // 还没算出 id 的失败才记时间防重复重试；已经算出内容 id（实体可能已落盘）的失败不记，
+            // 否则之后扫描会因 "大小与 mtime 没变" 永远跳过这首，条目永远登记不上（G.8 A2）
+            if (done.id == null) {
+                IndexLedger.MTIME.put(done.name, Long.valueOf(done.mtimeMs));
+            }
             Log.error("hash failed name=" + done.name, done.error);
             return;
         }
@@ -1786,7 +2031,7 @@ public final class CatalogStore {
             return new AdoptResult(false, false, 0, 0, 0, 0);
         }
         File store = audioDir();
-        return applyStoreScan(scanStoreForAdopt(store, adoptEpoch));
+        return applyStoreScan(scanStoreForAdopt(store, storeAdoptEpoch));
     }
 
     /**
@@ -1861,7 +2106,7 @@ public final class CatalogStore {
         List<StoreClaim> claims = new ArrayList<StoreClaim>();
         int dropped = 0;
         for (int i = 0; i < names.length; i++) {
-            if (epoch != adoptEpoch) {
+            if (epoch != storeAdoptEpoch) {
                 return new StoreScan(epoch, store, false, true,
                     Collections.<StoreClaim>emptyList(), 0);
             }
@@ -1965,22 +2210,23 @@ public final class CatalogStore {
      */
     public static synchronized void adoptStoreAsync(final Consumer<AdoptResult> callback) {
         bootstrap();
-        final int epoch = adoptEpoch;
+        final int epoch = storeAdoptEpoch;
         if (!IndexLedger.indexMissing) {
             STORE_ADOPT_DONE.add(new StoreDone(epoch, 0L, null,
                 new AdoptResult(false, false, 0, 0, 0, 0), callback));
             return;
         }
         if (storeAdoptRunning) {
+            // 忙是单独的结果（G.8 A4）：不能与 `adopt_not_needed` 混成同一句回话
             STORE_ADOPT_DONE.add(new StoreDone(epoch, 0L, null,
-                new AdoptResult(false, false, 0, 0, 0, 0), callback));
+                new AdoptResult(false, false, true, 0, 0, 0, 0), callback));
             return;
         }
         final long jobId = ++storeAdoptJob;
         storeAdoptRunning = true;
         final File store = audioDir();
         try {
-            ADOPT_EXECUTOR.execute(new Runnable() {
+            dispatch(ADOPT_EXECUTOR, new Runnable() {
                 @Override
                 public void run() {
                     StoreScan scan;
@@ -2076,13 +2322,13 @@ public final class CatalogStore {
         }
         File cache = new File(new File(Explainstone.configDir, Explainstone.MODID),
             Explainstone.CACHE_DIR);
-        CacheScan scan = scanCacheForAdopt(cache, adoptEpoch);
+        CacheScan scan = scanCacheForAdopt(cache, cacheAdoptEpoch);
         if (!scan.listed) {
             // 目录不在 / 读不出名单：与"空缓存"分开报，但动作本身没有可做的
             Log.debug("catalog adoptcache no dir=" + cache.getAbsolutePath());
             return new CacheAdoptResult(true, false, 0, 0, 0, 0, 0, 0, 0);
         }
-        CacheAdoptJob job = new CacheAdoptJob(adoptEpoch, 0L, cache, audioDir(),
+        CacheAdoptJob job = new CacheAdoptJob(cacheAdoptEpoch, 0L, cache, audioDir(),
             scan.items, scan.invalidSkipped, null);
         advanceCacheJob(job, false);
         return finishCacheJob(job);
@@ -2192,7 +2438,7 @@ public final class CatalogStore {
         List<CacheItem> items = new ArrayList<CacheItem>();
         int invalidSkipped = 0;
         for (int i = 0; i < names.length; i++) {
-            if (epoch != adoptEpoch) {
+            if (epoch != cacheAdoptEpoch) {
                 return new CacheScan(epoch, cache, true, true,
                     Collections.<CacheItem>emptyList(), 0);
             }
@@ -2221,7 +2467,7 @@ public final class CatalogStore {
      */
     private static boolean advanceCacheJob(CacheAdoptJob job, boolean async) {
         while (job.next < job.items.size()) {
-            if (job.epoch != adoptEpoch) {
+            if (job.epoch != cacheAdoptEpoch) {
                 return true;
             }
             CacheItem item = job.items.get(job.next++);
@@ -2347,12 +2593,12 @@ public final class CatalogStore {
         final int epoch = job.epoch;
         final long jobId = job.jobId;
         try {
-            ADOPT_EXECUTOR.execute(new Runnable() {
+            dispatch(ADOPT_EXECUTOR, new Runnable() {
                 @Override
                 public void run() {
                     boolean ok;
                     try {
-                        ok = epoch == adoptEpoch
+                        ok = epoch == cacheAdoptEpoch
                             && (target.isFile() || copyCacheSource(name, source, target));
                     } catch (Throwable t) {
                         Log.error("copy to store failed name=" + name, t);
@@ -2390,7 +2636,7 @@ public final class CatalogStore {
      */
     public static synchronized void adoptCacheAsync(final Consumer<CacheAdoptResult> callback) {
         bootstrap();
-        final int epoch = adoptEpoch;
+        final int epoch = cacheAdoptEpoch;
         if (!IndexLedger.trusted) {
             CACHE_SCAN_DONE.add(new CacheScanDone(epoch, null,
                 new CacheAdoptResult(false, IndexLedger.indexMissing, 0, 0, 0, 0, 0, 0, 0),
@@ -2398,8 +2644,9 @@ public final class CatalogStore {
             return;
         }
         if (cacheAdoptRunning) {
+            // 忙是单独的结果（G.8 A4）：不能再带着 indexMissing 让客户端回 "索引不可信"
             CACHE_SCAN_DONE.add(new CacheScanDone(epoch, null,
-                new CacheAdoptResult(false, IndexLedger.indexMissing, 0, 0, 0, 0, 0, 0, 0),
+                new CacheAdoptResult(false, false, true, 0, 0, 0, 0, 0, 0, 0),
                 callback));
             return;
         }
@@ -2407,7 +2654,7 @@ public final class CatalogStore {
         final File cache = new File(new File(Explainstone.configDir, Explainstone.MODID),
             Explainstone.CACHE_DIR);
         try {
-            ADOPT_EXECUTOR.execute(new Runnable() {
+            dispatch(ADOPT_EXECUTOR, new Runnable() {
                 @Override
                 public void run() {
                     CacheScan scan;
@@ -2456,7 +2703,7 @@ public final class CatalogStore {
     private static void drainAdoptions(List<Runnable> callbacks) {
         StoreDone storeDone;
         while ((storeDone = STORE_ADOPT_DONE.poll()) != null) {
-            if (storeDone.epoch != adoptEpoch) {
+            if (storeDone.epoch != storeAdoptEpoch) {
                 // 换世界前的任务：结果作废（reset 已把 running / job 清掉）
                 continue;
             }
@@ -2485,7 +2732,7 @@ public final class CatalogStore {
 
         CacheScanDone scanDone;
         while ((scanDone = CACHE_SCAN_DONE.poll()) != null) {
-            if (scanDone.epoch != adoptEpoch) {
+            if (scanDone.epoch != cacheAdoptEpoch) {
                 continue;
             }
             if (scanDone.immediate != null) {
@@ -2534,10 +2781,10 @@ public final class CatalogStore {
         CacheCopyDone copyDone;
         while ((copyDone = CACHE_COPY_DONE.poll()) != null) {
             CacheAdoptJob job = activeCacheJob;
-            if (job == null || copyDone.jobId != job.jobId || copyDone.epoch != adoptEpoch) {
+            if (job == null || copyDone.jobId != job.jobId || copyDone.epoch != cacheAdoptEpoch) {
                 continue;
             }
-            if (job.epoch != adoptEpoch) {
+            if (job.epoch != cacheAdoptEpoch) {
                 activeCacheJob = null;
                 cacheAdoptRunning = false;
                 continue;
@@ -2826,9 +3073,9 @@ public final class CatalogStore {
         if (!DURATION_PENDING.add(key)) {
             return;
         }
-        final int epoch = restoreEpoch;
+        final int epoch = durationEpoch;
         try {
-            PROBE_EXECUTOR.execute(new Runnable() {
+            dispatch(PROBE_EXECUTOR, new Runnable() {
                 @Override
                 public void run() {
                     long ms = 0L;
@@ -2854,7 +3101,7 @@ public final class CatalogStore {
     static synchronized void applyDurationSyncs() {
         DurationDone done;
         while ((done = DURATION_DONE.poll()) != null) {
-            if (done.epoch != restoreEpoch) {
+            if (done.epoch != durationEpoch) {
                 // 换世界前的任务：结果属于旧世界，丢弃（reset 已清 pending）
                 continue;
             }
@@ -2867,6 +3114,76 @@ public final class CatalogStore {
             if (existing != null && existing.durationMs() != done.durationMs) {
                 correctDuration(done.id, existing.name(), done.durationMs, true);
             }
+        }
+    }
+
+    /**
+     * 旧索引缺 codec 字段的条目：读盘阶段先按 Vorbis 兜底，这里把 8KB 页头探测排给后台
+     * `explainstone-probe`，结果由主线程 {@link #applyCodecProbes()} 改正编码并记脏回写。
+     *
+     * <p>调用方持有类锁（{@link #bootstrap()}）。同一 id 在途时不重复排。
+     */
+    private static void scheduleCodecProbes(List<TrackId> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        final CodecProbe probe = codecProbe;
+        final int epoch = codecEpoch;
+        for (final TrackId id : ids) {
+            if (id == null) {
+                continue;
+            }
+            final String key = id.hex();
+            if (!CODEC_PENDING.add(key)) {
+                continue;
+            }
+            final File entity = new File(audioDir(), key + ".ogg");
+            try {
+                dispatch(PROBE_EXECUTOR, new Runnable() {
+                    @Override
+                    public void run() {
+                        Codec detected = Codec.UNKNOWN;
+                        try {
+                            detected = probe.detect(entity);
+                        } catch (Throwable t) {
+                            Log.warn("codec probe failed id=" + id.shortHex(), t);
+                        }
+                        CODEC_DONE.add(new CodecDone(epoch, id,
+                            detected == null ? Codec.UNKNOWN : detected));
+                    }
+                });
+            } catch (RuntimeException e) {
+                CODEC_PENDING.remove(key);
+                Log.warn("codec probe schedule failed id=" + id.shortHex(), e);
+            }
+        }
+    }
+
+    /**
+     * 主线程每 tick 取回后台 codec 探测结果（{@link CatalogTicker} 调）：条目还在且编码不同就
+     * 改正编码并记脏回写；探测结果 {@link Codec#UNKNOWN} 时保持 Vorbis 兜底不动。
+     */
+    static synchronized void applyCodecProbes() {
+        CodecDone done;
+        while ((done = CODEC_DONE.poll()) != null) {
+            if (done.epoch != codecEpoch) {
+                continue;
+            }
+            CODEC_PENDING.remove(done.id.hex());
+            if (done.codec == null || done.codec == Codec.UNKNOWN) {
+                continue;
+            }
+            TrackEntry existing = IndexLedger.CATALOG.entry(done.id);
+            if (existing == null || existing.codec() == done.codec) {
+                continue;
+            }
+            IndexLedger.CATALOG.updateCodec(done.id, done.codec);
+            IndexLedger.bump();
+            dirty = true;
+            IndexLedger.mark(done.id);
+            saveIndexDeferred();
+            Log.info("catalog codec backfilled id=" + done.id.shortHex()
+                + " codec=" + done.codec.name());
         }
     }
 
@@ -2913,7 +3230,7 @@ public final class CatalogStore {
         }
         RESTORES.add(key);
         try {
-            RESTORE_EXECUTOR.execute(restoreTask(id, name, source, target));
+            dispatch(RESTORE_EXECUTOR, restoreTask(id, name, source, target));
         } catch (RuntimeException e) {
             // 线程池拒收（理论上不会发生）也不能把在途登记留在集合里挡住后续重试
             RESTORES.remove(key);
@@ -3094,8 +3411,8 @@ public final class CatalogStore {
      * 跑一轮实体审计。
      *
      * <p>判据、名额、可疑份的处理全在 {@link EntityAuditor}（那边只认账接口与 {@link #AUDIT_OPS}）；
-     * 这里只剩"把本类的四个动作递过去"。调用点有三处：启动（{@link #bootstrap}）、
-     * 每 N 次重扫（{@link #scanOnce}）、手动重扫（{@link #rescanNow}）。
+     * 这里只剩"把本类的四个动作递过去"。调用点：启动（{@link #bootstrap}）、
+     * 同步重扫（{@link #scanOnce} / {@link #rescanNow}）、周期后台扫描结果应用（{@link #applyScanned} → {@link #applyAsyncScan}）。
      */
     private static void auditEntities() {
         auditEntities(null, inspectStore(audioDir()));
@@ -3117,6 +3434,8 @@ public final class CatalogStore {
         for (CatalogScan.FileInfo info : listing.files()) {
             musicNames.add(info.name);
         }
+        // 同名**目录**也算原件还在（G.8 A5）：只收普通文件会把 `music/<曲名>` 是目录的条目误判成"两处都没有"
+        musicNames.addAll(listing.directories());
         final boolean readable = listing.readable();
         EntityAudit.Sources scannedSources = new EntityAudit.Sources() {
             @Override
@@ -3159,6 +3478,60 @@ public final class CatalogStore {
      * <p>`loaded=false` 是这里唯一真正重要的一行：下一次 `bootstrap` 会重新读 index.ndjson、
      * 重扫投放口、重算待哈希队列。
      */
+    /** 重置周期扫描状态机：推进代次，清结果队列与在途标志。 */
+    private static void resetScanState() {
+        scanEpoch++;
+        scanSeq++;
+        scanInFlight = false;
+        SCAN_RESULTS.clear();
+        PENDING_RESCANS.clear();
+    }
+
+    /** 重置 codec 探测状态机：推进代次，清 pending 与结果队列。 */
+    private static void resetCodecProbeState() {
+        codecEpoch++;
+        CODEC_PENDING.clear();
+        CODEC_DONE.clear();
+    }
+
+    /** 重置孤儿清扫状态机：推进代次并清在途标志。 */
+    private static void resetSweepState() {
+        sweepEpoch++;
+        orphanSweepRunning = false;
+    }
+
+    /** 重置时长探测状态机：推进自己的代次，清 pending 与结果队列。 */
+    private static void resetDurationProbeState() {
+        durationEpoch++;
+        DURATION_PENDING.clear();
+        DURATION_DONE.clear();
+    }
+
+    /** 重置实体补拷贝状态机：推进代次，清在途集合与结果队列。 */
+    private static void resetRestoreState() {
+        restoreEpoch++;
+        RESTORES.clear();
+        RESTORED.clear();
+    }
+
+    /** 重置 store 认领状态机：推进代次，清在途标志 / 作业序号与结果队列。 */
+    private static void resetStoreAdoptState() {
+        storeAdoptEpoch++;
+        storeAdoptRunning = false;
+        storeAdoptJob = 0L;
+        STORE_ADOPT_DONE.clear();
+    }
+
+    /** 重置 cache 认领状态机：推进代次，清在途标志 / 作业序号 / 当前作业与结果队列。 */
+    private static void resetCacheAdoptState() {
+        cacheAdoptEpoch++;
+        cacheAdoptRunning = false;
+        cacheAdoptJobSeq = 0L;
+        activeCacheJob = null;
+        CACHE_SCAN_DONE.clear();
+        CACHE_COPY_DONE.clear();
+    }
+
     public static synchronized void reset() {
         boolean was = IndexLedger.loaded;
         // 停服/换存档前把攒着的写盘交出去，并**等它落完**：扫描路径的登记只在这一点上落盘，
@@ -3170,29 +3543,18 @@ public final class CatalogStore {
         WriteQueue.resetEpoch();
         IndexLedger.CATALOG.clear();
         SERVER_DURATIONS.clear();
-        DURATION_PENDING.clear();
-        DURATION_DONE.clear();
-        // 换存档：后台认领 / 扫描时长 / 补拷贝的结果一律作废（代次对不上，主线程会丢弃）
-        adoptEpoch++;
-        storeAdoptRunning = false;
-        cacheAdoptRunning = false;
-        storeAdoptJob = 0L;
-        activeCacheJob = null;
-        STORE_ADOPT_DONE.clear();
-        CACHE_SCAN_DONE.clear();
-        CACHE_COPY_DONE.clear();
-        // 换存档：旧世界的补拷贝结果一律作废（后台任务还可能在跑，靠代次区分）
-        restoreEpoch++;
-        RESTORED.clear();
+        // 各套后台状态机自己的重置入口（决策 CR）：推进自己的代次并清结果队列 / pending / 在途标志 / 作业序号
+        resetDurationProbeState();
+        resetCodecProbeState();
+        resetSweepState();
+        resetStoreAdoptState();
+        resetCacheAdoptState();
+        resetRestoreState();
         IndexLedger.IDS.clear();
         IndexLedger.MTIME.clear();
         IndexLedger.OWNERS.clear();
         HASH.reset();
-        // 换存档：后台扫描的在途结果作废（代次对不上，主线程 applyScanned 会丢弃）
-        scanEpoch++;
-        scanSeq++;
-        scanInFlight = false;
-        SCAN_RESULTS.clear();
+        resetScanState();
         DeletedLedger.clear();
         HistoryLog.clear();
         IndexLedger.set(0);
@@ -3371,8 +3733,10 @@ public final class CatalogStore {
     public static final class AdoptResult {
         /** 真的执行了（可能一首都没认领，比如 `store/` 里只剩中间文件）。 */
         public final boolean ok;
-        /** 没执行，而且是"`store/` 读不出名单"（另一个没执行的原因见 {@link #ok}）。 */
+        /** 没执行，而且是"`store/` 读不出名单"（另一个没执行的原因是忙，见 {@link #busy}）。 */
         public final boolean unreadable;
+        /** 没执行，因为上一次认领还在后台进行中（G.8 A4：与"不需要认领"分开回话）。 */
+        public final boolean busy;
         /** 认领进列表的实体数。 */
         public final int adopted;
         /** 判为不合规、删掉的实体数。 */
@@ -3384,8 +3748,14 @@ public final class CatalogStore {
 
         AdoptResult(boolean ok, boolean unreadable, int adopted, int dropped, int cleared,
                     int named) {
+            this(ok, unreadable, false, adopted, dropped, cleared, named);
+        }
+
+        AdoptResult(boolean ok, boolean unreadable, boolean busy, int adopted, int dropped,
+                    int cleared, int named) {
             this.ok = ok;
             this.unreadable = unreadable;
+            this.busy = busy;
             this.adopted = adopted;
             this.dropped = dropped;
             this.cleared = cleared;
@@ -3423,9 +3793,11 @@ public final class CatalogStore {
      * 一次「把 `cache/` 收进曲库」的结果（{@code /es adoptcache}）。
      */
     public static final class CacheAdoptResult {
-        /** {@code false} = 索引不可信，一个文件都没动（见 {@link IndexLedger#indexMissing}）。 */
+        /** {@code false} = 索引不可信或忙，一个文件都没动（见 {@link #indexMissing} / {@link #busy}）。 */
         public final boolean ok;
         public final boolean indexMissing;
+        /** 没执行，因为上一次收缓存还在后台进行中（G.8 A4：与"索引不可信"分开回话）。 */
+        public final boolean busy;
         /** `cache/` 里名字像实体的文件数（子目录与杂物不算）。 */
         public final int scanned;
         /** 真正进了列表的份数。 */
@@ -3443,8 +3815,16 @@ public final class CatalogStore {
 
         CacheAdoptResult(boolean ok, boolean indexMissing, int scanned, int adopted,
                          int already, int skipped, int failed, int moved, int hashNamed) {
+            this(ok, indexMissing, false, scanned, adopted, already, skipped, failed, moved,
+                hashNamed);
+        }
+
+        CacheAdoptResult(boolean ok, boolean indexMissing, boolean busy, int scanned,
+                         int adopted, int already, int skipped, int failed, int moved,
+                         int hashNamed) {
             this.ok = ok;
             this.indexMissing = indexMissing;
+            this.busy = busy;
             this.scanned = scanned;
             this.adopted = adopted;
             this.already = already;

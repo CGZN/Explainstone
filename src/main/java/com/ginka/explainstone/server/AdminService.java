@@ -141,26 +141,31 @@ public final class AdminService {
      * 暂缓数。**不给"已登记 N 首"**——哈希按 tick 摊开，命令返回的那一刻还没算完，报一个会变的
      * 数字只会让人以为重扫丢了歌。
      */
-    private static void rescan(ICommandSender sender, String actor, AdminAction action) {
-        CatalogStore.RescanResult result = CatalogStore.rescanNow();
-        if (!result.ok) {
-            // 两种"不能扫"分开说：索引丢了要管理员拍板（adopt / 恢复备份），
-            // 读盘失败只要等 5 秒自动重试——把两者回成同一句话，人会照着错的那条去处置
-            reply(sender, result.indexMissing
-                ? "msg.explainstone.admin.rescan_index_missing"
-                : "msg.explainstone.admin.rescan_blocked");
-            AuditLog.record(actor, action, AdminResult.FAILED,
-                result.indexMissing ? "index-missing" : "baseline-unreadable");
-            return;
-        }
-        reply(sender, "msg.explainstone.admin.rescan",
-            String.valueOf(result.files), String.valueOf(result.queued),
-            String.valueOf(result.missing), String.valueOf(result.restored),
-            String.valueOf(result.dropped), String.valueOf(result.deferred));
-        AuditLog.record(actor, action, AdminResult.OK,
-            "files=" + result.files + " queued=" + result.queued
-                + " missing=" + result.missing + " restored=" + result.restored
-                + " dropped=" + result.dropped + " deferred=" + result.deferred);
+    private static void rescan(final ICommandSender sender, final String actor, final AdminAction action) {
+        // 重 IO 交给后台扫描，主线程只在回调里回话与记审计（B5）
+        CatalogStore.rescanAsync(new java.util.function.Consumer<CatalogStore.RescanResult>() {
+            @Override
+            public void accept(CatalogStore.RescanResult result) {
+                if (!result.ok) {
+                    // 两种"不能扫"分开说：索引丢了要管理员拍板（adopt / 恢复备份），
+                    // 读盘失败只要等 5 秒自动重试——把两者回成同一句话，人会照着错的那条去处置
+                    reply(sender, result.indexMissing
+                        ? "msg.explainstone.admin.rescan_index_missing"
+                        : "msg.explainstone.admin.rescan_blocked");
+                    AuditLog.record(actor, action, AdminResult.FAILED,
+                        result.indexMissing ? "index-missing" : "baseline-unreadable");
+                    return;
+                }
+                reply(sender, "msg.explainstone.admin.rescan",
+                    String.valueOf(result.files), String.valueOf(result.queued),
+                    String.valueOf(result.missing), String.valueOf(result.restored),
+                    String.valueOf(result.dropped), String.valueOf(result.deferred));
+                AuditLog.record(actor, action, AdminResult.OK,
+                    "files=" + result.files + " queued=" + result.queued
+                        + " missing=" + result.missing + " restored=" + result.restored
+                        + " dropped=" + result.dropped + " deferred=" + result.deferred);
+            }
+        });
     }
 
     /**
@@ -175,11 +180,16 @@ public final class AdminService {
             @Override
             public void accept(CatalogStore.AdoptResult result) {
                 if (!result.ok) {
-                    reply(sender, result.unreadable
-                        ? "msg.explainstone.admin.adopt_failed"
-                        : "msg.explainstone.admin.adopt_not_needed");
+                    if (result.busy) {
+                        reply(sender, "msg.explainstone.admin.adopt_busy");
+                    } else {
+                        reply(sender, result.unreadable
+                            ? "msg.explainstone.admin.adopt_failed"
+                            : "msg.explainstone.admin.adopt_not_needed");
+                    }
                     AuditLog.record(actor, action, AdminResult.FAILED,
-                        result.unreadable ? "store-unreadable" : "not-applicable");
+                        result.busy ? "busy"
+                            : (result.unreadable ? "store-unreadable" : "not-applicable"));
                     return;
                 }
                 reply(sender, "msg.explainstone.admin.adopt", result.adopted, result.dropped,
@@ -281,30 +291,34 @@ public final class AdminService {
      * {@code store/}，误触之后重新拷一份就能重建；真正的"下架"没有这么轻，所以这条路上没有
      * 二次确认，而是靠等级把它关在管理员以内。
      */
-    private static void purgeDrop(ICommandSender sender, String actor, AdminAction action) {
-        // 清空自己已经走一遍两处目录：直接用它看到的数（不再先各调一次 usage / rejectUsage 全目录 stat）
-        DropStore.PurgeResult result = DropStore.purge();
-        if (result.sawFiles <= 0 && result.sawRejectFiles <= 0) {
-            reply(sender, "msg.explainstone.admin.purged_none");
-            AuditLog.record(actor, action, AdminResult.NOTHING_TO_DO, "scope=drop+reject");
-            return;
-        }
-        // **文案分三个 key，不是为了好看**：`purged` 是 4.0.0 就有的单参数文案，跨版本必须保持
-        // 一个占位符——挪用同一个 key 加第二个 `%2$s`，4.2.8 及更早客户端配新服时会拿到缺参数的
-        // 句子。只有真的删了拒收区才用新 key，老客户端也就只有这一种情形不认识。
-        if (result.clearedNothing()) {
-            // 有东西、一份都没删掉（被占用 / 权限）：**不能回"都是空的"**——那会让管理员以为清过了
-            reply(sender, "msg.explainstone.admin.purge_failed",
-                result.sawFiles, result.sawRejectFiles);
-        } else if (result.rejectFiles > 0) {
-            reply(sender, "msg.explainstone.admin.purged_both", result.files, result.rejectFiles);
-        } else {
-            reply(sender, "msg.explainstone.admin.purged", result.files);
-        }
-        AuditLog.record(actor, action, result.clearedNothing() ? AdminResult.FAILED : AdminResult.OK,
-            "scope=drop+reject removed=" + result.files + " reject=" + result.rejectFiles
-                + " bytes=" + result.bytes + " reject-bytes=" + result.rejectBytes
-                + " saw-drop=" + result.sawFiles + " saw-reject=" + result.sawRejectFiles);
+    private static void purgeDrop(final ICommandSender sender, final String actor, final AdminAction action) {
+        // 删除在后台线程，结果回调在主线程；回调里的计数就是 clear 本体看到的数（不再先调 usage 全目录 stat）
+        DropStore.purgeAsync(new java.util.function.Consumer<DropStore.PurgeResult>() {
+            @Override
+            public void accept(DropStore.PurgeResult result) {
+                if (result.sawFiles <= 0 && result.sawRejectFiles <= 0) {
+                    reply(sender, "msg.explainstone.admin.purged_none");
+                    AuditLog.record(actor, action, AdminResult.NOTHING_TO_DO, "scope=drop+reject");
+                    return;
+                }
+                // **文案分三个 key，不是为了好看**：`purged` 是 4.0.0 就有的单参数文案，跨版本必须保持
+                // 一个占位符——挪用同一个 key 加第二个 `%2$s`，4.2.8 及更早客户端配新服时会拿到缺参数的
+                // 句子。只有真的删了拒收区才用新 key，老客户端也就只有这一种情形不认识。
+                if (result.clearedNothing()) {
+                    // 有东西、一份都没删掉（被占用 / 权限）：**不能回"都是空的"**——那会让管理员以为清过了
+                    reply(sender, "msg.explainstone.admin.purge_failed",
+                        result.sawFiles, result.sawRejectFiles);
+                } else if (result.rejectFiles > 0) {
+                    reply(sender, "msg.explainstone.admin.purged_both", result.files, result.rejectFiles);
+                } else {
+                    reply(sender, "msg.explainstone.admin.purged", result.files);
+                }
+                AuditLog.record(actor, action, result.clearedNothing() ? AdminResult.FAILED : AdminResult.OK,
+                    "scope=drop+reject removed=" + result.files + " reject=" + result.rejectFiles
+                        + " bytes=" + result.bytes + " reject-bytes=" + result.rejectBytes
+                        + " saw-drop=" + result.sawFiles + " saw-reject=" + result.sawRejectFiles);
+            }
+        });
     }
 
     private static void reply(ICommandSender sender, String key, Object... args) {

@@ -121,6 +121,7 @@ msg.explainstone.adoptcache.done=Adopted %1$s track(s) into the library (%2$s mo
 msg.explainstone.adoptcache.done_unnamed=Adopted %1$s track(s) into the library (%2$s moved out of cache/). %3$s were already in the library, %4$s file(s) skipped, %5$s failed; %6$s of them have no name yet and are listed under their hash name
 msg.explainstone.adoptcache.empty=Nothing to adopt: none of the %1$s file(s) in cache/ is usable
 msg.explainstone.adoptcache.blocked=Nothing adopted: index.ndjson is missing or unreadable, so the library cannot be written. Run /es server adopt to restore the index first
+msg.explainstone.adoptcache.busy=Another cache adopt is still running in the background; try again shortly
 msg.explainstone.adoptcache.singleplayer_only=This only works in a single-player world: in multiplayer the library lives on the server
 msg.explainstone.adoptcache.host_only=Only a server admin can pull this machine's cache/ into this world's library
 
@@ -298,6 +299,7 @@ msg.explainstone.admin.rescan_blocked.sp=The catalog baseline could not be read,
 msg.explainstone.admin.rescan_index_missing=index.ndjson has no usable content (missing or truncated) while store/ still holds entities: neither rescan nor writes are possible. Run /es server adopt to claim them
 msg.explainstone.admin.adopt=Adopted %1$s track(s): dropped %2$s invalid file(s), cleared %3$s entry(ies) from the deleted ledger, %4$s name(s) taken from history. The index was rebuilt and saved
 msg.explainstone.admin.adopt_not_needed=Nothing to adopt: adopt only applies when index.ndjson has no usable content and store/ still holds entities
+msg.explainstone.admin.adopt_busy=Another adopt is still running in the background; try again shortly
 msg.explainstone.admin.adopt_failed=Could not adopt: store/ cannot be listed, so nothing was changed. See the server log
 msg.explainstone.admin.adopt_failed.sp=Could not adopt: store/ cannot be listed, so nothing was changed. See the log
 msg.explainstone.admin.failed=The admin action failed; see the server log for details

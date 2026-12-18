@@ -171,6 +171,8 @@ public final class ClientSetup {
         @SubscribeEvent
         public void onClientTick(TickEvent.ClientTickEvent event) {
             if (event.phase == TickEvent.Phase.END) {
+                // 先把后台线程排回主线程的任务按原顺序补投（Minecraft 实例恢复后不丢任务）
+                ClientThreads.flushPending();
                 // 先同步服务端列表（可能触发重扫），再让引擎按最新列表建源
                 ClientCatalog.tick(Minecraft.getMinecraft());
                 // 名单请求的节流补发：版本在节流窗口内连续变化时，到点后拉最新那一版
@@ -185,6 +187,8 @@ public final class ClientSetup {
                     CommandExplainstone.reset();
                     // 拒收回包的目标关联也不跨世界保留
                     RejectGate.reset();
+                    // 上个世界排回主线程的回调不再作数：清掉排队任务，别把它投进下一个世界
+                    ClientThreads.reset();
                     // 换服/回主菜单时把上一个服的身份清掉，否则单人里的 OP 会带进别人的服
                     if (helloSent || ClientSession.isKnown()) {
                         helloSent = false;

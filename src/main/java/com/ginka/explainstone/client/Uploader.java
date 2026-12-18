@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -33,6 +34,7 @@ import com.ginka.explainstone.net.PacketUploadDone;
 import com.ginka.explainstone.net.PacketUploadQuery;
 import com.ginka.explainstone.net.PacketUploadReply;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.text.TextComponentString;
@@ -113,10 +115,10 @@ public final class Uploader {
          */
         boolean confirmed;
         TrackId id;
-        /** 已被后台派去读、还没回主线程的下一片索引（主线程记账）。 */
+        /** 下一片待派发给后台读的索引（主线程记账；派发后递增）。 */
         int readNext;
         int readsInFlight;
-        /** 后台读失败 / 任务作废后不再接收结果。 */
+        /** 后台读失败后不再接收结果；任务作废 / 收尾由 {@link #readerReleased} 标记。 */
         boolean readFailed;
         /** 主线程已收到的、按 index 排好序的待发块，以及乱序暂存的块（同线程 IO 一般不会乱序）。 */
         final Deque<ReadChunk> ready = new ArrayDeque<ReadChunk>();
@@ -183,6 +185,17 @@ public final class Uploader {
         }
     }
 
+    /** 后台读线程交回主线程的一条结果：目标任务 + 那一块（结果队列的元素）。 */
+    private static final class ReadResult {
+        final Job target;
+        final ReadChunk chunk;
+
+        ReadResult(Job target, ReadChunk chunk) {
+            this.target = target;
+            this.chunk = chunk;
+        }
+    }
+
     /** 正在占用上传通道的那一首（可能还在算哈希 / 等确认，不一定已经在发片）。 */
     private static Job job;
     /**
@@ -190,26 +203,14 @@ public final class Uploader {
      * 十个线程同时读 32MB 会把磁盘打满。排成一条队，
      * 一次一首，几十到几百毫秒一首，与"点下去就查"的体感并不冲突。
      */
-    private static final ExecutorService HASHER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "explainstone-upload-hash");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final ExecutorService HASHER = Threads.single("explainstone-upload-hash");
     /**
-     * 上传分片读的**单线程**：原来每 tick 在主线程 seek/readFully 4×28KB，慢盘或网络盘上直接卡帧。
-     * 现在只在这里打开句柄、按偏移读块，读完交回主线程发包；同一任务内按 FIFO 保序。
+     * 上传分片读的**单线程**：慢盘或网络盘上每 tick 在主线程 seek/readFully 4×28KB 会卡帧，
+     * 所以只在这里打开句柄、按偏移读块，读完交回主线程发包；同一任务内按 FIFO 保序。
      */
-    private static final ExecutorService IO = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "explainstone-upload-io");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final ExecutorService IO = Threads.single("explainstone-upload-io");
     /** 提交时的 Ogg 页头探测（读 8KB）：从点击那一刻的主线程挪到独立后台线程。 */
-    private static final ExecutorService PROBE = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "explainstone-upload-probe");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final ExecutorService PROBE = Threads.single("explainstone-upload-probe");
     /** 后台最多预读几块（8×28KB≈224KB）：够主线程连续发几 tick，又不会把整个文件读进内存。 */
     private static final int PREFETCH_CHUNKS = 8;
     /**
@@ -228,6 +229,14 @@ public final class Uploader {
      * 还是"等轮到它时再问"。
      */
     private static final Deque<Job> confirmQueue = new ArrayDeque<Job>();
+    /**
+     * 后台分片读交回主线程的结果队列（主线程在 {@link #tick()} 开头取走）。
+     *
+     * <p>不用 {@code Minecraft.addScheduledTask}：那要求客户端实例存在，实例为空时结果直接丢掉，
+     * {@code readsInFlight} 永不归零、预读窗口卡死；静态队列也不依赖 Minecraft 即可单测。
+     */
+    private static final ConcurrentLinkedQueue<ReadResult> READ_RESULTS =
+        new ConcurrentLinkedQueue<ReadResult>();
     private static long tick;
     /**
      * 本会话里"已经算进账"的用量：传成功一首加一首。
@@ -368,8 +377,7 @@ public final class Uploader {
      * 回答确认框。{@code yes=false} 与超时走同一条路：**不传，队列继续**。
      *
      * <p>{@code token} 必须等于当前队头的任务号：超时 / 被摘 / 已答之后才到的回答
-     * **静默丢弃**，不能记到下一首头上（旧实现按"队头现在是谁"来套，玩家晚点一下"否"
-     * 就把下一首取消了）。
+     * **静默丢弃**，不能记到下一首头上（否则玩家晚点一下"否"就把下一首取消了）。
      *
      * <p>回答"传"的那一刻就**乐观抹掉账本那一条**（由 {@link #requestAccept} 做）：服务端收下之后
      * 必定抹掉它，而等下一份推送（最多 10 秒）才更新的话，这段时间里再点同一首还会被问一遍。
@@ -570,14 +578,14 @@ public final class Uploader {
         // 哈希 32MB 也就几百毫秒，多一句只会把三条冲成四条
         // 哈希走后台：32MB 在主线程要卡一帧多，而这一瞬间玩家还在等"开始传了吗"
         try {
-            HASHER.execute(new Runnable() {
+            ClientThreads.execute(HASHER, new Runnable() {
                 @Override
                 public void run() {
                     final TrackId id;
                     try {
                         id = Hasher.sha1Of(fresh.file);
                     } catch (IOException e) {
-                        Minecraft.getMinecraft().addScheduledTask(new Runnable() {
+                        ClientThreads.postToMain(new Runnable() {
                             @Override
                             public void run() {
                                 // 期间玩家可能取消 / 断线 / 换服：这个任务已经不作数了
@@ -591,7 +599,7 @@ public final class Uploader {
                     }
                     // 哈希在后台算，**比对回主线程做**：`DeletedMirror` 的读路径无锁（写时复制），
                     // 一次查表是纳秒级；放在这里判反而更准——账本在这几百毫秒里可能刚被推送换过
-                    Minecraft.getMinecraft().addScheduledTask(new Runnable() {
+                    ClientThreads.postToMain(new Runnable() {
                         @Override
                         public void run() {
                             if (!isLive(fresh)) {
@@ -872,9 +880,24 @@ public final class Uploader {
         return waiting;
     }
 
+    /** 发片阶段超时判据：距上一次真实进展（收到一块 / 发出一块）超过 {@link #TIMEOUT_TICKS}。 */
+    static boolean sendingTimedOut(long nowTick, long lastProgressTick) {
+        return nowTick - lastProgressTick > TIMEOUT_TICKS;
+    }
+
+    /** 主线程取走后台读交回的结果（{@link #tick()} 开头调；单测可直接调）。 */
+    static void drainReadResults() {
+        ReadResult next;
+        while ((next = READ_RESULTS.poll()) != null) {
+            onChunkRead(next.target, next.chunk);
+        }
+    }
+
     /** 客户端每 tick 调一次（挂在 {@link SpeakerPlayback#tick()} 之后）。 */
     public static void tick() {
         tick++;
+        // 后台读交回的分片在 tick 开头统一取走
+        drainReadResults();
         // 待答的可能是**队里**那一首（点击即检查）：它不占通道，所以超时得在这里判，
         // 不能只挂在当前任务上——不然一个没人回答的确认框会让整条队列永远等下去。
         // 只对**已上屏**的队头计时：还没弹过框（玩家开着背包/聊天）时不计时。
@@ -911,10 +934,13 @@ public final class Uploader {
             return;
         }
         if (step == UploadPhases.Step.PUMP) {
-            // **发片阶段不算"卡住"**：服务端对每一片都不回话（回了就是每 tick 一个包），
-            // 所以这段时间的进度只能由本端推进。若也拿 lastTick 判超时，一首 32MB 的歌传到第 10 秒
-            // 就会被自己判死（28KB × 4/tick ≈ 2.2MB/s，14 秒才传完）。
-            current.lastTick = tick;
+            // 发片阶段的服务端对每一片都不回话：进度只能由本端的**真实进展**刷新
+            // （收到一块读结果 / 发出一块），所以这里不无条件刷新 lastTick——
+            // 否则读线程卡死或发不出去时永远判不出超时
+            if (sendingTimedOut(tick, current.lastTick)) {
+                fail(current, GuiText.format("msg.explainstone.upload.timeout"));
+                return;
+            }
             for (int i = 0; i < CHUNKS_PER_TICK; i++) {
                 if (!sendReady(current)) {
                     break;
@@ -1066,6 +1092,8 @@ public final class Uploader {
         }
         // 确认框还没回答就断线了：这些待答全部作废（下次进服重新走一遍检查）
         confirmQueue.clear();
+        // 后台读交回的旧结果同样作废：它们指向已经丢弃的任务
+        READ_RESULTS.clear();
         // 换了世界/退了服：本会话的用量估计作废，下次进来重新从 0 起算（服务端才是权威）
         sessionBytes = 0L;
         sessionTracks = 0;
@@ -1083,13 +1111,13 @@ public final class Uploader {
     /**
      * 提交时异步看一眼是不是真 Ogg（与投放口 / 准入门槛同一口径）。
      *
-     * <p>原来在主线程直接读 8KB（{@code OggProbe.looksLikeOgg}），点一下上传就多一次同步磁盘读；
-     * 现在放进后台线程，结论仍用同一句提示写回界面/聊天栏（{@code notify} 必须回主线程）。
+     * <p>读 8KB（{@code OggProbe.looksLikeOgg}）放在后台线程，点击上传不在主线程做同步磁盘读；
+     * 结论仍用同一句提示写回界面/聊天栏（{@code notify} 必须回主线程）。
      */
     private static void checkOggAsync(final File file, final String name, final long size,
                                       final boolean quiet) {
         try {
-            PROBE.execute(new Runnable() {
+            ClientThreads.execute(PROBE, new Runnable() {
                 @Override
                 public void run() {
                     if (OggProbe.looksLikeOgg(file)) {
@@ -1097,11 +1125,7 @@ public final class Uploader {
                     }
                     Log.warn("upload warn not-ogg name=" + name + " size=" + size
                         + " (upload continues, the server will reject it)");
-                    final Minecraft minecraft = Minecraft.getMinecraft();
-                    if (minecraft == null) {
-                        return;
-                    }
-                    minecraft.addScheduledTask(new Runnable() {
+                    ClientThreads.postToMain(new Runnable() {
                         @Override
                         public void run() {
                             Uploader.notify(quiet,
@@ -1147,6 +1171,7 @@ public final class Uploader {
         }
         ModNetwork.sendToServer(new PacketUploadChunk(current.id, chunk.index, chunk.data));
         current.nextChunk++;
+        current.lastTick = tick;
         // "上传中"只在日志里报一次，而且只对"不止一片"的文件报：聊天栏里界面已经显示「上传中」，
         // 单片的歌三条消息连着出只是噪音（附录 F 的「聊天栏 vs 日志」）
         if (!current.announcedUploading && current.nextChunk > 0 && current.chunkCount > 1) {
@@ -1168,7 +1193,7 @@ public final class Uploader {
             final int length = ChunkPlan.chunkLength(index, current.size, ChunkPlan.CHUNK_BYTES);
             current.readsInFlight++;
             try {
-                IO.execute(new Runnable() {
+                ClientThreads.execute(IO, new Runnable() {
                     @Override
                     public void run() {
                         readChunk(current, index, length);
@@ -1201,21 +1226,15 @@ public final class Uploader {
             target.ioIn.readFully(data);
         } catch (IOException e) {
             error = String.valueOf(e.getMessage());
+        } catch (Throwable t) {
+            // 任何失败都必须交回一份结果：不交的话 readsInFlight 永不归零、预读窗口卡死
+            error = String.valueOf(t);
         }
-        final ReadChunk result = new ReadChunk(index, data, error);
-        final Minecraft minecraft = Minecraft.getMinecraft();
-        if (minecraft == null) {
-            return;
-        }
-        minecraft.addScheduledTask(new Runnable() {
-            @Override
-            public void run() {
-                onChunkRead(target, result);
-            }
-        });
+        // 一律入队由主线程取走：不依赖 Minecraft 实例是否存在
+        READ_RESULTS.add(new ReadResult(target, new ReadChunk(index, data, error)));
     }
 
-    /** 主线程收下一块读结果：按索引排进待发队列；出错就整任务失败（与旧同步读失败同一出口）。 */
+    /** 主线程收下一块读结果：按索引排进待发队列；出错就整任务失败（走同一失败出口）。 */
     private static void onChunkRead(Job target, ReadChunk result) {
         if (job != target || target.readerReleased) {
             return;
@@ -1224,6 +1243,7 @@ public final class Uploader {
         if (target.readFailed) {
             return;
         }
+        target.lastTick = tick;
         if (result.error != null) {
             target.readFailed = true;
             target.ready.clear();
@@ -1341,7 +1361,7 @@ public final class Uploader {
         current.ready.clear();
         current.buffered.clear();
         try {
-            IO.execute(new Runnable() {
+            ClientThreads.execute(IO, new Runnable() {
                 @Override
                 public void run() {
                     closeIo(current);

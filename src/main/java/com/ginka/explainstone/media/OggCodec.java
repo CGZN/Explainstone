@@ -15,7 +15,8 @@ import java.io.InputStream;
  * <p><b>为什么不搜字符串</b>：在字节里搜 {@code OpusHead} 会把"某个 Vorbis Comment 里恰好写了这几个字"
  * 的文件认错。所以走页结构：{@code OggS} → 段表 → 第一个包的起点，再比对标识头。
  * 首页还要校验 Ogg 页 CRC（与解码端 jogg 同口径）；OpusHead 的长度 / 版本 / 声道 / mapping family
- * 用 {@link OpusHeadInfo} 统一校验（与 {@code OggDuration}、客户端解码器同一份规则）。
+ * 用 {@link OpusHeadInfo} 统一校验，Vorbis 标识头的完整 30 字节用 {@link VorbisHeadInfo} 统一校验
+ * （与 {@code OggDuration}、客户端解码器同一份规则）。
  *
  * <p>读不全、页结构不成立、CRC 不对或认不出标识头，一律返回 {@link Codec#UNKNOWN}——**这不是错误**，
  * 只表示"这个文件我不认识"，调用方照老样子处理（不隐藏、不谎报是 Opus）。
@@ -24,9 +25,6 @@ public final class OggCodec {
 
     /** 探测读多少字节：第一页（含标识头）远小于这个数，8KB 够几十个页头了。 */
     public static final int PROBE_BYTES = 8192;
-
-    /** 时长解析（{@link OggDuration}）要读到 Vorbis 采样率字段的最小长度：0x01 + "vorbis" + version(4) + channels(1) + rate(4)。 */
-    static final int VORBIS_ID_BYTES = 16;
 
     private static final byte[] OGG_MAGIC = {'O', 'g', 'g', 'S'};
     private static final byte[] OPUS_MAGIC = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd'};
@@ -126,45 +124,22 @@ public final class OggCodec {
             return OpusHeadInfo.parse(data, offset, length).isValid()
                 ? Codec.OPUS : Codec.UNKNOWN;
         }
-        // Vorbis 标识头：0x01 后面跟 "vorbis"（只要求认得出标识头；时长解析另需 16 字节到采样率）
+        // Vorbis 标识头：与时长解析 / 解码入口共用完整 30 字节校验（版本 / 声道 / 采样率 / 块大小 / framing）
         if (length >= 7 && data[offset] == 1
             && matches(data, offset + 1, length - 1, "vorbis")) {
-            return Codec.VORBIS;
+            return VorbisHeadInfo.parse(data, offset, length).isValid()
+                ? Codec.VORBIS : Codec.UNKNOWN;
         }
         return Codec.UNKNOWN;
     }
 
     /**
-     * 校验一个完整 Ogg 页的 CRC（RFC 3533：多项式 0x04C11DB7，初值 0，校验和字段按 0 参与）。
+     * 校验一个完整 Ogg 页的 CRC（与时长解析、顺序回退共用 {@link OggCrc} 的查表实现）。
      *
      * <p>页数据必须完整落在 {@code data} 里；{@code pageStart + pageLength} 不越界。
      */
     static boolean crcMatches(byte[] data, int pageStart, int pageLength) {
-        if (data == null || pageStart < 0 || pageLength < 27 || pageStart + pageLength > data.length) {
-            return false;
-        }
-        int stored = readIntLe(data, pageStart + 22);
-        int crc = 0;
-        for (int i = 0; i < pageLength; i++) {
-            int b = data[pageStart + i] & 0xFF;
-            if (i >= 22 && i < 26) {
-                b = 0;
-            }
-            crc ^= b << 24;
-            for (int bit = 0; bit < 8; bit++) {
-                crc = (crc & 0x80000000) != 0
-                    ? (crc << 1) ^ 0x04C11DB7
-                    : crc << 1;
-            }
-        }
-        return crc == stored;
-    }
-
-    private static int readIntLe(byte[] data, int offset) {
-        return (data[offset] & 0xFF)
-            | ((data[offset + 1] & 0xFF) << 8)
-            | ((data[offset + 2] & 0xFF) << 16)
-            | ((data[offset + 3] & 0xFF) << 24);
+        return OggCrc.matches(data, pageStart, pageLength);
     }
 
     /** 找第一个 {@code OggS}：允许前面有垃圾（与解码层的容忍度一致），但只在前 4 字节之后找。 */

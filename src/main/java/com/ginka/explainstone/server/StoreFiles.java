@@ -79,7 +79,24 @@ public final class StoreFiles {
     private static final java.util.concurrent.atomic.AtomicLong INCOMING =
         new java.util.concurrent.atomic.AtomicLong();
 
+    /**
+     * 名册版本：凡 `store/` 里实体文件被新增 / 替换 / 改名 / 移走就 +1。
+     * 周期扫描带上提交时的版本，应用时对不上就不拿旧名字集合做实体审计（否则会误下架刚收进来的歌）。
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger ROSTER =
+        new java.util.concurrent.atomic.AtomicInteger();
+
     private StoreFiles() {
+    }
+
+    /** 当前名册版本（后台扫描提交时记下，应用时比对）。 */
+    static int rosterVersion() {
+        return ROSTER.get();
+    }
+
+    /** 记一次 `store/` 名册变化（任何实体写入 / 改名 / 移走之后调用）。 */
+    static void noteRosterChanged() {
+        ROSTER.incrementAndGet();
     }
 
     /**
@@ -124,6 +141,7 @@ public final class StoreFiles {
                 } catch (AtomicMoveNotSupportedException e) {
                     Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
+                noteRosterChanged();
             } catch (IOException e) {
                 tmp.delete();
                 throw e;
@@ -183,6 +201,7 @@ public final class StoreFiles {
         }
         try {
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            noteRosterChanged();
             return;
         } catch (AtomicMoveNotSupportedException e) {
             // 跨卷 / 部分网络盘：退回普通改名（此时已经不是原子语义，但目标不存在，够用）
@@ -197,6 +216,7 @@ public final class StoreFiles {
         }
         try {
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            noteRosterChanged();
         } catch (IOException e) {
             // 这条退路连"目标已就位"的兜底都没有：失败就是失败，但临时文件不能留下——
             // 它不以 `.ogg` 结尾，扫描看不见，只会白占一份几十兆的空间
@@ -229,6 +249,7 @@ public final class StoreFiles {
             return null;
         }
         if (file.renameTo(target)) {
+            noteRosterChanged();
             Log.info("catalog adopt renamed file=" + file.getName() + " -> " + wanted);
             return target;
         }
@@ -248,6 +269,7 @@ public final class StoreFiles {
                 + " -> " + wanted);
             return null;
         }
+        noteRosterChanged();
         Log.info("catalog adopt renamed file=" + file.getName() + " -> " + wanted);
         return target;
     }
@@ -339,6 +361,7 @@ public final class StoreFiles {
             }
         }
         if (moved > 0) {
+            noteRosterChanged();
             // 一次可能挪进几十 MB，当场收口，别等 5 分钟那一拍
             DropStore.enforceRejectLimit();
         }

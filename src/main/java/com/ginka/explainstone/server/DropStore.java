@@ -9,12 +9,17 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
 
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.logic.DropCapacity;
 import com.ginka.explainstone.logic.DropFormats;
 import com.ginka.explainstone.media.CatalogScan;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * 投放口（{@code config/explainstone/music/}）的容量：**统计、淘汰、拒收不合格文件、清空**。
@@ -64,6 +69,53 @@ public final class DropStore {
 
     /** 距上次检查过了几次重扫（{@link #maybeEnforceRejectLimit()} 自己数）。 */
     private static int rejectAuditCount;
+
+    /** 后台清空的线程（B5：/es clear 不在 tick 线程删目录）。 */
+    private static final ExecutorService PURGE_EXECUTOR = Threads.singleLow("explainstone-purge");
+
+    /** 后台清空的结果（后台放、主线程取，见 {@link #applyPurgeResults()}）。 */
+    private static final Queue<PurgeDone> PURGE_DONE = new ConcurrentLinkedQueue<PurgeDone>();
+
+    /** 清空代次：{@link #reset()} 递增，旧世界的在途结果丢弃。 */
+    private static int purgeEpoch;
+
+    /**
+     * 后台任务的调度口子（单测注入）：把 `ExecutorService.execute` 换成测试自己的队列 / 同步执行，
+     * 配合 {@link #applyPurgeResults()} 把「提交 → 后台删除 → 主线程回调」拆成确定的几步。
+     * 默认 `null` = 照常交给后台线程池。
+     */
+    interface TaskQueue {
+        void execute(ExecutorService fallback, Runnable task);
+    }
+
+    private static volatile TaskQueue taskQueue;
+
+    /** 单测注入调度口子（传 `null` 恢复真实线程池）。 */
+    static void setTaskQueueForTest(TaskQueue queue) {
+        taskQueue = queue;
+    }
+
+    private static void dispatch(ExecutorService executor, Runnable task) {
+        TaskQueue queue = taskQueue;
+        if (queue != null) {
+            queue.execute(executor, task);
+        } else {
+            executor.execute(task);
+        }
+    }
+
+    /** 一次后台清空的结果（后台线程放，主线程取）。 */
+    private static final class PurgeDone {
+        final int epoch;
+        final Consumer<PurgeResult> callback;
+        final PurgeResult result;
+
+        PurgeDone(int epoch, Consumer<PurgeResult> callback, PurgeResult result) {
+            this.epoch = epoch;
+            this.callback = callback;
+            this.result = result;
+        }
+    }
 
     /**
      * "投放口超限但一个都淘汰不了"那行 WARN 的上次内容与时刻。
@@ -254,6 +306,8 @@ public final class DropStore {
 
     /** 服务端关停：把节拍与 WARN 去重状态归零（下一个世界从头数，行为固定）。 */
     public static void reset() {
+        purgeEpoch++;
+        PURGE_DONE.clear();
         rejectAuditCount = 0;
         lastNoEvictableKey = null;
         lastNoEvictableAtMs = 0L;
@@ -429,7 +483,7 @@ public final class DropStore {
      * <p>调用方负责持有 {@code CatalogStore} 的类锁（登记时间 `addedAtOfName` 与索引是同一份状态）；
      * 删除本身仍在这里做，且只在真的超限时发生。
      */
-    public static Eviction enforceLimit(List<CatalogScan.FileInfo> files, long limit) {
+    public static synchronized Eviction enforceLimit(List<CatalogScan.FileInfo> files, long limit) {
         if (files == null) {
             return Eviction.NONE;
         }
@@ -537,6 +591,18 @@ public final class DropStore {
      * @return 两处各删掉多少；删不掉的各自留一行 WARN——"清空了"与"删了一半"必须能从返回值和日志里分开
      */
     public static synchronized PurgeResult purge() {
+        PurgeResult result = purgeBody();
+        if (result.files > 0 || result.rejectFiles > 0) {
+            invalidateUsageCache();
+        }
+        return result;
+    }
+
+    /**
+     * 清空本体（不加类锁、不动占用缓存）：列两处目录并删文件，供同步 {@link #purge()}
+     * 与后台 {@link #purgeAsync(Consumer)} 共用。
+     */
+    private static PurgeResult purgeBody() {
         int files = 0;
         long bytes = 0L;
         int sawFiles = 0;
@@ -576,13 +642,74 @@ public final class DropStore {
             }
         }
         if (files > 0 || rejectFiles > 0) {
-            invalidateUsageCache();
             // 字段名 ASCII：latest.log 是平台编码，中文 grep 不到
             Log.info("purge done drop-files=" + files + " drop-bytes=" + bytes
                 + " reject-files=" + rejectFiles + " reject-bytes=" + rejectBytes
                 + " (store/ untouched)");
         }
         return new PurgeResult(files, bytes, rejectFiles, rejectBytes, sawFiles, sawRejectFiles);
+    }
+
+    /**
+     * 异步清空（B5）：`/es clear` 不再在 tick 线程删目录。删除在后台 `explainstone-purge`
+     * 执行，结果由主线程 {@link #applyPurgeResults()} 作废占用缓存并回调。
+     */
+    public static void purgeAsync(final Consumer<PurgeResult> callback) {
+        if (callback == null) {
+            return;
+        }
+        final int epoch;
+        synchronized (DropStore.class) {
+            epoch = purgeEpoch;
+        }
+        try {
+            dispatch(PURGE_EXECUTOR, new Runnable() {
+                @Override
+                public void run() {
+                    if (epoch != purgeEpoch) {
+                        return;
+                    }
+                    PurgeResult result;
+                    try {
+                        result = purgeBody();
+                    } catch (Throwable t) {
+                        Log.warn("drop purge failed", t);
+                        // 失败回话要落到 purge_failed，而不是"本来就是空的"
+                        result = new PurgeResult(0, 0L, 0, 0L, 1, 0);
+                    }
+                    PURGE_DONE.add(new PurgeDone(epoch, callback, result));
+                }
+            });
+        } catch (RuntimeException e) {
+            Log.warn("drop purge schedule failed", e);
+            callback.accept(new PurgeResult(0, 0L, 0, 0L, 1, 0));
+        }
+    }
+
+    /** 主线程每 tick 取回后台清空结果（{@link CatalogTicker} 调）：作废占用缓存并按序回调。 */
+    static void applyPurgeResults() {
+        java.util.List<PurgeDone> applied = new ArrayList<PurgeDone>();
+        boolean changed = false;
+        PurgeDone done;
+        while ((done = PURGE_DONE.poll()) != null) {
+            if (done.epoch != purgeEpoch) {
+                continue;
+            }
+            applied.add(done);
+            if (done.result.files > 0 || done.result.rejectFiles > 0) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            invalidateUsageCache();
+        }
+        for (PurgeDone item : applied) {
+            try {
+                item.callback.accept(item.result);
+            } catch (RuntimeException e) {
+                Log.warn("drop purge callback failed", e);
+            }
+        }
     }
 
     /**

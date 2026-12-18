@@ -53,11 +53,7 @@ public class OggCodecTest {
     }
 
     private static byte[] vorbisId() {
-        byte[] head = new byte[16];
-        head[0] = 1;  // 标识头类型
-        byte[] magic = "vorbis".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-        System.arraycopy(magic, 0, head, 1, magic.length);
-        return head;
+        return TestOggPages.vorbisHead();
     }
 
     @Test
@@ -67,7 +63,7 @@ public class OggCodecTest {
 
     @Test
     public void vorbisIdIsVorbis() {
-        assertEquals(Codec.VORBIS, OggCodec.detect(page(vorbisId()), 27 + 1 + 16));
+        assertEquals(Codec.VORBIS, OggCodec.detect(page(vorbisId()), 27 + 1 + 30));
     }
 
     @Test
@@ -95,6 +91,7 @@ public class OggCodecTest {
     public void wrongPageVersionIsUnknown() {
         byte[] bytes = page(opusHead());
         bytes[4] = 1;  // RFC 3533 只定义了 0
+        TestOggPages.seal(bytes); // 改字节后重封 CRC：确认是被版本校验拦下而不是先被 CRC 拦下
         assertEquals(Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
     }
 
@@ -119,13 +116,24 @@ public class OggCodecTest {
     public void continuedFirstPageIsUnknown() {
         byte[] bytes = page(opusHead());
         bytes[5] = 0x01;  // header type 的 continued 位
+        TestOggPages.seal(bytes); // 改字节后重封 CRC：确认走到 continued 分支
         assertEquals(Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
     }
 
     @Test
     public void packetSpanningPagesIsUnknown() {
-        byte[] bytes = page(opusHead());
-        bytes[27] = (byte) 255;  // 段表说"这个包还有续页"
+        // 完整的一页：一个 255 字节的段（lacing=255 表示包延续到下一页），页体也按 255 字节补齐
+        byte[] bytes = new byte[27 + 1 + 255];
+        bytes[0] = 'O';
+        bytes[1] = 'g';
+        bytes[2] = 'g';
+        bytes[3] = 'S';
+        bytes[5] = 0x02;
+        bytes[26] = 1;
+        bytes[27] = (byte) 255;
+        byte[] head = opusHead();
+        System.arraycopy(head, 0, bytes, 28, head.length);
+        TestOggPages.seal(bytes);
         assertEquals(Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
     }
 
@@ -152,6 +160,52 @@ public class OggCodecTest {
             assertEquals("截断到 " + len + " 字节不应认成 Opus",
                 Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
         }
+    }
+
+    /** 7–29 字节的截断 Vorbis 头（与 Opus 同口径）：完整 30 字节之前一律不认。 */
+    @Test
+    public void truncatedVorbisHeadIsUnknown() {
+        byte[] full = vorbisId();
+        for (int len = 7; len < full.length; len++) {
+            byte[] packet = new byte[len];
+            System.arraycopy(full, 0, packet, 0, len);
+            byte[] bytes = page(packet);
+            assertEquals("截断到 " + len + " 字节不应认成 Vorbis",
+                Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
+        }
+    }
+
+    /** 字段不合法的 Vorbis 标识头（版本 / 声道 / 采样率 / 块大小 / framing）不认成可播。 */
+    @Test
+    public void invalidVorbisHeadFieldsAreUnknown() {
+        byte[] version = vorbisId();
+        version[7] = 1;
+        assertUnknown(version, "版本不是 0");
+
+        byte[] channels = vorbisId();
+        channels[11] = 0;
+        assertUnknown(channels, "声道数为 0");
+
+        byte[] rate = vorbisId();
+        rate[12] = 0;
+        rate[13] = 0;
+        rate[14] = 0;
+        rate[15] = 0;
+        assertUnknown(rate, "采样率为 0");
+
+        byte[] blocksize = vorbisId();
+        blocksize[28] = (byte) 0x17; // blocksize_0=7 > blocksize_1=1
+        assertUnknown(blocksize, "块大小指数不成立");
+
+        byte[] framing = vorbisId();
+        framing[29] = 0;
+        assertUnknown(framing, "缺少 framing 位");
+    }
+
+    private static void assertUnknown(byte[] packet, String why) {
+        byte[] bytes = page(packet);
+        assertEquals("不合法的 Vorbis 头应判 UNKNOWN：" + why,
+            Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
     }
 
     /** 页 CRC 不对（与解码端 jogg 同口径）：探针不能把它认成可播。 */

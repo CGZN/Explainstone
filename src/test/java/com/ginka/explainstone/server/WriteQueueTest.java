@@ -517,6 +517,80 @@ public class WriteQueueTest {
         assertTrue(WriteQueue.isIdle());
     }
 
+    /**
+     * 流式编码抛出的 {@link IOException}（盘满等）是 **IO 失败**，不是内容坏：
+     * 要走 -1L 的重试路径、保住槽里的快照；不能包成 EncodeFailure 后两次就丢掉快照。
+     */
+    @Test
+    public void encodeIoFailureIsRetriedAndKeepsSnapshot() throws Exception {
+        clear(WriteQueue.Kind.INDEX);
+        final AtomicInteger attempts = new AtomicInteger();
+        WriteQueue.compact(WriteQueue.Kind.INDEX, new WriteQueue.Snapshot() {
+            @Override
+            public byte[] encode() {
+                return bytes("{\"base\":0}\n");
+            }
+
+            @Override
+            public void encodeTo(OutputStream out) throws IOException {
+                if (attempts.incrementAndGet() <= 2) {
+                    throw new IOException("disk full");
+                }
+                out.write(bytes("{\"base\":0}\n"));
+            }
+        }, true);
+        WriteQueue.flushAndWait(5000L);
+        assertEquals("{\"base\":0}\n", read(WriteQueue.Kind.INDEX));
+        assertTrue("前两次 IO 失败之后应当还能重试成功（实际编码 " + attempts.get() + " 次）",
+            attempts.get() >= 3);
+    }
+
+    /**
+     * 代次判定与提交改名在同一个临界区：换世界落在编码结束之后时，旧世界的临时文件必须被丢弃、
+     * 不能改名覆盖目标文件，临时文件也不留在盘上。
+     */
+    @Test
+    public void resetEpochAfterEncodeNeverCommitsTempFile() throws Exception {
+        clear(WriteQueue.Kind.HISTORY);
+        final CountDownLatch encoded = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        WriteQueue.compact(WriteQueue.Kind.HISTORY, new WriteQueue.Snapshot() {
+            @Override
+            public byte[] encode() {
+                return bytes("stale-snapshot\n");
+            }
+
+            @Override
+            public void encodeTo(OutputStream out) throws IOException {
+                encoded.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                out.write(bytes("stale-snapshot\n"));
+            }
+        }, true);
+        assertTrue("写线程应当开始编码旧快照", encoded.await(5, TimeUnit.SECONDS));
+
+        Field lockField = WriteQueue.class.getDeclaredField("LOCK");
+        lockField.setAccessible(true);
+        Object lock = lockField.get(null);
+        synchronized (lock) {
+            // 持锁推进代次（可重入）：写线程编码完也只能等这把锁，拿不到机会把旧快照改名过去
+            WriteQueue.resetEpoch();
+            release.countDown();
+        }
+        WriteQueue.append(WriteQueue.Kind.HISTORY, bytes("new-world\n"), true);
+        WriteQueue.flushAndWait(5000L);
+
+        assertEquals("旧快照不能覆盖新世界的文件", "new-world\n",
+            read(WriteQueue.Kind.HISTORY));
+        assertFalse("旧世界的临时文件必须清掉",
+            new File(WriteQueue.file(WriteQueue.Kind.HISTORY).getPath() + ".tmp").isFile());
+        assertTrue(WriteQueue.isIdle());
+    }
+
     /** 写线程的引用（测试要"打断它"）。 */
     private static Thread workerThread() throws Exception {
         Field field = WriteQueue.class.getDeclaredField("worker");

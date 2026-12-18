@@ -10,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * {@link TrackAnalyzer} 的实现：后台单线程解码，结果回主线程落表。
@@ -57,14 +58,7 @@ public final class DecodeAnalyzer implements TrackAnalyzer {
      */
     private final Map<String, Integer> keyGeneration = new ConcurrentHashMap<String, Integer>();
 
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(new ThreadFactory() {
-        @Override
-        public Thread newThread(Runnable task) {
-            Thread thread = new Thread(task, "explainstone-decode");
-            thread.setDaemon(true);
-            return thread;
-        }
-    });
+    private final ExecutorService worker = Threads.single("explainstone-decode");
 
     public DecodeAnalyzer(AudioBackend backend, Executor mainThread, FailureListener listener) {
         this.backend = backend;

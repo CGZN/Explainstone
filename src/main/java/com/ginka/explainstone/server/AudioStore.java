@@ -160,11 +160,9 @@ public final class AudioStore {
 
     /** 一个打开的分片读句柄（按路径缓存；一次 tick 结束时全部关掉）。 */
     private static final class Handle {
-        final File file;
         final RandomAccessFile raf;
 
-        Handle(File file, RandomAccessFile raf) {
-            this.file = file;
+        Handle(RandomAccessFile raf) {
             this.raf = raf;
         }
 
@@ -236,7 +234,7 @@ public final class AudioStore {
                 eldest.close();
             }
         }
-        Handle created = new Handle(file, new RandomAccessFile(file, "r"));
+        Handle created = new Handle(new RandomAccessFile(file, "r"));
         HANDLES.put(key, created);
         return created;
     }
@@ -265,7 +263,7 @@ public final class AudioStore {
         if (cached != null) {
             return cached == MISSING ? null : cached;
         }
-        CatalogStore.ensureScanned();
+        CatalogStore.requestEnsureScannedAsync();
         if (!CatalogStore.containsId(id)) {
             RESOLVED.put(id, MISSING);
             return null;

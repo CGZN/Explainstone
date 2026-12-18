@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import com.ginka.explainstone.logic.LocalFile;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.OggCodec;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * 本机 {@code music/}（以及并排的 {@code rejected/}）的**后台目录索引**。
@@ -54,15 +55,7 @@ public final class LocalMusicIndex {
     private static volatile File rejectDir;
 
 
-    private static final ExecutorService SCANNER =
-        Executors.newSingleThreadExecutor(new ThreadFactory() {
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "explainstone-local-index");
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
+    private static final ExecutorService SCANNER = Threads.single("explainstone-local-index");
     private static final AtomicBoolean QUEUED = new AtomicBoolean(false);
     private static long lastRequestMs;
 
@@ -113,7 +106,7 @@ public final class LocalMusicIndex {
         if (!QUEUED.compareAndSet(false, true)) {
             return;
         }
-        SCANNER.execute(new Runnable() {
+        ClientThreads.execute(SCANNER, new Runnable() {
             @Override
             public void run() {
                 try {

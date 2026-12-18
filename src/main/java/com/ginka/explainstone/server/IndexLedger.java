@@ -245,14 +245,25 @@ final class IndexLedger {
 
         final boolean historyOk;
 
+        /** 索引里缺 codec 字段、待后台探测文件头的曲目 id（读盘阶段不再同步读 8KB 头）。 */
+        final java.util.List<TrackId> pendingCodecs;
+
         LoadResult(int outcome, int entities, boolean indexOk, boolean indexFresh,
                    boolean deletedOk, boolean historyOk) {
+            this(outcome, entities, indexOk, indexFresh, deletedOk, historyOk,
+                java.util.Collections.<TrackId>emptyList());
+        }
+
+        LoadResult(int outcome, int entities, boolean indexOk, boolean indexFresh,
+                   boolean deletedOk, boolean historyOk, java.util.List<TrackId> pendingCodecs) {
             this.outcome = outcome;
             this.entities = entities;
             this.indexOk = indexOk;
             this.indexFresh = indexFresh;
             this.deletedOk = deletedOk;
             this.historyOk = historyOk;
+            this.pendingCodecs = pendingCodecs == null
+                ? java.util.Collections.<TrackId>emptyList() : pendingCodecs;
         }
     }
 
@@ -323,10 +334,9 @@ final class IndexLedger {
                 + index.tailDropped + " file=" + CatalogIndex.file().getAbsolutePath());
         }
         if (index.codecBackfilled > 0) {
-            // 索引里没有 codec 字段，上面已经按文件头补对：回写一次，
-            // 免得每次启动都为这些曲目重读一遍页头。**不涨版本号**——内容没变，只是补了元数据
-            compact(true);
-            Log.info("catalog codec backfill rows=" + index.codecBackfilled);
+            // 索引里没有 codec 字段：读盘阶段不再同步读文件头（B5），由后台探测后在主线程回填；
+            // 探测出 Opus 时由 CatalogStore 改正编码并记脏回写（不在这里整份压缩）
+            Log.info("catalog codec backfill deferred rows=" + index.codecBackfilled);
         }
         // **迁移必须在这里、而且必须是压缩**：读到的是 4.2.6 的整份 JSON，ndjson 里一个字节都没有。
         // 这时候要是走追加，得到的是"只有增量、没有基础数据"的文件，下次启动一读就是空列表。
@@ -368,6 +378,6 @@ final class IndexLedger {
         // 版本号基线在这里对齐：之后只有真的变了才写 `v` 行
         alignTo();
         return new LoadResult(LoadResult.OK, 0,
-            index.ok, index.fresh, deletedLoad.ok, historyLoad.ok);
+            index.ok, index.fresh, deletedLoad.ok, historyLoad.ok, index.codecPending);
     }
 }

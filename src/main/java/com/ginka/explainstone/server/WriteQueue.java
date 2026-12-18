@@ -54,7 +54,7 @@ public final class WriteQueue {
      * 一份**全量**内容（压缩用）。
      *
      * <p>实现类**必须**在主线程构造时把数据复制走（构造后不再引用任何可变容器），
-     * {@link #encode()} 会被后台线程调用，而且可能被调用不止一次（重试）。
+     * {@link #encodeTo(OutputStream)}（默认实现调 {@link #encode()}）在写线程上调用，而且可能被调用不止一次（重试）。
      */
     public interface Snapshot {
         /** 序列化成要原样写进文件的字节。在写线程上调用。 */
@@ -939,10 +939,10 @@ public final class WriteQueue {
         long startedAt = System.currentTimeMillis();
         long written;
         if (task.compact) {
-            // **边编码边写临时文件**：旧实现先把快照整份 encode 成 byte[]，有后续追加行时再拼一份
-            // payload，压缩历史这种大快照时堆里同时压着 2–3 倍；现在只保留流式输出与那一行追加。
+            // **边编码边写临时文件**：先把快照整份 encode 成 byte[]、再拼追加行，压缩历史这种大快照
+            // 时堆里会同时压着 2–3 倍；这里只保留流式输出与那一行追加。
             try {
-                written = Ndjson.replace(target, new Ndjson.Writer() {
+                final File tmp = Ndjson.writeTemp(target, new Ndjson.Writer() {
                     @Override
                     public void writeTo(OutputStream out) throws IOException {
                         checkEpoch(task.epoch);
@@ -950,35 +950,40 @@ public final class WriteQueue {
                             task.snapshot.encodeTo(out);
                         } catch (EncodeFailure e) {
                             throw e;
+                        } catch (IOException e) {
+                            // 编码过程中的 IO 失败（盘满等）要与内容问题分开：重试可能成功，增量行也不该丢
+                            throw e;
                         } catch (RuntimeException e) {
                             throw new EncodeFailure(e);
                         } catch (Throwable t) {
                             throw new EncodeFailure(t);
                         }
-                        // 编码完、提交改名之前再看一次代次：换世界后旧快照不能盖住新索引
-                        checkEpoch(task.epoch);
                         if (task.lines.length > 0) {
                             out.write(task.lines);
                         }
                     }
                 });
+                // 代次判定与提交改名放在同一个临界区：换世界不能落在两者之间盖掉新世界的文件
+                synchronized (LOCK) {
+                    if (!isCurrent(task.epoch)) {
+                        tmp.delete();
+                        return ABANDONED;
+                    }
+                    written = Ndjson.commitTemp(tmp, target);
+                    BASE[slot] = written;
+                }
             } catch (Abandoned e) {
-                // 编码期间换了世界：Ndjson 已经把临时文件删掉，旧快照绝不能覆盖新存档
+                // 编码期间换了世界：临时文件已经删掉，旧快照绝不能覆盖新存档
                 return ABANDONED;
             } catch (EncodeFailure e) {
                 // 编码失败是内容本身的问题，重试一万次也是同一份坏数据。但**增量行是好的**：
                 // 返回失败走失败路径，`prepend` 会把它们放回累积器，下一次照样能写出去。
-                // （返回 0 会被当成成功：那批增量就跟着被清掉的统计一起没了。）
+                // （返回 0 会被当成成功：那批增量就跟着清掉的统计一起没了。）
                 Log.error("write encode failed file=" + task.kind.fileName, e.getCause());
                 return ENCODE_FAILED;
             } catch (IOException e) {
                 Log.error("write failed file=" + task.kind.fileName, e);
                 return -1L;
-            }
-            synchronized (LOCK) {
-                if (isCurrent(task.epoch)) {
-                    BASE[slot] = written;
-                }
             }
         } else {
             // **写之前先比大小**：比已知基线小，说明盘上这份已经不是我们写的那份

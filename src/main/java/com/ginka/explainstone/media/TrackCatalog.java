@@ -131,6 +131,21 @@ public final class TrackCatalog {
         return true;
     }
 
+    /** 更新编码（旧索引缺 codec 字段，后台探测文件头成功后在主线程回填）。曲目不存在时返回 false。 */
+    public boolean updateCodec(TrackId id, Codec codec) {
+        TrackEntry existing = byId.get(id);
+        if (existing == null) {
+            return false;
+        }
+        TrackEntry updated = existing.withCodec(codec);
+        if (updated.codec() == existing.codec()) {
+            return true;
+        }
+        byId.put(id, updated);
+        version++;
+        return true;
+    }
+
     /** 删除一条；名字别名一起删。返回是否真的删掉了。 */
     public boolean remove(TrackId id) {
         TrackEntry removed = byId.remove(id);

@@ -633,7 +633,7 @@ public class PacketSpeakerAction implements IMessage {
      * <p>**专用服一律不做**：那是别人的机器，重扫会读目录、审计会挪文件 / 下架条目，属于管理动作
      * （客户端也不发，见 {@code ClientRefresh}）。收到就静默丢弃，不算异常。
      */
-    private static void rescanServer(EntityPlayerMP player) {
+    private static void rescanServer(final EntityPlayerMP player) {
         MinecraftServer server = player.getServer();
         if (server == null || server.isDedicatedServer()) {
             Log.debug("rescan ignored on dedicated server player=" + player.getName());
@@ -649,25 +649,30 @@ public class PacketSpeakerAction implements IMessage {
             Log.debug("rescan throttled player=" + player.getName());
             return;
         }
-        CatalogStore.RescanResult result = CatalogStore.rescanNow();
-        if (!result.ok) {
-            // 目录不可信时 rescanNow 一个字节都不动（它开头那段），照实说一句
-            player.sendMessage(new TextComponentTranslation(
-                "msg.explainstone.rescan.blocked"));
-            return;
-        }
-        if (result.missing == 0 && result.restored == 0 && result.dropped == 0) {
-            player.sendMessage(new TextComponentTranslation(
-                "msg.explainstone.rescan.done", String.valueOf(result.files)));
-            return;
-        }
-        player.sendMessage(new TextComponentTranslation(
-            "msg.explainstone.rescan.fixed",
-            String.valueOf(result.files),
-            String.valueOf(result.missing),
-            String.valueOf(result.restored),
-            String.valueOf(result.dropped),
-            String.valueOf(result.deferred)));
+        // 重 IO 交给后台扫描，回话在主线程回调里发（B5）
+        CatalogStore.rescanAsync(new java.util.function.Consumer<CatalogStore.RescanResult>() {
+            @Override
+            public void accept(CatalogStore.RescanResult result) {
+                if (!result.ok) {
+                    // 目录不可信时重扫一个字节都不动，照实说一句
+                    player.sendMessage(new TextComponentTranslation(
+                        "msg.explainstone.rescan.blocked"));
+                    return;
+                }
+                if (result.missing == 0 && result.restored == 0 && result.dropped == 0) {
+                    player.sendMessage(new TextComponentTranslation(
+                        "msg.explainstone.rescan.done", String.valueOf(result.files)));
+                    return;
+                }
+                player.sendMessage(new TextComponentTranslation(
+                    "msg.explainstone.rescan.fixed",
+                    String.valueOf(result.files),
+                    String.valueOf(result.missing),
+                    String.valueOf(result.restored),
+                    String.valueOf(result.dropped),
+                    String.valueOf(result.deferred)));
+            }
+        });
     }
 
     /**
@@ -710,8 +715,9 @@ public class PacketSpeakerAction implements IMessage {
             @Override
             public void accept(CatalogStore.CacheAdoptResult result) {
                 if (!result.ok) {
-                    player.sendMessage(new TextComponentTranslation(
-                        "msg.explainstone.adoptcache.blocked"));
+                    player.sendMessage(new TextComponentTranslation(result.busy
+                        ? "msg.explainstone.adoptcache.busy"
+                        : "msg.explainstone.adoptcache.blocked"));
                     return;
                 }
                 if (result.scanned == 0) {

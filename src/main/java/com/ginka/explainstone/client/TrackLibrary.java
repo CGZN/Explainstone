@@ -17,6 +17,7 @@ import com.ginka.explainstone.logic.LibraryFiles;
 import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
+import com.ginka.explainstone.util.Threads;
 
 /**
  * 客户端可见的曲目列表，以及"这一首在本机哪儿"。
@@ -61,9 +62,9 @@ public final class TrackLibrary {
     private static volatile long resolution;
 
     /** 目录扫描线程：{@code listFiles()} 在机械盘 / 网络盘上同样会卡，不能放主线程。 */
-    private static final ExecutorService SCANNER = Executors.newSingleThreadExecutor(daemon("explainstone-scan"));
+    private static final ExecutorService SCANNER = Threads.single("explainstone-scan");
     /** 文件存在性检查线程：与扫描分开，免得一次大目录扫描把行状态拖住。 */
-    private static final ExecutorService STATTER = Executors.newSingleThreadExecutor(daemon("explainstone-stat"));
+    private static final ExecutorService STATTER = Threads.single("explainstone-stat");
     private static final AtomicBoolean SCAN_QUEUED = new AtomicBoolean(false);
 
     /** 名字 → "能不能播"（含检查时刻）；只由后台线程写，主线程读。 */
@@ -73,17 +74,6 @@ public final class TrackLibrary {
         new ConcurrentHashMap<String, Boolean>());
 
     private TrackLibrary() {
-    }
-
-    private static ThreadFactory daemon(final String name) {
-        return new ThreadFactory() {
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, name);
-                thread.setDaemon(true);
-                return thread;
-            }
-        };
     }
 
     public static void setMusicDir(File dir) {
@@ -176,7 +166,7 @@ public final class TrackLibrary {
         if (name == null || !PENDING.add(name)) {
             return;
         }
-        STATTER.execute(new Runnable() {
+        ClientThreads.execute(STATTER, new Runnable() {
             @Override
             public void run() {
                 try {
@@ -226,7 +216,7 @@ public final class TrackLibrary {
         if (!SCAN_QUEUED.compareAndSet(false, true)) {
             return;
         }
-        SCANNER.execute(new Runnable() {
+        ClientThreads.execute(SCANNER, new Runnable() {
             @Override
             public void run() {
                 try {
@@ -253,7 +243,7 @@ public final class TrackLibrary {
         if (!SCAN_QUEUED.compareAndSet(false, true)) {
             return;
         }
-        SCANNER.execute(new Runnable() {
+        ClientThreads.execute(SCANNER, new Runnable() {
             @Override
             public void run() {
                 try {

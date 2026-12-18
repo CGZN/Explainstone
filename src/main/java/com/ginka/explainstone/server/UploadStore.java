@@ -34,6 +34,7 @@ import com.ginka.explainstone.net.PacketUploadQuery;
 import com.ginka.explainstone.net.PacketUploadReply;
 
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.server.MinecraftServer;
@@ -108,18 +109,7 @@ public final class UploadStore {
     private static final Map<UUID, Long> NO_SESSION_WARNED = new HashMap<UUID, Long>();
 
     /** 收尾后台线程（单线程 daemon、低一档）：只做校验 / 移动 / 读页头解析。 */
-    private static final ExecutorService FINALIZER = Executors.newSingleThreadExecutor(
-        new ThreadFactory() {
-            private int index;
-
-            @Override
-            public synchronized Thread newThread(Runnable task) {
-                Thread thread = new Thread(task, "explainstone-upload-" + (++index));
-                thread.setDaemon(true);
-                thread.setPriority(Thread.NORM_PRIORITY - 1);
-                return thread;
-            }
-        });
+    private static final ExecutorService FINALIZER = Threads.singleLow("explainstone-upload");
 
     /** 后台收尾完成、等主线程登记与回执的结果队列（见 {@link #applyFinalized()}）。 */
     private static final Queue<Finalized> FINISHED = new ConcurrentLinkedQueue<Finalized>();
@@ -129,6 +119,25 @@ public final class UploadStore {
 
     /** 已交给后台收尾、还没在主线程登记的在途字节（计入全局上限，防并发超卖）。 */
     private static long finalizingBytes;
+
+    /** 主线程按 UUID 找在线玩家（回执收件人）；单测可注入空实现，避免依赖 Forge 运行态。 */
+    interface PlayerFinder {
+        EntityPlayerMP find(UUID uuid);
+    }
+
+    private static final PlayerFinder DEFAULT_PLAYER_FINDER = new PlayerFinder() {
+        @Override
+        public EntityPlayerMP find(UUID uuid) {
+            return findPlayer(uuid);
+        }
+    };
+
+    private static volatile PlayerFinder playerFinder = DEFAULT_PLAYER_FINDER;
+
+    /** 单测注入玩家查找口子（传 {@code null} 恢复真实实现）。 */
+    static void setPlayerFinderForTest(PlayerFinder finder) {
+        playerFinder = finder == null ? DEFAULT_PLAYER_FINDER : finder;
+    }
 
     static final int FINALIZE_OK = 0;
     static final int FINALIZE_NOT_OGG = 1;
@@ -219,10 +228,18 @@ public final class UploadStore {
                     part.delete();
                     throw e;
                 }
+                StoreFiles.noteRosterChanged();
                 // 落地之后再量一次：盘满 / 配额 / 网络盘截断都可能让"移动成功但只有半截"
                 if (target.length() != totalBytes) {
+                    long actual = target.length();
+                    // 半截实体留在 store/ 里会被后续流程当成完整曲目：先删掉再报错，
+                    // 并记下删没删掉（删不掉时盘上仍有同名残体，排障要看这一行）
+                    boolean deleted = target.delete();
+                    Log.warn("upload finalize truncated name=" + target.getName()
+                        + " actual=" + actual + "/" + totalBytes
+                        + " target=" + (deleted ? "deleted" : "delete_failed!"));
                     throw new IOException("entity truncated after move: "
-                        + target.length() + "/" + totalBytes);
+                        + actual + "/" + totalBytes);
                 }
             }
             Codec codec = OggCodec.detect(target);
@@ -395,7 +412,7 @@ public final class UploadStore {
             return;
         }
 
-        CatalogStore.ensureScanned();
+        CatalogStore.requestEnsureScannedAsync();
         // 已经有这份内容：不重复收。名字不同也**不改名**（别人可能正引用着旧名字）
         TrackEntry existing = CatalogStore.entryOf(id);
         if (existing != null) {
@@ -627,7 +644,7 @@ public final class UploadStore {
                 continue;
             }
             finalizingBytes = Math.max(0L, finalizingBytes - job.totalBytes);
-            EntityPlayerMP player = findPlayer(job.playerUuid);
+            EntityPlayerMP player = playerFinder.find(job.playerUuid);
             FileResult result = done.result;
             if (result.outcome == FINALIZE_NOT_OGG) {
                 send(player, new PacketUploadReply(PacketUploadReply.NOT_OGG, job.name), job.token);

@@ -72,9 +72,9 @@ final class ChunkProducer {
         worker.interrupt();
         queue.clear();
         // **不在这里等解码线程退出**：调用方（{@code OpenAlTrack.close}）在客户端主线程，
-        // 原来 join(200ms) 会把换歌 / 关界面 / 失去 AL context 直接卡成一次明显掉帧。
-        // 现在 interrupt 后立即返回：解码线程最多再解完手上这一块（几毫秒）就会在循环条件处退出，
-        // 并在 finally 里调用 pcm.close()。重复 close 无害，标志位与 interrupt 都是幂等的。
+        // join 会把换歌 / 关界面 / 失去 AL context 卡成一次明显掉帧。interrupt 后立即返回：
+        // 解码线程最多再解完手上这一块（几毫秒）就会在循环条件处退出，并在 finally 里调用
+        // pcm.close()。重复 close 无害，标志位与 interrupt 都是幂等的。
     }
 
     private void decodeLoop(long startMs) {
