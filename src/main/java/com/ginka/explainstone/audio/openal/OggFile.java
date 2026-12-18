@@ -8,6 +8,8 @@ import com.ginka.explainstone.audio.AudioException;
 import com.ginka.explainstone.audio.PcmSource;
 import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.media.Codec;
+import com.ginka.explainstone.media.OggDuration;
+import com.ginka.explainstone.media.OpusHeadInfo;
 import com.jcraft.jogg.Packet;
 import com.jcraft.jogg.Page;
 import com.jcraft.jogg.StreamState;
@@ -21,6 +23,10 @@ import com.jcraft.jogg.SyncState;
  *
  * <p><b>只做容器与分派，不做解码</b>：这样加一种编码只是多一个 {@link PcmSource} 实现，
  * 播放与"量时长"两条路都不用改。
+ *
+ * <p><b>线程</b>：{@link #open} 会整文件读盘、解容器并在 Opus 时扫一次末页 granule；播放路径
+ * 把它放在后台（{@code AsyncAudioBackend#prepareTrack}），只在主线程用
+ * {@link #newStream()} 建解码器，不在主线程重读文件或重扫 granule。
  */
 public final class OggFile {
 
@@ -31,12 +37,18 @@ public final class OggFile {
     private final Codec codec;
     private final int channels;
     private final int sampleRate;
+    /**
+     * Opus 的末页 granule（打开时算一次，之后每次开流复用）；非 Opus / 读不出为 {@code -1}。
+     * 原来每开一路 Opus 解码流都整文件扫一遍 granule——打开探针一次、起播再一次。
+     */
+    private final long opusGranule;
 
-    private OggFile(byte[] bytes, Codec codec, int channels, int sampleRate) {
+    private OggFile(byte[] bytes, Codec codec, int channels, int sampleRate, long opusGranule) {
         this.bytes = bytes;
         this.codec = codec;
         this.channels = channels;
         this.sampleRate = sampleRate;
+        this.opusGranule = opusGranule;
     }
 
     /**
@@ -68,10 +80,12 @@ public final class OggFile {
             throw new AudioException(AudioException.Kind.CORRUPT, "空的音频文件：" + file.getName());
         }
         Codec codec = detect(bytes, file.getName());
+        // Opus 的末页 granule 在这里（后台打开线程）只扫一次；之后探针与每次开流都复用，不在主线程重扫
+        long granule = codec == Codec.OPUS ? OggDuration.lastGranuleOf(bytes) : -1L;
         // 开一路只为了问"什么格式"：Vorbis 读三个头部包，Opus 读两个，都只解头部
-        PcmSource probe = newStream(bytes, codec);
+        PcmSource probe = newStream(bytes, codec, granule);
         try {
-            return new OggFile(bytes, codec, probe.channels(), probe.sampleRate());
+            return new OggFile(bytes, codec, probe.channels(), probe.sampleRate(), granule);
         } finally {
             probe.close();
         }
@@ -91,16 +105,16 @@ public final class OggFile {
 
     /** 新开一路从头开始的解码流。每次播放、每次分析各开一路，互不影响。 */
     public PcmSource newStream() throws IOException {
-        return newStream(bytes, codec);
+        return newStream(bytes, codec, opusGranule);
     }
 
     /** 按编码分派解码器。加一种编码只动这里与 {@link Codec}。 */
-    private static PcmSource newStream(byte[] bytes, Codec codec) throws IOException {
+    private static PcmSource newStream(byte[] bytes, Codec codec, long opusGranule) throws IOException {
         switch (codec) {
             case VORBIS:
                 return new VorbisPcmSource(bytes);
             case OPUS:
-                return new OpusPcmSource(bytes);
+                return new OpusPcmSource(bytes, opusGranule);
             default:
                 throw new AudioException(AudioException.Kind.UNSUPPORTED,
                     "这一版还不支持 " + codec + " 解码");
@@ -158,7 +172,13 @@ public final class OggFile {
             throw new AudioException(AudioException.Kind.CORRUPT, "第一个数据包不成立：" + name);
         }
         if (matches(base, start, length, "OpusHead")) {
-            return Codec.OPUS;
+            // 与媒体层探针 / 时长解析共用同一套 OpusHead 校验（长度、版本、声道、family）；
+            // 不合格的按解码异常类别抛出，不再先认成 OPUS 再在别处失败
+            OpusHeadInfo info = OpusHeadInfo.parse(base, start, length);
+            if (info.isValid()) {
+                return Codec.OPUS;
+            }
+            throw OpusHead.errorOf(info);
         }
         // Vorbis 的标识头：0x01 后面跟 "vorbis"
         if (length >= 7 && base[start] == 1 && matches(base, start + 1, length - 1, "vorbis")) {

@@ -171,7 +171,8 @@ public final class ClientPackets {
                 String detail = rejected.detail().isEmpty() ? "-" : rejected.detail();
                 String key = PacketRejected.messageKey(rejected.code());
                 Log.warn("服务端拒收了这次操作：code=" + rejected.code() + " detail=" + detail);
-                EntityPlayer player = Minecraft.getMinecraft().player;
+                Minecraft minecraft = Minecraft.getMinecraft();
+                EntityPlayer player = minecraft == null ? null : minecraft.player;
                 if (player != null) {
                     player.sendMessage(new TextComponentTranslation(GuiText.key(key), detail));
                 }
@@ -188,7 +189,10 @@ public final class ClientPackets {
      * 供排查。玩家对象可能为空（正退世界），那就只留日志。
      */
     private static void chat(String key, String detail) {
-        EntityPlayer player = Minecraft.getMinecraft().player;
+        // Minecraft 实例可能还没起来 / 已经收掉（退出过程中收到迟到包）：没有它就不发聊天提示，
+        // 只留上面那行 WARN。以前直接 .player 会在这种时序下 NPE，也挡住了裸 JVM 的落点单测
+        Minecraft minecraft = Minecraft.getMinecraft();
+        EntityPlayer player = minecraft == null ? null : minecraft.player;
         if (player != null) {
             player.sendMessage(new TextComponentTranslation(key, detail));
         }

@@ -1,5 +1,6 @@
 package com.ginka.explainstone.server;
 
+import com.ginka.explainstone.media.TestOggPages;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -92,7 +93,7 @@ public class RestoreDurationTest {
         bytes[41] = (byte) (44100 >>> 8);
         bytes[42] = (byte) (44100 >>> 16);
         bytes[43] = (byte) (44100 >>> 24);
-        return bytes;
+        return TestOggPages.seal(bytes);
     }
 
     private static TrackEntry entryOf(String name) {

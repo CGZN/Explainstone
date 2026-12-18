@@ -15,6 +15,9 @@ import java.io.RandomAccessFile;
  *       Opus 是 48 kHz 样本总数（减去 pre-skip 才是可听样本）。</li>
  * </ul>
  * 这些都是容器页头，不需要 JOrbis / Concentus；前 8 KB + 末尾 256 KB 各读一次即可。
+ * 末尾窗口找不到首条流的末页（链式文件）时回退整文件顺序扫描，规则与播放端共用
+ * {@link #lastGranuleOf(byte[])}；首页与识别的页都校验 CRC，OpusHead 用 {@link OpusHeadInfo}
+ * 与探针 / 解码器同一套校验。
  * 读不出、页结构不成立或 granule 缺失时返回 0（时长保持未知；客户端上报只在方块自己的
  * 时间轴上兜底，不写全局索引），不抛异常。
  *
@@ -82,11 +85,16 @@ public final class OggDuration {
             raf.seek(length - tail.length);
             raf.readFully(tail);
             long granule = lastGranule(tail, tail.length, first.serial);
+            if (granule < 0L) {
+                // 末尾窗口里没有首条流的末页（链式文件的首流在 256 KB 前就结束了，窗口里只有第二流）：
+                // 顺序回退到整文件扫描，规则与播放端 OpusPcmSource 的 lastGranule 一致。
+                granule = lastGranuleOfFile(raf, length);
+            }
             if (granule <= 0L) {
                 return 0L;
             }
             if (first.codec == Codec.OPUS) {
-                long samples = granule - first.preSkip;
+                long samples = opusAudibleSamples(granule, first.preSkip);
                 if (samples <= 0L) {
                     return 0L;
                 }
@@ -108,6 +116,273 @@ public final class OggDuration {
                     raf.close();
                 } catch (IOException ignored) {
                     // 只读探测，关不掉不影响结论
+                }
+            }
+        }
+    }
+
+    /**
+     * Opus 可听样本数（每声道，48 kHz granule）：末页 granule 减 pre-skip。
+     *
+     * <p>**服务端时长解析与客户端 {@code OpusPcmSource} 的曲末裁剪共用这一条算式**，
+     * 免得两边对"有效样本总数"各写一份（读不出 / 非正数返回 -1）。
+     */
+    public static long opusAudibleSamples(long granule, int preSkip) {
+        if (granule <= 0L) {
+            return -1L;
+        }
+        long samples = granule - preSkip;
+        return samples > 0L ? samples : -1L;
+    }
+
+    /**
+     * 整份字节里**首条逻辑流**最后一个有效页的 granule（客户端播放端 / 服务端回退共用）。
+     *
+     * <p>规则与原先客户端 {@code OggPages.lastGranule} 一致：从第一个 {@code OggS} 确定 serial，
+     * 只认这条流；granule 为 -1 的页跳过；跳过别的 serial（chained 文件）；页体超出数据的截断页
+     * 不采信（它的 granule 可能是"解码器声称的总数"，但没有对应音频）。
+     *
+     * @return 找不到返回 {@code -1}
+     */
+    public static long lastGranuleOf(byte[] data) {
+        if (data == null || data.length < HEADER_BYTES) {
+            return -1L;
+        }
+        int position = 0;
+        int streamSerial = 0;
+        boolean serialKnown = false;
+        long granule = -1L;
+        while (position + HEADER_BYTES <= data.length) {
+            int start = indexOfMagic(data, position);
+            if (start < 0 || start + HEADER_BYTES > data.length) {
+                break;
+            }
+            int segments = data[start + 26] & 0xFF;
+            int lacingStart = start + HEADER_BYTES;
+            int bodyStart = lacingStart + segments;
+            if (bodyStart > data.length) {
+                break;
+            }
+            int bodyBytes = 0;
+            for (int i = 0; i < segments; i++) {
+                bodyBytes += data[lacingStart + i] & 0xFF;
+            }
+            if (bodyStart + bodyBytes > data.length) {
+                break;
+            }
+            int next = bodyStart + bodyBytes;
+            if (next <= start) {
+                break;
+            }
+            if (!OggCodec.crcMatches(data, start, HEADER_BYTES + segments + bodyBytes)) {
+                // 与解码端同口径：CRC 不对的页跳过，它的 granule 也不采信
+                position = next;
+                continue;
+            }
+            int serial = readIntLe(data, start + 14);
+            if (!serialKnown) {
+                streamSerial = serial;
+                serialKnown = true;
+            }
+            long pageGranule = readLongLe(data, start + 6);
+            if (serial == streamSerial && pageGranule >= 0L) {
+                granule = pageGranule;
+            }
+            position = next;
+        }
+        return granule;
+    }
+
+    private static int indexOfMagic(byte[] data, int from) {
+        for (int i = Math.max(0, from); i + OGG_MAGIC.length <= data.length; i++) {
+            if (matches(data, i, OGG_MAGIC.length, OGG_MAGIC)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 顺序扫描文件末尾窗口找不到时用：与 {@link #lastGranuleOf(byte[])} 同一规则，不整份读进内存。 */
+    private static long lastGranuleOfFile(RandomAccessFile raf, long length) throws IOException {
+        raf.seek(0L);
+        Reader reader = new Reader(raf);
+        int streamSerial = 0;
+        boolean serialKnown = false;
+        long granule = -1L;
+        long position = 0L;
+        while (position + HEADER_BYTES <= length) {
+            long start = reader.findMagic();
+            if (start < 0L || start + HEADER_BYTES > length) {
+                break;
+            }
+            byte[] header = new byte[23];
+            if (!reader.readFully(header, 23)) {
+                break;
+            }
+            // header[0]=version, [1]=type, [2..9]=granule,
+            // [10..13]=serial, [14..17]=seq, [18..21]=crc, [22]=segments
+            int segments = header[22] & 0xFF;
+            byte[] lacing = new byte[segments];
+            if (!reader.readFully(lacing, segments)) {
+                break;
+            }
+            int crc = crcBytes(0, OGG_MAGIC, 0, OGG_MAGIC.length);
+            for (int i = 0; i < header.length; i++) {
+                // 校验和字段（页内 22..25 = header[18..21]）按 0 参与
+                crc = crcByte(crc, i >= 18 && i < 22 ? 0 : header[i]);
+            }
+            crc = crcBytes(crc, lacing, 0, lacing.length);
+            int bodyBytes = 0;
+            for (int i = 0; i < segments; i++) {
+                bodyBytes += lacing[i] & 0xFF;
+            }
+            int[] crcOut = new int[1];
+            long skipped = reader.skipAndCrc(bodyBytes, crc, crcOut);
+            long next = start + HEADER_BYTES + (long) segments + bodyBytes;
+            if (skipped < bodyBytes) {
+                // 最后一页被截断：不采信它的 granule
+                break;
+            }
+            int storedCrc = (header[18] & 0xFF)
+                | ((header[19] & 0xFF) << 8)
+                | ((header[20] & 0xFF) << 16)
+                | ((header[21] & 0xFF) << 24);
+            if (crcOut[0] != storedCrc) {
+                position = next;
+                continue;
+            }
+            int serial = (header[10] & 0xFF)
+                | ((header[11] & 0xFF) << 8)
+                | ((header[12] & 0xFF) << 16)
+                | ((header[13] & 0xFF) << 24);
+            if (!serialKnown) {
+                streamSerial = serial;
+                serialKnown = true;
+            }
+            long pageGranule = 0L;
+            for (int i = 9; i >= 2; i--) {
+                pageGranule = (pageGranule << 8) | (header[i] & 0xFFL);
+            }
+            if (serial == streamSerial && pageGranule >= 0L) {
+                granule = pageGranule;
+            }
+            position = next;
+        }
+        return granule;
+    }
+
+    private static int crcByte(int crc, int b) {
+        crc ^= (b & 0xFF) << 24;
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc & 0x80000000) != 0 ? (crc << 1) ^ 0x04C11DB7 : crc << 1;
+        }
+        return crc;
+    }
+
+    private static int crcBytes(int crc, byte[] data, int offset, int length) {
+        for (int i = 0; i < length; i++) {
+            crc = crcByte(crc, data[offset + i]);
+        }
+        return crc;
+    }
+
+    /** 顺序读文件的 64KB 缓冲器（只在 {@link #lastGranuleOfFile} 里用）。 */
+    private static final class Reader {
+        private final RandomAccessFile raf;
+        private final byte[] buf = new byte[64 * 1024];
+        private int index;
+        private int length;
+        private long cursor;
+
+        Reader(RandomAccessFile raf) {
+            this.raf = raf;
+        }
+
+        private boolean fill() throws IOException {
+            if (index < length) {
+                return true;
+            }
+            length = 0;
+            index = 0;
+            int got = raf.read(buf, 0, buf.length);
+            if (got <= 0) {
+                return false;
+            }
+            length = got;
+            return true;
+        }
+
+        int readUnsignedByte() throws IOException {
+            if (!fill()) {
+                return -1;
+            }
+            int value = buf[index++] & 0xFF;
+            cursor++;
+            return value;
+        }
+
+        boolean readFully(byte[] dst, int count) throws IOException {
+            int done = 0;
+            while (done < count) {
+                if (!fill()) {
+                    return false;
+                }
+                int take = Math.min(count - done, length - index);
+                System.arraycopy(buf, index, dst, done, take);
+                index += take;
+                cursor += take;
+                done += take;
+            }
+            return true;
+        }
+
+        long skipAndCrc(long count, int crc, int[] outCrc) throws IOException {
+            long remaining = count;
+            while (remaining > 0L) {
+                if (!fill()) {
+                    break;
+                }
+                int take = (int) Math.min(remaining, (long) (length - index));
+                for (int i = 0; i < take; i++) {
+                    crc = crcByte(crc, buf[index + i]);
+                }
+                index += take;
+                cursor += take;
+                remaining -= take;
+            }
+            outCrc[0] = crc;
+            return count - remaining;
+        }
+
+        /** 从当前游标起找下一个 OggS 魔数，返回页起始偏移（当前游标停在魔数之后）。 */
+        long findMagic() throws IOException {
+            int matched = 0;
+            while (true) {
+                int b = readUnsignedByte();
+                if (b < 0) {
+                    return -1L;
+                }
+                if (matched == 0) {
+                    if (b == 'O') {
+                        matched = 1;
+                    }
+                } else if (matched == 1 || matched == 2) {
+                    if (b == 'g') {
+                        matched++;
+                    } else if (b == 'O') {
+                        matched = 1;
+                    } else {
+                        matched = 0;
+                    }
+                } else {
+                    if (b == 'S') {
+                        return cursor - 4L;
+                    }
+                    if (b == 'O') {
+                        matched = 1;
+                    } else {
+                        matched = 0;
+                    }
                 }
             }
         }
@@ -165,17 +440,28 @@ public final class OggDuration {
         if (tableStart + segments > limit) {
             return null;
         }
+        int bodyBytes = 0;
         int packetLength = 0;
         boolean packetEnded = false;
         for (int i = 0; i < segments; i++) {
             int lacing = data[tableStart + i] & 0xFF;
-            packetLength += lacing;
-            if (lacing < 255) {
-                packetEnded = true;
-                break;
+            bodyBytes += lacing;
+            if (!packetEnded) {
+                packetLength += lacing;
+                if (lacing < 255) {
+                    packetEnded = true;
+                }
             }
         }
         if (!packetEnded) {
+            return null;
+        }
+        int pageLength = HEADER_BYTES + segments + bodyBytes;
+        if (pageStart + pageLength > limit) {
+            return null;
+        }
+        if (!OggCodec.crcMatches(data, pageStart, pageLength)) {
+            // 与探针 / 解码端同口径：首页 CRC 不对不是有效页
             return null;
         }
         int bodyStart = tableStart + segments;
@@ -183,11 +469,15 @@ public final class OggDuration {
             return null;
         }
         int serial = readIntLe(data, pageStart + 14);
-        if (packetLength >= 12 && matches(data, bodyStart, OPUS_MAGIC.length, OPUS_MAGIC)) {
-            int preSkip = (data[bodyStart + 10] & 0xFF) | ((data[bodyStart + 11] & 0xFF) << 8);
-            return new FirstPage(Codec.OPUS, serial, 0, preSkip);
+        if (packetLength >= OPUS_MAGIC.length
+            && matches(data, bodyStart, OPUS_MAGIC.length, OPUS_MAGIC)) {
+            // 与 OggCodec / 解码器共用同一套 OpusHead 校验（长度、版本、声道、family）
+            OpusHeadInfo info = OpusHeadInfo.parse(data, bodyStart, packetLength);
+            if (info.isValid()) {
+                return new FirstPage(Codec.OPUS, serial, 0, info.preSkip());
+            }
         }
-        if (packetLength >= 16 && data[bodyStart] == 1
+        if (packetLength >= OggCodec.VORBIS_ID_BYTES && data[bodyStart] == 1
             && matches(data, bodyStart + 1, 6, "vorbis".getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
             int rate = readIntLe(data, bodyStart + 12);
             return new FirstPage(Codec.VORBIS, serial, rate, 0);
@@ -227,6 +517,10 @@ public final class OggDuration {
             }
             if (bodyStart + bodyBytes > length) {
                 // 最后一页被截断：它的 granule 可能是"解码器声称的总数"，但包里没有对应音频
+                continue;
+            }
+            if (!OggCodec.crcMatches(data, start, HEADER_BYTES + segments + bodyBytes)) {
+                // 与解码端 jogg 同口径：CRC 不对的页不是有效页，往前找
                 continue;
             }
             if (readIntLe(data, start + 14) != serial) {

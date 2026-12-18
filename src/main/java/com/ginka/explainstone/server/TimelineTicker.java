@@ -1,6 +1,5 @@
 package com.ginka.explainstone.server;
 
-import java.util.ArrayList;
 import java.util.List;
 
 import com.ginka.explainstone.Explainstone;
@@ -69,9 +68,12 @@ public final class TimelineTicker {
             return;
         }
 
-        // 快照：推进过程中会改 NBT / blockstate，不要在遍历原始列表时动手
-        List<TileEntity> snapshot = new ArrayList<TileEntity>(world.loadedTileEntityList);
-        for (TileEntity raw : snapshot) {
+        // 按索引遍历原列表：**不复制整份 loadedTileEntityList**——大世界里每 10 tick 拷几千到几万条
+        // 引用只是纯 GC 压力。这里推进时间轴只会改同一方块的 blockstate / NBT，不增删列表元素；
+        // 万一别处同时改了列表，索引每轮重查 list.size()，漏/重一个下一拍再处理。
+        List<TileEntity> loaded = world.loadedTileEntityList;
+        for (int i = 0; i < loaded.size(); i++) {
+            TileEntity raw = loaded.get(i);
             if (!(raw instanceof SpeakerTileEntity)) {
                 continue;
             }

@@ -705,35 +705,40 @@ public class PacketSpeakerAction implements IMessage {
             Log.debug("adoptcache throttled player=" + player.getName());
             return;
         }
-        CatalogStore.CacheAdoptResult result = CatalogStore.adoptCache();
-        if (!result.ok) {
-            player.sendMessage(new TextComponentTranslation(
-                "msg.explainstone.adoptcache.blocked"));
-            return;
-        }
-        if (result.scanned == 0) {
-            player.sendMessage(new TextComponentTranslation(
-                "msg.explainstone.adoptcache.empty", String.valueOf(result.skipped)));
-            return;
-        }
-        if (result.hashNamed > 0) {
-            player.sendMessage(new TextComponentTranslation(
-                "msg.explainstone.adoptcache.done_unnamed",
-                String.valueOf(result.adopted),
-                String.valueOf(result.moved),
-                String.valueOf(result.already),
-                String.valueOf(result.skipped),
-                String.valueOf(result.failed),
-                String.valueOf(result.hashNamed)));
-            return;
-        }
-        player.sendMessage(new TextComponentTranslation(
-            "msg.explainstone.adoptcache.done",
-            String.valueOf(result.adopted),
-            String.valueOf(result.moved),
-            String.valueOf(result.already),
-            String.valueOf(result.skipped),
-            String.valueOf(result.failed)));
+        // 扫描 / 页头解析 / 复制都交给服务端后台线程（运行 / 游戏不跟着卡），回调在主线程按结果回话
+        CatalogStore.adoptCacheAsync(new java.util.function.Consumer<CatalogStore.CacheAdoptResult>() {
+            @Override
+            public void accept(CatalogStore.CacheAdoptResult result) {
+                if (!result.ok) {
+                    player.sendMessage(new TextComponentTranslation(
+                        "msg.explainstone.adoptcache.blocked"));
+                    return;
+                }
+                if (result.scanned == 0) {
+                    player.sendMessage(new TextComponentTranslation(
+                        "msg.explainstone.adoptcache.empty", String.valueOf(result.skipped)));
+                    return;
+                }
+                if (result.hashNamed > 0) {
+                    player.sendMessage(new TextComponentTranslation(
+                        "msg.explainstone.adoptcache.done_unnamed",
+                        String.valueOf(result.adopted),
+                        String.valueOf(result.moved),
+                        String.valueOf(result.already),
+                        String.valueOf(result.skipped),
+                        String.valueOf(result.failed),
+                        String.valueOf(result.hashNamed)));
+                    return;
+                }
+                player.sendMessage(new TextComponentTranslation(
+                    "msg.explainstone.adoptcache.done",
+                    String.valueOf(result.adopted),
+                    String.valueOf(result.moved),
+                    String.valueOf(result.already),
+                    String.valueOf(result.skipped),
+                    String.valueOf(result.failed)));
+            }
+        });
     }
 
     /** 集成服务端上"能不能动这一侧的曲库"：房主（单人世界里就是他自己）。 */

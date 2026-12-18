@@ -11,7 +11,8 @@ import java.io.File;
  * （文件名与 id 都是"对的"）。
  *
  * <p><b>口径</b>：委托 {@link OggCodec#detect(File)} 读前 8 KB，验第一个 Ogg 页的页结构
- * （页头 27 字节、段表、包边界）并认出里面的 Vorbis / Opus 标识头。只查 `OggS` 四个字节是不够的：
+ * （页头 27 字节、段表、包边界）、首页 CRC，并认出里面的 Vorbis / Opus 标识头（OpusHead 的
+ * 长度 / 版本 / 声道 / family 由 {@link OpusHeadInfo} 统一校验）。只查 `OggS` 四个字节是不够的：
  * 在魔数后面塞任意垃圾也能过，于是坏内容照样进共享曲库。投放口登记（{@code CatalogStore.register}）、
  * 认领（{@code adoptOne} / {@code AdoptRules}）都用同一条判定，上传不能比它们更宽。
  *

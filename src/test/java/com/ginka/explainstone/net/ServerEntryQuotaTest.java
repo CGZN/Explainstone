@@ -12,6 +12,8 @@ import java.util.List;
 
 import org.junit.Test;
 
+import com.ginka.explainstone.testutil.SourceTree;
+
 /**
  * 服务端入口的额度契约：{@code server/ServerPackets} 的每个 C→S 落点都必须扣某一种额度
  * （直接写 {@code ChunkBudget.allow*}，或交给 {@code PacketSpeakerAction.apply} 在 handle 开头扣）。
@@ -22,7 +24,7 @@ import org.junit.Test;
 public class ServerEntryQuotaTest {
 
     private static final File SOURCE =
-        new File("src/main/java/com/ginka/explainstone/server/ServerPackets.java");
+        new File(SourceTree.mainJava(), "com/ginka/explainstone/server/ServerPackets.java");
 
     @Test
     public void everyServerSinkConsumesSomeQuota() throws IOException {

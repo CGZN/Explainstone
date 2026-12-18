@@ -10,6 +10,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * {@link OggDuration} 的页头时长解析：Opus（48 kHz granule - pre-skip）、Vorbis（采样率）、
@@ -60,7 +61,7 @@ public class OggDurationTest {
         out[26] = 1;
         out[27] = (byte) packet.length;
         System.arraycopy(packet, 0, out, 28, packet.length);
-        return out;
+        return TestOggPages.seal(out);
     }
 
     private static void writeIntLe(byte[] data, int offset, int value) {
@@ -160,5 +161,69 @@ public class OggDurationTest {
         File junk = new File(dir, "junk.ogg");
         Files.write(junk.toPath(), "not an ogg".getBytes(StandardCharsets.US_ASCII));
         assertEquals(0L, OggDuration.durationMsOf(junk));
+    }
+
+    /** 与 OpusHead / OggCodec 共用同一套校验：6 声道或截断的 OpusHead 不能算出时长。 */
+    @Test
+    public void invalidOpusHeadDoesNotYieldDuration() throws IOException {
+        byte[] multi = opusHead(312);
+        multi[9] = 6;
+        File sixChannel = write("six.ogg",
+            page(42, 0, 0L, multi),
+            page(42, 1, 480312L, new byte[] {1}));
+        assertEquals(0L, OggDuration.durationMsOf(sixChannel));
+
+        byte[] shortHead = new byte[12];
+        System.arraycopy(opusHead(312), 0, shortHead, 0, shortHead.length);
+        File truncated = write("short-head.ogg",
+            page(42, 0, 0L, shortHead),
+            page(42, 1, 480312L, new byte[] {1}));
+        assertEquals(0L, OggDuration.durationMsOf(truncated));
+    }
+
+    /** pre_skip 大于等于末页 granule：没有可听样本，返回 0 而不是负数/错时长。 */
+    @Test
+    public void preSkipNotLessThanGranuleIsZero() throws IOException {
+        File equal = write("skip-eq.ogg",
+            page(42, 0, 0L, opusHead(312)),
+            page(42, 1, 312L, new byte[] {1}));
+        assertEquals(0L, OggDuration.durationMsOf(equal));
+        File less = write("skip-gt.ogg",
+            page(42, 0, 0L, opusHead(312)),
+            page(42, 1, 300L, new byte[] {1}));
+        assertEquals(0L, OggDuration.durationMsOf(less));
+    }
+
+    /**
+     * 链式文件：首条流在 256KB 尾窗口之前就结束了，窗口里只有第二条流。
+     * 末尾扫描找不到首流末页时必须回退整文件顺序扫描，与客户端播放端算出的时长一致。
+     */
+    @Test
+    public void chainedFirstStreamBeyondTailWindowFallsBackToWholeFileScan() throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        out.write(page(42, 0, 0L, opusHead(312)));
+        out.write(page(42, 1, 480312L, new byte[] {1}));
+        byte[] filler = new byte[200];
+        long secondGranule = 4_800_000L;
+        for (int seq = 0; seq < 1400; seq++) {
+            out.write(page(99, seq, secondGranule += 960L, filler));
+        }
+        assertTrue("总大小应超过 256KB 尾窗口", out.size() > 256 * 1024 + 1000);
+        File file = write("chained.ogg", out.toByteArray());
+        // 首流 480312 granule - 312 pre_skip = 480000 样本 @48k = 10 秒
+        assertEquals(10_000L, OggDuration.durationMsOf(file));
+        assertEquals("共用整文件入口也认首流末页",
+            480312L, OggDuration.lastGranuleOf(out.toByteArray()));
+    }
+
+    /** 末页 CRC 不对（解码端会跳过它）：往前找有效页，不采信坏页的 granule。 */
+    @Test
+    public void corruptedLastPageIsIgnored() throws IOException {
+        byte[] good = page(42, 0, 0L, opusHead(312));
+        byte[] older = page(42, 1, 480312L, new byte[] {1});
+        byte[] badTail = page(42, 2, 960312L, new byte[] {2, 3, 4, 5});
+        badTail[badTail.length - 1] ^= 0x5A;
+        File file = write("bad-tail-crc.ogg", good, older, badTail);
+        assertEquals(10_000L, OggDuration.durationMsOf(file));
     }
 }

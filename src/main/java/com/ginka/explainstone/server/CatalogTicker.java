@@ -18,9 +18,12 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  * 服务端音频文件列表的**热更新驱动**：定时重扫，变了就喊一嗓子。
  *
  * <p>这条链的出口是"管理员把歌拷进去，两端都不用重启"——那件事只能靠轮询发现，因为文件系统不会
- * 通知我们。**重扫是唯一在 tick 线程上做目录 IO 的节拍**：一轮是"拒收治理 + 限额 + 目录列举 +
- * 逐文件 stat"多趟，耗时随 `music/` 里的文件数增长（几百首以内通常是毫秒级，几千首或网络盘上
- * 会明显变重）。
+ * 通知我们。**周期重扫本身不再在 tick 线程上做目录 IO**：列举 `music/`、逐文件读属性、查看 `store/`
+ * 有没有放错文件，都由后台单线程 `explainstone-scan`（{@link CatalogStore#requestRefreshAsync}）
+ * 完成；tick 线程每个扫描节拍只提交任务，并在结果就绪时由 {@link CatalogStore#applyScanned}
+ * 应用（内存里排队 / 审计；只有真出现不合格 / 超限文件时才在 tick 线程挪移或删除那几个文件）。
+ * 上传收尾、认领、扫描路径页头解析等其余重 IO 也已搬进各自后台线程（见 PLAN E.4 6.2.12），
+ * tick 线程只做内存回填与入队；分片下载的句柄在同一 tick 内复用、每 tick 末关闭（{@link AudioStore#endTick()}）。
  *
  * <p>重扫间隔按两端默认分档：**单人（集成服务端）1 秒、专用服 2 秒**；服主可在
  * `config/explainstone/settings.json` 的 `scanIntervalSeconds` 覆盖（0 / 缺项 = 上述默认，
@@ -63,6 +66,7 @@ public final class CatalogTicker {
     public static void reset() {
         tickCounter = 0;
         ChunkBudget.reset();
+        AudioStore.reset();
     }
 
     /**
@@ -88,6 +92,7 @@ public final class CatalogTicker {
         ChunkBudget.tick();
         MinecraftServer server = FMLCommonHandler.instance().getMinecraftServerInstance();
         if (server == null) {
+            AudioStore.endTick();
             return;
         }
         // 哈希摊在 tick 里（决策 AG）：这里只做"收上一轮结果 + 按 hashThreads 投出新任务"，
@@ -96,6 +101,12 @@ public final class CatalogTicker {
         CatalogStore.pumpHashQueue(!server.isDedicatedServer());
         // 后台补拷贝交回的结果（时长改正 / 已下架曲目的孤儿实体清理）：不碰 IO，只改内存与入队写盘
         CatalogStore.applyRestoredEntities();
+        // 后台时长解析交回的结果（重启后首次 REPORT_DURATION 的缓存未命中）：回填缓存并改正索引
+        CatalogStore.applyDurationSyncs();
+        // 后台认领（store/ 或 cache/）交回的结果：主线程只做内存登记与删缓存，重 IO 已交给 explainstone-adopt
+        CatalogStore.applyAdoptions();
+        // 后台扫描交回的结果（每 tick 查一次空队列；就绪时在类锁内做纯内存的登记排队/审计）
+        CatalogStore.applyScanned();
         // 上传会话的过期清理也走每 tick——它只判断"多久没片了"，不做 IO
         UploadStore.tick();
         // 删除账本的下发：内部只在第 200 拍（10 秒）比一次版本，变了才推
@@ -115,11 +126,14 @@ public final class CatalogTicker {
             announce(server);
         }
         if (!housekeepingBeat && !scanBeat) {
+            // 这一拍不做扫描 / 看家，但分片下载的"同一 tick 句柄复用"仍要按 tick 收尾
+            AudioStore.endTick();
             return;
         }
-        // 扫投放口：新文件入队，下一 tick 开始算
+        // 扫投放口：目录列举与每文件属性读取都在后台 explainstone-scan 线程做，这里只提交任务；
+        // 结果在下一拍的 applyScanned 里应用，tick 线程不等盘
         if (scanBeat) {
-            CatalogStore.refreshIfChanged();
+            CatalogStore.requestRefreshAsync();
         }
         // 扫描路径这一拍里可能登记了十几首（每首都只标记了"要写盘"）：这里把攒下的脏 id
         // **编成增量行**交出去；文件长了该压缩时才拍一份全量快照。序列化 + 写 + 改名
@@ -127,6 +141,8 @@ public final class CatalogTicker {
         if (housekeepingBeat) {
             CatalogStore.flushDeferred();
         }
+        // 收尾：关掉这一 tick 复用的分片读句柄并清掉同 tick 的解析缓存（下一 tick 重新按需打开）
+        AudioStore.endTick();
     }
 
     /** 喊一嗓子"目录有新版本"，只发版本号；落后的客户端自己来要全量。 */
@@ -150,8 +166,8 @@ public final class CatalogTicker {
         CatalogStore.ensureScanned();
         PacketCatalogDigest.announce(player);
         // 玩家进入时也扫一次 `store/` 的孤儿（残片 / 没被引用的实体 → `rejected/`）。
-        // 用登录这种"人员变动"的时刻而不是每个扫描节拍：`store/` 可能有几千个文件，
-        // 一趟 listFiles 不该挂在扫描节拍上
+        // 用登录这种"人员变动"的时刻而不是每个扫描节拍；`StoreFiles.sweep` 只按名字筛引用，
+        // 几千个正常实体不逐个 stat，只有孤儿候选才碰盘。
         CatalogStore.sweepOrphans("login");
         // 删除账本仍不在这里主动塞：客户端的 ClientSession 收到握手就发 id 28 来要一份，
         // 那一次就是"当场拿到"，服务端这里多推一份只是重复

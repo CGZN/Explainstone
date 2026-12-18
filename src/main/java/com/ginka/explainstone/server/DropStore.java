@@ -13,6 +13,7 @@ import java.util.Map;
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.logic.DropCapacity;
 import com.ginka.explainstone.logic.DropFormats;
+import com.ginka.explainstone.media.CatalogScan;
 import com.ginka.explainstone.util.Log;
 
 /**
@@ -63,6 +64,28 @@ public final class DropStore {
 
     /** 距上次检查过了几次重扫（{@link #maybeEnforceRejectLimit()} 自己数）。 */
     private static int rejectAuditCount;
+
+    /**
+     * "投放口超限但一个都淘汰不了"那行 WARN 的上次内容与时刻。
+     *
+     * <p>它由每个扫描节拍调用；候选全是还没登记的 `.ogg` 或被 settle 窗口护住的文件时，状态可能
+     * 连续几秒到几分钟不变。不去重的话长时间挂机会按扫描间隔持续刷 latest.log——与
+     * `warnStrayFiles` / `logSkipped` 同样的状态去重，再加 60 秒保底重提一次。
+     */
+    private static String lastNoEvictableKey;
+    private static long lastNoEvictableAtMs;
+
+    /** 状态不变时同一行"无可淘汰项"WARN 的最短重提间隔。 */
+    private static final long NO_EVICTABLE_WARN_MS = 60_000L;
+
+    /** 占用统计的缓存（按目录指纹 + 短 TTL；见 {@link #dirKey(File)}）。 */
+    private static final long USAGE_CACHE_TTL_MS = 5000L;
+    private static String usageCacheKey;
+    private static long usageCacheAtMs;
+    private static Usage usageCache;
+    private static String rejectUsageCacheKey;
+    private static long rejectUsageCacheAtMs;
+    private static Usage rejectUsageCache;
 
     /**
      * "这个文件可能还在被拷贝"的判定窗口：mtime 在这么多毫秒以内，就这一轮不碰它。
@@ -126,10 +149,17 @@ public final class DropStore {
     private DropStore() {
     }
 
-    /** 现算占用；目录不存在或不可读时返回 0/0（不抛异常，命令不该因此失败）。 */
-    public static Usage usage() {
+    /** 现算占用；目录不存在或不可读时返回 0/0（不抛异常）。 */
+    public static synchronized Usage usage() {
+        File dir = CatalogStore.musicDir();
+        String key = dirKey(dir);
+        long now = System.currentTimeMillis();
+        if (key.equals(usageCacheKey) && usageCache != null
+            && now - usageCacheAtMs < USAGE_CACHE_TTL_MS) {
+            return usageCache;
+        }
         long limit = ServerSettings.bytes();
-        File[] files = CatalogStore.musicDir().listFiles();
+        File[] files = dir.listFiles();
         int count = 0;
         long bytes = 0L;
         if (files != null) {
@@ -140,7 +170,35 @@ public final class DropStore {
                 }
             }
         }
-        return new Usage(count, bytes, limit);
+        Usage usage = new Usage(count, bytes, limit);
+        usageCacheKey = key;
+        usageCacheAtMs = now;
+        usageCache = usage;
+        return usage;
+    }
+
+    /**
+     * 目录指纹：路径 + 这一层目录的 mtime（增删改名会改它；文件大小变化不保证改）。
+     *
+     * <p>`/es server usage` 会被反复敲；每次都整目录 listFiles + 逐文件 stat 在几百首时是
+     * 一场主线程 IO 风暴。按目录 mtime 缓存，管理员真正增删文件后目录指纹会变，下一次查询自然重算；
+     * 我们自己挪文件 / 删文件的路径另调 {@link #invalidateUsageCache()} 立刻作废。
+     */
+    private static String dirKey(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return "missing:" + (dir == null ? "" : dir.getAbsolutePath());
+        }
+        return dir.getAbsolutePath() + "|" + dir.lastModified();
+    }
+
+    /** 两处占用的缓存一起作废（本类动了目录内容之后调）。 */
+    private static synchronized void invalidateUsageCache() {
+        usageCacheKey = null;
+        usageCache = null;
+        usageCacheAtMs = 0L;
+        rejectUsageCacheKey = null;
+        rejectUsageCache = null;
+        rejectUsageCacheAtMs = 0L;
     }
 
     /** 拒收区（`rejected/`）的落脚处；与 `music/`、`store/` 并排。 */
@@ -149,14 +207,21 @@ public final class DropStore {
     }
 
     /**
-     * 拒收区占用（现算）。**所有普通文件都算**：这里不只收 `.ogg`，
+     * 拒收区占用（现算口径；同一份目录指纹内走缓存）。**所有普通文件都算**：这里不只收 `.ogg`，
      * 「格式不对」的 mp3 / flac / wav 也会被挪进来，只统计 `.ogg` 会让上限形同虚设。
      *
      * <p>目录不存在时返回 0/0（跟 {@link #usage()} 一样不抛异常）。
      */
-    public static Usage rejectUsage() {
+    public static synchronized Usage rejectUsage() {
+        File dir = rejectDir();
+        String key = dirKey(dir);
+        long now = System.currentTimeMillis();
+        if (key.equals(rejectUsageCacheKey) && rejectUsageCache != null
+            && now - rejectUsageCacheAtMs < USAGE_CACHE_TTL_MS) {
+            return rejectUsageCache;
+        }
         long limit = ServerSettings.rejectBytes();
-        File[] files = rejectDir().listFiles();
+        File[] files = dir.listFiles();
         int count = 0;
         long bytes = 0L;
         if (files != null) {
@@ -167,7 +232,11 @@ public final class DropStore {
                 }
             }
         }
-        return new Usage(count, bytes, limit);
+        Usage usage = new Usage(count, bytes, limit);
+        rejectUsageCacheKey = key;
+        rejectUsageCacheAtMs = now;
+        rejectUsageCache = usage;
+        return usage;
     }
 
     /**
@@ -183,9 +252,12 @@ public final class DropStore {
         enforceRejectLimit();
     }
 
-    /** 服务端关停：把节拍归零（下一个世界从头数，行为固定）。 */
+    /** 服务端关停：把节拍与 WARN 去重状态归零（下一个世界从头数，行为固定）。 */
     public static void reset() {
         rejectAuditCount = 0;
+        lastNoEvictableKey = null;
+        lastNoEvictableAtMs = 0L;
+        invalidateUsageCache();
     }
 
     /**
@@ -246,6 +318,9 @@ public final class DropStore {
                 Log.warn("reject evict failed name=" + name + " bytes=" + size);
             }
         }
+        if (removed > 0) {
+            invalidateUsageCache();
+        }
         return new Eviction(removed, freed);
     }
 
@@ -266,21 +341,30 @@ public final class DropStore {
      * @return 挪走的文件数（0 = 没有不合格的）
      */
     public static int rejectInvalid(long singleFileLimit, List<String> formats) {
-        File[] files = CatalogStore.musicDir().listFiles();
+        return rejectInvalid(CatalogScan.listFiles(CatalogStore.musicDir()), singleFileLimit, formats);
+    }
+
+    /**
+     * 同 {@link #rejectInvalid(long, List)}，但直接吃调用方已经列好的目录属性。
+     *
+     * <p>周期扫描在后台线程一次列目录、每文件读一次属性，随后把同一份属性交给扫描与投放口治理；
+     * 这里不再自己 `listFiles()` + 逐文件 stat。属性可能比真正挪移早几十毫秒：只对判成不合格的
+     * 候选再确认一次 `isFile()`，正在写的文件仍按属性里的 mtime 判 settle。
+     */
+    public static int rejectInvalid(List<CatalogScan.FileInfo> files, long singleFileLimit,
+                                    List<String> formats) {
         if (files == null) {
             return 0;
         }
+        long now = System.currentTimeMillis();
         int moved = 0;
-        for (File file : files) {
-            if (!file.isFile()) {
-                continue;
-            }
-            String name = file.getName();
+        for (CatalogScan.FileInfo info : files) {
+            String name = info.name;
             if (name.toLowerCase(Locale.ROOT).endsWith(StoreFiles.COPY_SUFFIX)) {
                 continue;
             }
             String reason;
-            long size = file.length();
+            long size = info.sizeBytes;
             if (!DropFormats.accepts(name, formats)) {
                 reason = "format";
             } else if (size > singleFileLimit) {
@@ -288,8 +372,13 @@ public final class DropStore {
             } else {
                 continue;
             }
-            if (isSettling(file)) {
+            if (info.mtimeMs > 0L && now - info.mtimeMs < SETTLE_MS) {
                 // 正在拷：这一轮不动它，拷完再看（否则会把半截文件挪走，留下一个写不进去的句柄）
+                continue;
+            }
+            File file = new File(CatalogStore.musicDir(), name);
+            if (!file.isFile()) {
+                // 列举之后已经被删 / 改名 / 换成目录：按当前盘面重来，别对旧现象做动作
                 continue;
             }
             // 字段名 ASCII、内容可读：这一行是管理员唯一能对上"我刚拷的那首去哪了"的线索
@@ -303,7 +392,7 @@ public final class DropStore {
                 Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 // 把 mtime 盖成"被拒收的时刻"：拒收区的淘汰按它从旧到新（见 planReject）。
                 // 原件自带的 mtime 是"这首歌多老"，对"哪份失败品该先删"没有意义
-                target.setLastModified(System.currentTimeMillis());
+                target.setLastModified(now);
                 moved++;
                 Log.warn("drop reject name=" + name + " bytes=" + size + " reason=" + reason
                     + (reason.equals("oversize") ? " limit=" + singleFileLimit : "")
@@ -315,6 +404,7 @@ public final class DropStore {
         }
         // 挪完当场收口：不这么做的话，一堆 40MiB 的失败品要等到 5 分钟后的节拍才被压回去
         if (moved > 0) {
+            invalidateUsageCache();
             enforceRejectLimit();
         }
         return moved;
@@ -329,44 +419,61 @@ public final class DropStore {
      *
      * @return 删掉的文件数与释放的字节
      */
-    public static synchronized Eviction enforceLimit() {
-        long limit = ServerSettings.bytes();
-        File[] files = CatalogStore.musicDir().listFiles();
+    public static Eviction enforceLimit() {
+        return enforceLimit(CatalogScan.listFiles(CatalogStore.musicDir()), ServerSettings.bytes());
+    }
+
+    /**
+     * 同 {@link #enforceLimit()}，但用调用方已经列好的目录属性——不重新枚举、不逐文件 stat。
+     *
+     * <p>调用方负责持有 {@code CatalogStore} 的类锁（登记时间 `addedAtOfName` 与索引是同一份状态）；
+     * 删除本身仍在这里做，且只在真的超限时发生。
+     */
+    public static Eviction enforceLimit(List<CatalogScan.FileInfo> files, long limit) {
         if (files == null) {
             return Eviction.NONE;
         }
+        long now = System.currentTimeMillis();
         List<DropCapacity.Item> items = new ArrayList<DropCapacity.Item>();
-        Map<String, File> byName = new HashMap<String, File>();
-        for (File file : files) {
-            if (!file.isFile() || !isOgg(file.getName())) {
+        Map<String, CatalogScan.FileInfo> byName = new HashMap<String, CatalogScan.FileInfo>();
+        for (CatalogScan.FileInfo info : files) {
+            if (!isOgg(info.name)) {
                 continue;
             }
-            if (isSettling(file)) {
+            if (info.mtimeMs > 0L && now - info.mtimeMs < SETTLE_MS) {
                 // 同上：正在拷贝的文件大小还在变，此刻淘汰它等于把一次拷贝搞坏
                 continue;
             }
-            long addedAt = CatalogStore.addedAtOfName(file.getName());
+            long addedAt = CatalogStore.addedAtOfName(info.name);
             // -1 = 还没登记（刚拷进来、哈希还没轮到）：当它是最新的，不然"刚放进来就被挤掉"
-            items.add(new DropCapacity.Item(file.getName(), file.length(),
+            items.add(new DropCapacity.Item(info.name, info.sizeBytes,
                 addedAt < 0L ? Long.MAX_VALUE : addedAt));
-            byName.put(file.getName(), file);
+            byName.put(info.name, info);
         }
         List<String> doomed = DropCapacity.plan(items, limit);
         if (doomed.isEmpty()) {
             if (DropCapacity.overLimit(items, limit)) {
-                Log.warn("drop over limit but nothing evictable files=" + items.size()
-                    + " limit=" + limit);
+                // 状态不变时按 60 秒限频，别按扫描间隔刷 latest.log（与 warnStrayFiles 同思路）
+                String key = items.size() + ":" + limit;
+                if (!key.equals(lastNoEvictableKey)
+                    || now - lastNoEvictableAtMs >= NO_EVICTABLE_WARN_MS) {
+                    lastNoEvictableKey = key;
+                    lastNoEvictableAtMs = now;
+                    Log.warn("drop over limit but nothing evictable files=" + items.size()
+                        + " limit=" + limit);
+                }
             }
             return Eviction.NONE;
         }
         int removed = 0;
         long freed = 0L;
         for (String name : doomed) {
-            File file = byName.get(name);
-            if (file == null) {
+            CatalogScan.FileInfo info = byName.get(name);
+            if (info == null) {
                 continue;
             }
-            long size = file.length();
+            File file = new File(CatalogStore.musicDir(), name);
+            long size = info.sizeBytes;
             if (file.delete()) {
                 removed++;
                 freed += size;
@@ -377,12 +484,15 @@ public final class DropStore {
                 Log.warn("drop evict failed name=" + name + " bytes=" + size);
             }
         }
+        if (removed > 0) {
+            invalidateUsageCache();
+        }
         return new Eviction(removed, freed);
     }
 
     /** 一次清空的结果：两处分开记账，回话与审计都说得出"各删了几份"。 */
     public static final class PurgeResult {
-        public static final PurgeResult NONE = new PurgeResult(0, 0L, 0, 0L);
+        public static final PurgeResult NONE = new PurgeResult(0, 0L, 0, 0L, 0, 0);
 
         /** 投放口删掉的文件数（受管的 `.ogg` / `.ogg.copy`）。 */
         public final int files;
@@ -390,12 +500,18 @@ public final class DropStore {
         /** 拒收区删掉的文件数（全部普通文件）。 */
         public final int rejectFiles;
         public final long rejectBytes;
+        /** 清之前看到的受管文件数 / 拒收区普通文件数（区分"本来就是空的"与"一份都没删掉"）。 */
+        public final int sawFiles;
+        public final int sawRejectFiles;
 
-        PurgeResult(int files, long bytes, int rejectFiles, long rejectBytes) {
+        PurgeResult(int files, long bytes, int rejectFiles, long rejectBytes,
+                    int sawFiles, int sawRejectFiles) {
             this.files = files;
             this.bytes = bytes;
             this.rejectFiles = rejectFiles;
             this.rejectBytes = rejectBytes;
+            this.sawFiles = sawFiles;
+            this.sawRejectFiles = sawRejectFiles;
         }
 
         /** 两处一份都没删掉（目录本来就空，或全都删不动）。 */
@@ -423,12 +539,14 @@ public final class DropStore {
     public static synchronized PurgeResult purge() {
         int files = 0;
         long bytes = 0L;
+        int sawFiles = 0;
         File[] drop = CatalogStore.musicDir().listFiles();
         if (drop != null) {
             for (File file : drop) {
                 if (!file.isFile() || !isManaged(file.getName())) {
                     continue;
                 }
+                sawFiles++;
                 long size = file.length();
                 if (file.delete()) {
                     files++;
@@ -440,12 +558,14 @@ public final class DropStore {
         }
         int rejectFiles = 0;
         long rejectBytes = 0L;
+        int sawRejectFiles = 0;
         File[] rejects = rejectDir().listFiles();
         if (rejects != null) {
             for (File file : rejects) {
                 if (!file.isFile()) {
                     continue;
                 }
+                sawRejectFiles++;
                 long size = file.length();
                 if (file.delete()) {
                     rejectFiles++;
@@ -456,12 +576,13 @@ public final class DropStore {
             }
         }
         if (files > 0 || rejectFiles > 0) {
+            invalidateUsageCache();
             // 字段名 ASCII：latest.log 是平台编码，中文 grep 不到
             Log.info("purge done drop-files=" + files + " drop-bytes=" + bytes
                 + " reject-files=" + rejectFiles + " reject-bytes=" + rejectBytes
                 + " (store/ untouched)");
         }
-        return new PurgeResult(files, bytes, rejectFiles, rejectBytes);
+        return new PurgeResult(files, bytes, rejectFiles, rejectBytes, sawFiles, sawRejectFiles);
     }
 
     /**
@@ -540,6 +661,7 @@ public final class DropStore {
             Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
             // 与原件的 mtime 无关：拒收区的淘汰问的是"哪份失败品最老"，不是"这首歌多老"
             target.setLastModified(System.currentTimeMillis());
+            invalidateUsageCache();
             Log.warn("store reject name=" + name + " bytes=" + bytes + " reason=" + reason
                 + " moved-to=" + target.getAbsolutePath());
             return true;

@@ -6,8 +6,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 
-import org.junit.Assume;
 import org.junit.Test;
+
+import com.ginka.explainstone.testutil.TestAudioSamples;
 
 /**
  * {@link OggCodec} 的字节级判定：手工构造 Ogg 页，覆盖"认得出 / 认不出 / 读不全 / 前面有垃圾"四类边界。
@@ -31,7 +32,7 @@ public class OggCodecTest {
         out[26] = 1;     // page_segments
         out[27] = (byte) packet.length; // 段表：一个包，长度 < 255
         System.arraycopy(packet, 0, out, 28, packet.length);
-        return out;
+        return TestOggPages.seal(out);
     }
 
     private static byte[] opusHead() {
@@ -40,6 +41,14 @@ public class OggCodecTest {
         System.arraycopy(magic, 0, head, 0, magic.length);
         head[8] = 1;  // version
         head[9] = 2;  // channels
+        return head;
+    }
+
+    private static byte[] opusHead(int version, int channels, int family) {
+        byte[] head = opusHead();
+        head[8] = (byte) version;
+        head[9] = (byte) channels;
+        head[18] = (byte) family;
         return head;
     }
 
@@ -126,24 +135,102 @@ public class OggCodecTest {
         assertEquals(Codec.UNKNOWN, OggCodec.detect((File) null));
     }
 
-    /** 真实 Vorbis（受 {@code EXPLAINSTONE_TEST_OGG} 控制，与解码用例同一个变量）。 */
+    /** 与 OpusHead / OggDuration 同一口径：6 声道（family 0 或 family 1）不算可播的 Opus。 */
     @Test
-    public void realVorbisFile() {
-        String path = System.getenv("EXPLAINSTONE_TEST_OGG");
-        Assume.assumeTrue("需要 EXPLAINSTONE_TEST_OGG 指向一个真实 ogg", path != null);
-        File file = new File(path);
-        Assume.assumeTrue(file.isFile());
-        assertEquals(Codec.VORBIS, OggCodec.detect(file));
+    public void multichannelOpusHeadIsUnknown() {
+        assertEquals(Codec.UNKNOWN, OggCodec.detect(page(opusHead(1, 6, 0)), 27 + 1 + 19));
+        assertEquals(Codec.UNKNOWN, OggCodec.detect(page(opusHead(1, 6, 1)), 27 + 1 + 19));
     }
 
-    /** 真实 Opus（{@code EXPLAINSTONE_TEST_OPUS}）。 */
+    /** 12–18 字节的截断头：以前只比对 8 字节魔数会认成 Opus，现在与 OpusHead.parse 同判。 */
+    @Test
+    public void truncatedOpusHeadIsUnknown() {
+        for (int len = 8; len < 19; len++) {
+            byte[] packet = new byte[len];
+            System.arraycopy(opusHead(), 0, packet, 0, len);
+            byte[] bytes = page(packet);
+            assertEquals("截断到 " + len + " 字节不应认成 Opus",
+                Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
+        }
+    }
+
+    /** 页 CRC 不对（与解码端 jogg 同口径）：探针不能把它认成可播。 */
+    @Test
+    public void corruptedPageCrcIsUnknown() {
+        byte[] bytes = page(opusHead());
+        bytes[bytes.length - 1] ^= 0x5A;
+        assertEquals(Codec.UNKNOWN, OggCodec.detect(bytes, bytes.length));
+    }
+
+    /**
+     * 真实 Vorbis：默认用仓库内置 6.5 秒夹具（{@code src/test/resources/audio/sample-vorbis.ogg}），
+     * 设了 {@code EXPLAINSTONE_TEST_OGG} 则改用外部文件（见 {@link TestAudioSamples}）。
+     */
+    @Test
+    public void realVorbisFile() {
+        assertEquals(Codec.VORBIS, OggCodec.detect(TestAudioSamples.vorbis()));
+    }
+
+    /** 真实 Opus：默认用内置夹具，设了 {@code EXPLAINSTONE_TEST_OPUS} 则改用外部文件。 */
     @Test
     public void realOpusFile() {
-        String path = System.getenv("EXPLAINSTONE_TEST_OPUS");
-        Assume.assumeTrue("需要 EXPLAINSTONE_TEST_OPUS 指向一个真实 opus ogg", path != null);
-        File file = new File(path);
-        Assume.assumeTrue(file.isFile());
-        assertEquals(Codec.OPUS, OggCodec.detect(file));
+        assertEquals(Codec.OPUS, OggCodec.detect(TestAudioSamples.opus()));
+    }
+
+    /**
+     * 探测窗口是前 8 KB：首个 {@code OggS} 落在窗口之外的文件按"认不出"处理（{@link OggCodec#detect(File)}），
+     * 而同一串字节整段交给内存入口时仍认得出——两条入口的边界要钉清楚。
+     */
+    @Test
+    public void headerBeyondProbeWindowIsUnknown() throws IOException {
+        byte[] body = page(opusHead());
+        byte[] bytes = new byte[OggCodec.PROBE_BYTES + body.length];
+        for (int i = 0; i < OggCodec.PROBE_BYTES; i++) {
+            bytes[i] = 'x';
+        }
+        System.arraycopy(body, 0, bytes, OggCodec.PROBE_BYTES, body.length);
+
+        File file = File.createTempFile("explainstone-codec-far", ".ogg");
+        try {
+            FileOutputStream out = new FileOutputStream(file);
+            try {
+                out.write(bytes);
+            } finally {
+                out.close();
+            }
+            assertEquals("8 KB 之外的首个页不应被探针读到", Codec.UNKNOWN, OggCodec.detect(file));
+        } finally {
+            if (!file.delete()) {
+                file.deleteOnExit();
+            }
+        }
+        assertEquals("内存入口看调用方给的全部字节，不受 8 KB 窗口限制",
+            Codec.OPUS, OggCodec.detect(bytes, bytes.length));
+    }
+
+    /** 垃圾在窗口之内（首个 OggS 偏移 100）时仍然认得出。 */
+    @Test
+    public void headerInsideProbeWindowIsRecognized() throws IOException {
+        byte[] body = page(opusHead());
+        byte[] bytes = new byte[100 + body.length];
+        for (int i = 0; i < 100; i++) {
+            bytes[i] = 'x';
+        }
+        System.arraycopy(body, 0, bytes, 100, body.length);
+        File file = File.createTempFile("explainstone-codec-near", ".ogg");
+        try {
+            FileOutputStream out = new FileOutputStream(file);
+            try {
+                out.write(bytes);
+            } finally {
+                out.close();
+            }
+            assertEquals(Codec.OPUS, OggCodec.detect(file));
+        } finally {
+            if (!file.delete()) {
+                file.deleteOnExit();
+            }
+        }
     }
 
     /**

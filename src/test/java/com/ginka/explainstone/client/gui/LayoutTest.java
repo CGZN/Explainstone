@@ -24,21 +24,22 @@ public class LayoutTest {
 
     @Test
     public void verticalTitleColumnSitsLeftOfTheSidebar() {
-        // 标题贴最左边，左栏让开一列（4.3.4）
-        assertEquals(Layout.PAD, Layout.titleLeft());
+        // 标题贴最左边，左栏让开一列（4.3.4）：钉具体数，不是把 Layout.PAD 再比一遍
+        assertEquals(6, Layout.titleLeft());
         // 具体数而不是再写一遍公式：公式由实现自己保证，测试要钉的是"结果是不是这个位置"
         assertEquals(18, Layout.sideLeft());
-        // 标题列宽够放一个全角字（旋转后占一个字高），左栏仍在留白之内
-        assertTrue(Layout.TITLE_W >= 9);
+        // 竖排标题列宽 12：旋转后占一个字高（9px）+ 与左栏的 3px 间隙
+        assertEquals(12, Layout.TITLE_W);
         // 整串旋转后按页面高度截断，没有"能排几个字"这回事
     }
 
     @Test
     public void contentTopIsTheSidebarTop() {
-        // 左侧第一格与右侧内容区从同一条线开始（4.3.1 的"上边缘对齐"）
-        assertEquals(Layout.SIDE_TOP, Layout.contentTop());
-        // 标题是最左边一列，顶部没有标题带，上留白与下留白同为 PAD
-        assertEquals(Layout.PAD, Layout.contentTop());
+        // 左侧第一格与右侧内容区从同一条线开始（4.3.1 的"上边缘对齐"）：公共顶边 6
+        assertEquals(6, Layout.SIDE_TOP);
+        assertEquals(6, Layout.contentTop());
+        // 标题是最左边一列，顶部没有标题带，上留白与下留白同为 6
+        assertEquals(6, Layout.PAD);
         // 列表行的网格再让 1px，边框才压在那条线上
         assertEquals(1, Layout.ROW_TOP);
     }
@@ -62,16 +63,15 @@ public class LayoutTest {
         // 36（标签）+ 60（框）+ 2（外框）= 98（列宽）
         assertEquals(98, Layout.SIDE_W);
         assertEquals(60, Layout.SIDE_FIELD_W);
-        assertEquals(Layout.SIDE_W,
-            Layout.SIDE_LABEL_W + Layout.SIDE_FIELD_W + Layout.FIELD_FRAME);
+        assertEquals(98, Layout.SIDE_LABEL_W + Layout.SIDE_FIELD_W + Layout.FIELD_FRAME);
     }
 
     @Test
     public void sideLabelColumnFitsTheWidestTranslatedLabel() {
-        // 9px 原版字体下英文 "Volume" 宽 33px（"Range" 30px），标签列留 36 才不会压到输入框
-        assertTrue(Layout.SIDE_LABEL_W >= 33);
-        // 中文两字 18px、英文最宽标签 33px 都放得下；输入框仍够显示三位数字（18px）
-        assertTrue(Layout.SIDE_FIELD_W >= 18);
+        // 9px 原版字体下英文 "Volume" 宽 33px（"Range" 30px），标签列 36 才不会压到输入框
+        assertEquals(36, Layout.SIDE_LABEL_W);
+        // 中文两字 18px、英文最宽标签 33px 都放得下；输入框 60 够显示三位数字（18px）
+        assertEquals(60, Layout.SIDE_FIELD_W);
     }
 
     @Test
@@ -85,8 +85,8 @@ public class LayoutTest {
 
     @Test
     public void zeroOrNegativeLineCountMeansOneLine() {
-        assertEquals(Layout.statusTop(240, 1), Layout.statusTop(240, 0));
-        assertEquals(Layout.statusTop(240, 1), Layout.statusTop(240, -3));
+        assertEquals(226, Layout.statusTop(240, 0));
+        assertEquals(226, Layout.statusTop(240, -3));
     }
 
     @Test
@@ -172,9 +172,13 @@ public class LayoutTest {
         // 背景框画在 listTop - 1，正好压住左栏第一格（「全局同步」）的上边缘
         int listTop = Layout.contentTop() + Layout.ROW_TOP;
         assertEquals(7, listTop);
-        assertEquals(Layout.rowsBottom(240, 1), Layout.rowsBottomFrom(listTop, 240, 1));
-        // 换成上传页口径（列表下方多一句进度）只是少一行，仍落在整格上
+        // 具体数：240 高、一行状态 → listBottom 220，(220-7)/12 = 17 行 → 7 + 204 = 211。
+        // 不能写 assertEquals(rowsBottom(...), rowsBottomFrom(...))——rowsBottom 就是这么转调的
+        assertEquals(211, Layout.rowsBottom(240, 1));
+        assertEquals(211, Layout.rowsBottomFrom(listTop, 240, 1));
+        // 换成上传页口径（列表下方多一句进度）只是少一行，仍落在整格上：209-7=202 → 16 行 → 199
         assertEquals(0, (Layout.rowsBottomFrom(listTop, 240, 2) - listTop) % Layout.ROW_H);
-        assertEquals(Layout.rowsBottom(240, 2), Layout.rowsBottomFrom(listTop, 240, 2));
+        assertEquals(199, Layout.rowsBottom(240, 2));
+        assertEquals(199, Layout.rowsBottomFrom(listTop, 240, 2));
     }
 }

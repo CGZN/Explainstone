@@ -1,7 +1,10 @@
 package com.ginka.explainstone.server;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -156,6 +159,43 @@ final class Ndjson {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {
+            tmp.delete();
+            throw e;
+        }
+    }
+
+    /** 流式内容（写到临时文件）：大快照不用先在内存里拼出整份 byte[]。 */
+    interface Writer {
+        void writeTo(OutputStream out) throws IOException;
+    }
+
+    /**
+     * 同 {@link #replace(File, byte[])}，但内容边编码边写进临时文件，写完再原子改名。
+     *
+     * <p>与字节版同样先写 `.tmp`：写一半失败（编码抛异常 / 盘满）会删掉临时文件，原文件不动。
+     *
+     * @return 最终文件字节数（写线程拿它更新基线）
+     */
+    static long replace(File file, Writer content) throws IOException {
+        createParent(file);
+        File tmp = new File(file.getPath() + ".tmp");
+        try {
+            try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                content.writeTo(out);
+            }
+            long total = tmp.length();
+            try {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicFailed) {
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            return total;
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
+        } catch (RuntimeException e) {
+            // 调用方用这个口子传编码失败（WriteQueue.EncodeFailure）：同样别在盘上留半份临时文件
             tmp.delete();
             throw e;
         }

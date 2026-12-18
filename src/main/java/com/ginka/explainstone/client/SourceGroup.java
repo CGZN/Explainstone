@@ -66,6 +66,8 @@ final class SourceGroup {
 
     TrackAnalysis analysis;
     AudioTrack audio;
+    /** 后台读盘/解容器中的打开任务（由 {@link PlaybackDriver} 写入，主线程消费）。 */
+    volatile PlaybackDriver.PendingOpen pendingOpen;
 
     SourceGroup(BlockPos pos, String track) {
         this.pos = pos;
@@ -171,6 +173,7 @@ final class SourceGroup {
     }
 
     void dispose() {
+        PlaybackDriver.cancelPendingOpen(this);
         if (audio != null) {
             audio.close();
             audio = null;

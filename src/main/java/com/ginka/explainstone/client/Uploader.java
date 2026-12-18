@@ -10,7 +10,9 @@ import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -58,7 +60,8 @@ import net.minecraft.util.text.event.ClickEvent;
  * <p><b>队列有上限，判据是配额</b>：再排一首之后"本会话已传 + 队列中 + 这一首"仍要在个人配额之内
  * （{@link UploadQuota}）。不限的话，排进去的那些只会挨个被服务端拒收，玩家得读一串同样的失败。
  *
- * <p>线程：除哈希在后台线程，其余全部在客户端主线程（与 {@link FileFetcher} 同一套约定）。
+ * <p>线程：哈希、提交时的 Ogg 页头探测、分片读取都在各自的后台单线程；状态机、队列与发包
+ * 全部在客户端主线程（与 {@link FileFetcher} 同一套约定）。
  */
 public final class Uploader {
 
@@ -110,7 +113,22 @@ public final class Uploader {
          */
         boolean confirmed;
         TrackId id;
-        RandomAccessFile in;
+        /** 已被后台派去读、还没回主线程的下一片索引（主线程记账）。 */
+        int readNext;
+        int readsInFlight;
+        /** 后台读失败 / 任务作废后不再接收结果。 */
+        boolean readFailed;
+        /** 主线程已收到的、按 index 排好序的待发块，以及乱序暂存的块（同线程 IO 一般不会乱序）。 */
+        final Deque<ReadChunk> ready = new ArrayDeque<ReadChunk>();
+        final Map<Integer, ReadChunk> buffered = new TreeMap<Integer, ReadChunk>();
+        int nextResult;
+        /**
+         * 后台读线程专用句柄：打开 / seek / 读 / 关闭都在 {@code explainstone-upload-io} 线程里。
+         * 主线程不直接碰它，只置 {@link #readerReleased} 并排一个关闭任务。
+         */
+        volatile RandomAccessFile ioIn;
+        /** 任务收尾后为 true：后台任务看到就放弃，关闭任务负责收掉句柄。 */
+        volatile boolean readerReleased;
         int nextChunk;
         int chunkCount;
         int phase = PHASE_CHECKING;
@@ -152,6 +170,19 @@ public final class Uploader {
         }
     }
 
+    /** 后台读线程交回主线程的一块：{@code error != null} 表示这一片读失败。 */
+    private static final class ReadChunk {
+        final int index;
+        final byte[] data;
+        final String error;
+
+        ReadChunk(int index, byte[] data, String error) {
+            this.index = index;
+            this.data = data;
+            this.error = error;
+        }
+    }
+
     /** 正在占用上传通道的那一首（可能还在算哈希 / 等确认，不一定已经在发片）。 */
     private static Job job;
     /**
@@ -164,6 +195,23 @@ public final class Uploader {
         thread.setDaemon(true);
         return thread;
     });
+    /**
+     * 上传分片读的**单线程**：原来每 tick 在主线程 seek/readFully 4×28KB，慢盘或网络盘上直接卡帧。
+     * 现在只在这里打开句柄、按偏移读块，读完交回主线程发包；同一任务内按 FIFO 保序。
+     */
+    private static final ExecutorService IO = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "explainstone-upload-io");
+        thread.setDaemon(true);
+        return thread;
+    });
+    /** 提交时的 Ogg 页头探测（读 8KB）：从点击那一刻的主线程挪到独立后台线程。 */
+    private static final ExecutorService PROBE = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "explainstone-upload-probe");
+        thread.setDaemon(true);
+        return thread;
+    });
+    /** 后台最多预读几块（8×28KB≈224KB）：够主线程连续发几 tick，又不会把整个文件读进内存。 */
+    private static final int PREFETCH_CHUNKS = 8;
     /**
      * 排队中的任务，FIFO。**界面上的「等待上传」就是这张表**：排了几首就有几行。
      *
@@ -455,12 +503,8 @@ public final class Uploader {
         // 内容却不是（最常见的是 mp3 改名，或只在开头塞了 `OggS` 的垃圾），服务端收齐后会拒收。
         // 这里**不阻断**（玩家可能就是想在服务端那边拿个明确的"不收"），
         // 但必须当场说一句，别让他等十几秒才看到失败。
-        if (!OggProbe.looksLikeOgg(file)) {
-            notify(quiet, GuiText.format("msg.explainstone.upload.not_ogg_hint", name));
-            // 日志字段名一律 ASCII：客户端 latest.log 是平台编码（中文 Windows = GBK），中文 grep 不到
-            Log.warn("upload warn not-ogg name=" + name + " size=" + size
-                + " (upload continues, the server will reject it)");
-        }
+        // 探测读 8KB 页头放后台线程：放在这里同步读会把"点一下上传"变成主线程磁盘等待。
+        checkOggAsync(file, name, size, quiet);
         boolean busy = job != null || !queue.isEmpty();
         // **同一首不排第二遍**：双击同一行、或界面点了之后自动上传又挑中它，
         // 都会走成"传完再传一遍"，然后在聊天栏里多出一条"已经有这份内容"。
@@ -872,10 +916,12 @@ public final class Uploader {
             // 就会被自己判死（28KB × 4/tick ≈ 2.2MB/s，14 秒才传完）。
             current.lastTick = tick;
             for (int i = 0; i < CHUNKS_PER_TICK; i++) {
-                if (!sendOne(current)) {
-                    return;
+                if (!sendReady(current)) {
+                    break;
                 }
             }
+            // 本 tick 发掉几块后补足后台预读窗口（没发掉也会因总账不变而立刻返回）
+            pumpReads(current);
             return;
         }
         // 等回话（受理 / 收尾，以及未知相位的兜底）
@@ -917,11 +963,10 @@ public final class Uploader {
         current.lastTick = tick;
         switch (message.code()) {
             case PacketUploadReply.ACCEPT:
-                if (!openInput(current)) {
-                    fail(current, GuiText.format("msg.explainstone.upload.read_failed", current.name));
-                    return;
-                }
+                // 句柄不在这里主线程打开：分片读取交给后台 IO 线程，下一 tick 起按就绪的块发
                 current.phase = PHASE_SENDING;
+                current.lastTick = tick;
+                pumpReads(current);
                 return;
             case PacketUploadReply.DONE:
                 finish(current);
@@ -1035,11 +1080,48 @@ public final class Uploader {
 
     // ------------------------------------------------------------------ 内部
 
-    /** 发一片；返回 false = 这一轮该停下了（发完了 / 出错）。 */
-    private static boolean sendOne(Job current) {
-        if (current.in == null) {
-            return false;
+    /**
+     * 提交时异步看一眼是不是真 Ogg（与投放口 / 准入门槛同一口径）。
+     *
+     * <p>原来在主线程直接读 8KB（{@code OggProbe.looksLikeOgg}），点一下上传就多一次同步磁盘读；
+     * 现在放进后台线程，结论仍用同一句提示写回界面/聊天栏（{@code notify} 必须回主线程）。
+     */
+    private static void checkOggAsync(final File file, final String name, final long size,
+                                      final boolean quiet) {
+        try {
+            PROBE.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (OggProbe.looksLikeOgg(file)) {
+                        return;
+                    }
+                    Log.warn("upload warn not-ogg name=" + name + " size=" + size
+                        + " (upload continues, the server will reject it)");
+                    final Minecraft minecraft = Minecraft.getMinecraft();
+                    if (minecraft == null) {
+                        return;
+                    }
+                    minecraft.addScheduledTask(new Runnable() {
+                        @Override
+                        public void run() {
+                            Uploader.notify(quiet,
+                                GuiText.format("msg.explainstone.upload.not_ogg_hint", name));
+                        }
+                    });
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // 关停中：一句提示不值得阻塞退出
         }
+    }
+
+    /**
+     * 发一块后台已读好的分片；返回 false = 这一轮该停下了（没块就绪 / 该转等收尾 / 出错）。
+     *
+     * <p>顺序与旧 {@code sendOne} 一致：先看是不是发完了（发 {@code DONE} 转等回执），再从队列取下一块。
+     * 区别只在"块从哪来"——后台读好后排队，主线程不再自己做 seek/read。
+     */
+    private static boolean sendReady(Job current) {
         if (current.nextChunk >= current.chunkCount) {
             // 片发完了：显式收尾，等服务端复核 sha1 再登记
             current.phase = PHASE_WAIT_DONE;
@@ -1047,18 +1129,23 @@ public final class Uploader {
             ModNetwork.sendToServer(new PacketUploadDone(current.id));
             return false;
         }
-        int index = current.nextChunk;
-        int length = ChunkPlan.chunkLength(index, current.size, ChunkPlan.CHUNK_BYTES);
-        byte[] data = new byte[length];
-        try {
-            current.in.seek(ChunkPlan.chunkStart(index, ChunkPlan.CHUNK_BYTES));
-            current.in.readFully(data);
-        } catch (IOException e) {
-            fail(current, GuiText.format("msg.explainstone.upload.read_failed",
-                String.valueOf(e.getMessage())));
+        if (current.ready.isEmpty()) {
             return false;
         }
-        ModNetwork.sendToServer(new PacketUploadChunk(current.id, index, data));
+        ReadChunk chunk = current.ready.pollFirst();
+        if (chunk.error != null) {
+            current.readFailed = true;
+            fail(current, GuiText.format("msg.explainstone.upload.read_failed", chunk.error));
+            return false;
+        }
+        if (chunk.index != current.nextChunk) {
+            // 同线程顺序读理论上不会乱序；真出现就停下，绝不把片发到错的位置
+            current.readFailed = true;
+            fail(current, GuiText.format("msg.explainstone.upload.read_failed",
+                "chunk " + chunk.index + " expected " + current.nextChunk));
+            return false;
+        }
+        ModNetwork.sendToServer(new PacketUploadChunk(current.id, chunk.index, chunk.data));
         current.nextChunk++;
         // "上传中"只在日志里报一次，而且只对"不止一片"的文件报：聊天栏里界面已经显示「上传中」，
         // 单片的歌三条消息连着出只是噪音（附录 F 的「聊天栏 vs 日志」）
@@ -1070,16 +1157,95 @@ public final class Uploader {
         return true;
     }
 
-    private static boolean openInput(Job current) {
-        // 服务端可能重复回 ACCEPT（回话重发 / 客户端重试）：这里会再开一次。先关掉上一个，
-        // 否则那个 RandomAccessFile 再没人关——收尾只关最后这一个（见 closeQuietly）。
-        closeQuietly(current);
-        try {
-            current.in = new RandomAccessFile(current.file, "r");
-            return true;
-        } catch (IOException e) {
-            return false;
+    /** 给后台派读任务，保持"待发 + 在途"不超过 {@link #PREFETCH_CHUNKS} 块。 */
+    private static void pumpReads(final Job current) {
+        if (current.readerReleased || current.readFailed) {
+            return;
         }
+        while (current.ready.size() + current.buffered.size() + current.readsInFlight < PREFETCH_CHUNKS
+            && current.readNext < current.chunkCount) {
+            final int index = current.readNext++;
+            final int length = ChunkPlan.chunkLength(index, current.size, ChunkPlan.CHUNK_BYTES);
+            current.readsInFlight++;
+            try {
+                IO.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        readChunk(current, index, length);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                current.readsInFlight--;
+                current.readNext--;
+                current.readFailed = true;
+                fail(current, GuiText.format("msg.explainstone.upload.read_failed",
+                    String.valueOf(e.getMessage())));
+                return;
+            }
+        }
+    }
+
+    /** 只在 {@code explainstone-upload-io} 线程跑：打开句柄（懒打开）、定位、读一块，然后交回主线程。 */
+    private static void readChunk(final Job target, final int index, final int length) {
+        if (target.readerReleased) {
+            return;
+        }
+        byte[] data = null;
+        String error = null;
+        try {
+            if (target.ioIn == null) {
+                target.ioIn = new RandomAccessFile(target.file, "r");
+            }
+            target.ioIn.seek(ChunkPlan.chunkStart(index, ChunkPlan.CHUNK_BYTES));
+            data = new byte[length];
+            target.ioIn.readFully(data);
+        } catch (IOException e) {
+            error = String.valueOf(e.getMessage());
+        }
+        final ReadChunk result = new ReadChunk(index, data, error);
+        final Minecraft minecraft = Minecraft.getMinecraft();
+        if (minecraft == null) {
+            return;
+        }
+        minecraft.addScheduledTask(new Runnable() {
+            @Override
+            public void run() {
+                onChunkRead(target, result);
+            }
+        });
+    }
+
+    /** 主线程收下一块读结果：按索引排进待发队列；出错就整任务失败（与旧同步读失败同一出口）。 */
+    private static void onChunkRead(Job target, ReadChunk result) {
+        if (job != target || target.readerReleased) {
+            return;
+        }
+        target.readsInFlight--;
+        if (target.readFailed) {
+            return;
+        }
+        if (result.error != null) {
+            target.readFailed = true;
+            target.ready.clear();
+            target.buffered.clear();
+            fail(target, GuiText.format("msg.explainstone.upload.read_failed", result.error));
+            return;
+        }
+        if (result.index == target.nextResult) {
+            target.ready.addLast(result);
+            target.nextResult++;
+            while (true) {
+                ReadChunk waiting = target.buffered.remove(Integer.valueOf(target.nextResult));
+                if (waiting == null) {
+                    break;
+                }
+                target.ready.addLast(waiting);
+                target.nextResult++;
+            }
+        } else {
+            target.buffered.put(Integer.valueOf(result.index), result);
+        }
+        pumpReads(target);
     }
 
     private static void finish(Job current) {
@@ -1166,14 +1332,36 @@ public final class Uploader {
         }
     }
 
-    private static void closeQuietly(Job current) {
-        if (current.in != null) {
+    /**
+     * 收掉一个任务的读线程状态：置作废标记（在途/排队的读任务看到就放弃），并把句柄关闭
+     * 排给后台 IO 线程——句柄只在 IO 线程里开关，主线程不碰磁盘。重复调用无害。
+     */
+    private static void closeQuietly(final Job current) {
+        current.readerReleased = true;
+        current.ready.clear();
+        current.buffered.clear();
+        try {
+            IO.execute(new Runnable() {
+                @Override
+                public void run() {
+                    closeIo(current);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // 关停中：执行器不再接任务，只能就地关（极少见）
+            closeIo(current);
+        }
+    }
+
+    private static void closeIo(Job target) {
+        RandomAccessFile in = target.ioIn;
+        target.ioIn = null;
+        if (in != null) {
             try {
-                current.in.close();
+                in.close();
             } catch (IOException ignored) {
                 // 只读句柄，关不掉不影响结论
             }
-            current.in = null;
         }
     }
 

@@ -1,6 +1,12 @@
 package com.ginka.explainstone.server;
 
+import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -301,50 +307,55 @@ final class HistoryIndex {
     /**
      * 拍一份全量快照（主线程）：把分组/事件复制成不可变数据，之后不再看 {@code history}。
      *
-     * <p>{@link History#groups()} 本身已是深拷贝，这里再取一层是因为快照要在**后台线程**上编码，
-     * 而 {@code Group} 的字段不可变，直接持有就够——复制只是为了把 {@code earlier} 固定下来。
+     * <p>{@link History#groups()} 本身已把分组和事件列表深拷贝成独立对象，而 {@code History.Group}
+     * 的字段不可变、没有对外改事件的方法——直接持有这份拷贝就够。旧实现又在外面抄了一层
+     * {@code GroupCopy}（同一份数据复制两遍）。编码也改成流式（{@link #encodeTo}）：写线程
+     * 一边格式化一边写入临时文件，不再在堆里同时压着 StringBuilder、String 与 byte[]。
      */
     static WriteQueue.Snapshot compacted(History history) {
         if (history == null) {
             return null;
         }
-        final List<GroupCopy> groups = new ArrayList<GroupCopy>();
-        for (History.Group group : history.groups()) {
-            GroupCopy copy = new GroupCopy();
-            copy.id = group.id().hex();
-            copy.earlier = group.earlier();
-            for (History.Event event : group.events()) {
-                copy.events.add(event);
-            }
-            groups.add(copy);
-        }
+        // groups() 返回的组已是拷贝：外部拿不到可改它的引用
+        final List<History.Group> groups = history.groups();
         return new WriteQueue.Snapshot() {
             @Override
             public byte[] encode() {
-                StringBuilder builder = new StringBuilder(MARKER.length() + groups.size() * 800);
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try {
+                    encodeTo(bytes);
+                } catch (IOException e) {
+                    // ByteArrayOutputStream 不会抛 IO 异常；真发生只能是 JDK 层异常，按运行时错误抛出
+                    throw new RuntimeException(e);
+                }
+                return bytes.toByteArray();
+            }
+
+            @Override
+            public void encodeTo(OutputStream out) throws IOException {
+                BufferedWriter writer = new BufferedWriter(
+                    new OutputStreamWriter(out, StandardCharsets.UTF_8), 8192);
                 // 空历史也要有这一行，否则它和"被清空"长得一模一样
-                builder.append(MARKER);
-                for (GroupCopy group : groups) {
-                    for (History.Event event : group.events) {
-                        builder.append("{\"op\":\"").append(OP_EVENT).append("\",\"id\":\"")
-                            .append(group.id).append("\",\"earlier\":").append(group.earlier)
+                writer.write(MARKER);
+                StringBuilder row = new StringBuilder(160);
+                for (History.Group group : groups) {
+                    String idHex = group.id().hex();
+                    int earlier = group.earlier();
+                    for (History.Event event : group.events()) {
+                        row.setLength(0);
+                        row.append("{\"op\":\"").append(OP_EVENT).append("\",\"id\":\"")
+                            .append(idHex).append("\",\"earlier\":").append(earlier)
                             .append(",\"at\":").append(event.atMs())
                             .append(",\"kind\":").append(GSON.toJson(event.kind().id()))
                             .append(",\"name\":").append(GSON.toJson(event.name()))
                             .append(",\"who\":").append(GSON.toJson(event.who()))
                             .append("}\n");
+                        writer.append(row);
                     }
                 }
-                return builder.toString().getBytes(StandardCharsets.UTF_8);
+                writer.flush();
             }
         };
-    }
-
-    /** 组的一份不可变副本（压缩用）。 */
-    private static final class GroupCopy {
-        String id;
-        int earlier;
-        final List<History.Event> events = new ArrayList<History.Event>();
     }
 
     /** 重放时的聚合累加器。 */

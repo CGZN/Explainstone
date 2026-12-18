@@ -186,7 +186,7 @@ src/main/java/com/ginka/explainstone/
 - 本模组的“讲解石”美术作品由 [Explanation-Stone](https://github.com/Mcking-Gong/Explanation-Stone) 修改而来，其作者是 [Mcking-Gong](https://github.com/Mcking-Gong)。
 - 讲解石的纹理素材的著作权属于 Mojang。
 - 构建基于 Minecraft Forge 与 MCP，遵循它们各自的许可。
-- Opus 解码使用 **Concentus**，其类被打包进主 jar；许可证全文见 jar 根目录的 `LICENSE-concentus.txt`。
+- Opus 解码使用 **Concentus**（1.0.2），其类被打包进主 jar；Explainstone 对其做了本地修改（安全补丁 P1，见 [`libs/CONCENTUS-PATCHES.md`](libs/CONCENTUS-PATCHES.md)，修改标记也随 jar 内 `META-INF/explainstone/concentus-patch.txt` 提供）；许可证全文见 jar 根目录的 `LICENSE-concentus.txt`。
 - 如果对本仓库有异议，请与本作者联系。
 
 ## 反馈

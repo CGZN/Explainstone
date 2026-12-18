@@ -1,6 +1,8 @@
 package com.ginka.explainstone.audio.openal;
 
 import com.ginka.explainstone.media.Codec;
+import com.ginka.explainstone.media.OggDuration;
+import com.ginka.explainstone.testutil.TestAudioSamples;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -8,7 +10,6 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 
-import org.junit.Assume;
 import org.junit.Test;
 
 import com.ginka.explainstone.audio.PcmSource;
@@ -18,13 +19,13 @@ import com.ginka.explainstone.audio.TrackAnalysis;
 /**
  * 用**真实 ogg**验证解码链（流式解码的核心风险点）。
  *
- * <p>为什么走环境变量而不是放进 {@code src/test/resources}：一首 4MB 的音频不该进仓库。
- * 本设备验证时这样跑：
+ * <p>默认样本是仓库内置的 6.5 秒 Vorbis 夹具（{@link TestAudioSamples#vorbis()}，
+ * 12.9 KB 的自生成正弦波，见该类注释的 ffmpeg 命令），**默认套件不再跳过**这组用例。
+ * 想验证某首具体曲目时，设置 {@code EXPLAINSTONE_TEST_OGG} 指向它即可覆盖夹具：
  * <pre>
  *   EXPLAINSTONE_TEST_OGG="D:/PCL2/.minecraft/versions/1.12.2-Forge_Dev/config/explainstone/music/C418 - Sweden.ogg" \
  *     gradle test --tests "com.ginka.explainstone.audio.openal.StreamingDecodeTest" --offline
  * </pre>
- * 没设变量时这条用例自动跳过（{@link Assume}），CI/别人的机器上不会红。
  *
  * <p>它覆盖三件事，任何一件坏了都会表现为"点了播放没声音"：
  * <ol>
@@ -36,14 +37,8 @@ import com.ginka.explainstone.audio.TrackAnalysis;
  */
 public class StreamingDecodeTest {
 
-    private static final String ENV = "EXPLAINSTONE_TEST_OGG";
-
     private File sample() {
-        String path = System.getenv(ENV);
-        Assume.assumeTrue("未设置 " + ENV + "，跳过真实音频用例", path != null && !path.isEmpty());
-        File file = new File(path);
-        Assume.assumeTrue("文件不存在: " + path, file.isFile());
-        return file;
+        return TestAudioSamples.vorbis();
     }
 
     @Test
@@ -75,6 +70,31 @@ public class StreamingDecodeTest {
         } finally {
             source.close();
         }
+    }
+
+    /** 页头算出的时长（OggDuration）必须与整段真实解码一致：两条时长口径不能各说各话。 */
+    @Test
+    public void headerDurationMatchesRealDecode() throws Exception {
+        File file = sample();
+        long headerMs = OggDuration.durationMsOf(file);
+        assertTrue("页头应能算出时长（正数）", headerMs > 0L);
+        PcmSource source = OggFile.open(file).newStream();
+        long decodedMs;
+        try {
+            byte[] buffer = new byte[16 * 1024];
+            long bytes = 0L;
+            while (true) {
+                int read = source.read(buffer);
+                if (read < 0) {
+                    break;
+                }
+                bytes += read;
+            }
+            decodedMs = bytes * 1000L / (2L * source.channels() * source.sampleRate());
+        } finally {
+            source.close();
+        }
+        assertEquals("页头时长应与真实解码时长一致（100ms 容差）", decodedMs, headerMs, 100L);
     }
 
     @Test

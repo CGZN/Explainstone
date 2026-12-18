@@ -211,6 +211,30 @@ public class SpeakerTileEntityNbtTest {
      * 提交同一份列表不该抬 {@code listVersion}（否则客户端会被白拉一遍名单）；
      * 内容真的变了才 +1。
      */
+    /** 单曲循环每绕一圈：锚点挪到"现在"、进度归零，但时长与播放状态不动。 */
+    @Test
+    public void restartTimelineRewindsAnchorAndKeepsDuration() {
+        NBTTagList list = new NBTTagList();
+        list.appendTag(new NBTTagString("a.ogg"));
+        NBTTagCompound tag = new NBTTagCompound();
+        tag.setTag("Tracks", list);
+        tag.setInteger("State", PlaybackState.PLAYING.ordinal());
+        tag.setLong("Anchor", 10L);
+        tag.setLong("ElapsedMs", 0L);
+        tag.setLong("DurationMs", 3000L);
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(BlockPos.ORIGIN);
+        tile.readFromNBT(tag);
+        assertEquals(2500L, tile.elapsedMs(60L));
+
+        tile.restartTimeline(100L);
+
+        assertEquals(PlaybackState.PLAYING, tile.state());
+        assertEquals("重播后从现在重新计时", 100L, tile.anchorTick());
+        assertEquals(0L, tile.elapsedMs(100L));
+        assertEquals("时长保留", 3000L, tile.durationMs());
+    }
+
     @Test
     public void sameTracksDoNotBumpListVersion() {
         SpeakerTileEntity tile = new SpeakerTileEntity();

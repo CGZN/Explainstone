@@ -13,7 +13,7 @@ apply plugin: 'net.minecraftforge.gradle'
 apply plugin: 'eclipse'
 apply plugin: 'maven-publish'
 
-version = '6.2.10'
+version = '6.2.16'
 group = 'com.ginka.explainstone'
 archivesBaseName = 'explainstone'
 
@@ -107,9 +107,11 @@ dependencies {
     testImplementation files('libs/junit-4.13.2.jar', 'libs/hamcrest-core-1.3.jar')
 
     // Concentus 1.0.2：纯 Java 的 Opus 解码器（BSD-3，jar 根有 LICENSE-concentus.txt）。
+    // **本 jar 已被修改过**：打了 CVE-2017-0381 的 NLSF 饱和加法补丁（patch P1），
+    // 详见 libs/CONCENTUS-PATCHES.md；jar 内 META-INF/explainstone/concentus-patch.txt 有标记。
     // 同样走 libs/ 而不是 Maven 坐标——断网构建解析不了远程依赖。
     // 除了这些类，它一个外部依赖都没有，摊进来不会连带别的 jar。
-    embed files('libs/concentus-1.0.2.jar')
+    embed files('libs/concentus-1.0.2-explainstone1.jar')
 
     // You may put jars on which you depend on in ./libs or you may define them like so..
     // compile "some.group:artifact:version:classifier"

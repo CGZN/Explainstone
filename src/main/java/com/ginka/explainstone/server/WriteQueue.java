@@ -3,6 +3,7 @@ package com.ginka.explainstone.server;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.logic.WriteSchedule;
@@ -42,8 +43,10 @@ import com.ginka.explainstone.util.Log;
  * {@link #dropLegacyWhenWritten} 的标记把它删掉。删之前它是唯一能回滚的副本——所以顺序只能是
  * "先写成功，再删"，反过来一旦压缩失败就两份都没了。
  *
- * <p><b>线程</b>：单线程 {@code explainstone-writer}，daemon。停服时
+ * <p><b>线程与换世界</b>：单线程 {@code explainstone-writer}，daemon。停服时
  * {@link #flushAndWait(long)} 由主线程调用（这是唯一会等它的地方，等不到就打一行 timeout 继续走）。
+ * 调用方随后（{@code CatalogStore.reset()}）用 {@link #resetEpoch()} 清空三槽并推进代次：
+ * 旧世界还没落盘 / 正在编码的任务在落盘前发现代次不符就放弃，新世界的追加不会被旧快照盖住。
  */
 public final class WriteQueue {
 
@@ -56,6 +59,15 @@ public final class WriteQueue {
     public interface Snapshot {
         /** 序列化成要原样写进文件的字节。在写线程上调用。 */
         byte[] encode();
+
+        /**
+         * 流式写出同一份内容（写线程调）：默认走 {@link #encode()} 再写出；内容可能很大时
+         * （历史快照最多 1024 组 × 32 条）可覆写它，一边格式化一边写盘，不必先在堆里拼出
+         * 整份 byte[]（再和后续追加行拼一份 payload，峰值会到 2–3 倍）。
+         */
+        default void encodeTo(OutputStream out) throws IOException {
+            out.write(encode());
+        }
     }
 
     /**
@@ -102,6 +114,11 @@ public final class WriteQueue {
      * 由调用方（{@code CatalogStore.flushDeferred}）拍一份全量重新落盘。
      */
     private static final long REBUILD_NEEDED = -3L;
+    /**
+     * 任务属于上一个世界（代次已变）：不写盘、不动任何状态（见 {@link #resetEpoch()}）。
+     * 与 {@link #ENCODE_FAILED} / {@link #REBUILD_NEEDED} 一样只在写线程与 {@link #loop()} 之间传。
+     */
+    private static final long ABANDONED = -4L;
     /** 超过这个耗时就记一行 warn：盘开始变慢是"服务器周期性一顿"最早的信号。 */
     private static final long SLOW_WRITE_MS = 200L;
     /**
@@ -176,6 +193,16 @@ public final class WriteQueue {
     /** 正在写的份数（0/1）：{@link #flushAndWait(long)} 要等它归零。 */
     private static int inFlight;
     private static Thread worker;
+    /**
+     * 世界代次：{@link #resetEpoch()} 递增。任务携带取走那一刻的代次；写盘前 / 编码结束提交前
+     * 代次对不上就整份放弃，完成后也不改任何基线 / 统计 / 标志。
+     *
+     * <p>为什么需要：停服 / 换存档前 {@code flushAndWait(5000)} 超时后主线程必须继续走，但旧世界
+     * 排在槽里（或正在编码）的追加 / 全量不能在新世界启动后落进同一份 {@code index.ndjson}——
+     * 迟到的一份旧快照会把新索引整份盖回上一个世界。换世界时调用方在 flush 之后调
+     * {@link #resetEpoch()} 清空三槽并推进代次。
+     */
+    private static int epoch;
 
     private WriteQueue() {
     }
@@ -426,6 +453,55 @@ public final class WriteQueue {
     }
 
     /**
+     * 换世界 / 停服等不到落盘时的隔离：**清空三槽、基线与待写任务，并推进代次**。
+     *
+     * <p>调用方（{@code CatalogStore.reset()}）已经先试过 {@link #flushAndWait(long)}；只有等不到 /
+     * 已超时的时候，旧世界残留的追加 / 全量任务才会继续待着。推进代次后：
+     * <ul>
+     *   <li>槽里还没被取走的任务全部清掉（它们写的是旧世界的内容）；</li>
+     *   <li>已经在写线程上、还没落到盘的任务，在真正写盘前 / 编码结束提交前发现代次不符就放弃
+     *       （临时文件清掉），完成后也不回写基线或任何标志；</li>
+     *   <li>{@link #BASE} 清零：新世界第一次 {@code noteBaseline} 之前不会用旧世界的大小去判
+     *       "文件被截断"。</li>
+     * </ul>
+     *
+     * <p>只清队列与基线，**不删盘上文件**：重建与压缩仍由新世界自己的看门狗 / 提交决定。
+     */
+    public static void resetEpoch() {
+        synchronized (LOCK) {
+            epoch++;
+            for (int i = 0; i < SLOTS; i++) {
+                WHEN[i] = new WriteSchedule(DEBOUNCE_MS, MAX_WAIT_MS);
+                APPEND[i] = new ByteArrayOutputStream();
+                APPENDED[i] = 0L;
+                COMPACT[i] = null;
+                COMPACT_BYTES[i] = 0L;
+                COMPACTING[i] = false;
+                RETRIED[i] = false;
+                BASE[i] = 0L;
+                REBUILD[i] = false;
+                BASELINE_STUCK[i] = false;
+                LEGACY_DROP[i] = false;
+            }
+            LOCK.notifyAll();
+        }
+    }
+
+    /** 这个任务还属于当前世界吗（调用方须持有 {@link #LOCK}）。 */
+    private static boolean isCurrent(int taskEpoch) {
+        return taskEpoch == epoch;
+    }
+
+    /** 写线程上确认任务代次仍是当前世界；不是就抛 {@link Abandoned} 终止写盘（不删原文件）。 */
+    private static void checkEpoch(int taskEpoch) {
+        synchronized (LOCK) {
+            if (!isCurrent(taskEpoch)) {
+                throw new Abandoned();
+            }
+        }
+    }
+
+    /**
      * 把攒着的全部写掉，并等它们落盘（**只在停服/换存档时调**）。
      *
      * <p>为什么必须等：写盘搬进后台之后，"内存已经改了"不再等于"盘上已经有了"。停服这一下要是
@@ -554,13 +630,31 @@ public final class WriteQueue {
         final byte[] lines;
         /** 取走任务那一刻 {@link #APPENDED} 的值：写成功后减掉它，压缩期间新提交的增量才不会被误清零。 */
         final long appendedAtTake;
+        /** 取走任务那一刻的世界代次；与 {@link #epoch} 对不上就放弃（见 {@link #resetEpoch()}）。 */
+        final int epoch;
 
-        Task(Kind kind, boolean compact, Snapshot snapshot, byte[] lines, long appendedAtTake) {
+        Task(Kind kind, boolean compact, Snapshot snapshot, byte[] lines, long appendedAtTake,
+             int epoch) {
             this.kind = kind;
             this.compact = compact;
             this.snapshot = snapshot;
             this.lines = lines;
             this.appendedAtTake = appendedAtTake;
+            this.epoch = epoch;
+        }
+    }
+
+    /** 快照编码把内容写坏了（内容问题，不是 IO 失败）：从流式写回调里抛给 {@link #write(Task)} 分辨。 */
+    private static final class EncodeFailure extends RuntimeException {
+        EncodeFailure(Throwable cause) {
+            super(cause);
+        }
+    }
+
+    /** 写线程发现任务已经属于上一个世界（{@link #resetEpoch()}）：终止本次写出并静默丢掉。 */
+    private static final class Abandoned extends RuntimeException {
+        Abandoned() {
+            super("write queue epoch changed");
         }
     }
 
@@ -642,13 +736,13 @@ public final class WriteQueue {
         WHEN[slot].take();
         if (snapshot != null) {
             COMPACTING[slot] = true;
-            return new Task(kind, true, snapshot, lines, appended);
+            return new Task(kind, true, snapshot, lines, appended, epoch);
         }
         if (lines.length == 0) {
             // 没有内容可写（只可能发生在"提交了空数组"这种调用上）：丢掉这次调度
             return null;
         }
-        return new Task(kind, false, null, lines, appended);
+        return new Task(kind, false, null, lines, appended, epoch);
     }
 
     /** 取走累积器里的字节并换一个新的（调用方必须持有 {@link #LOCK}）。 */
@@ -729,9 +823,19 @@ public final class WriteQueue {
                 inFlight--;
                 int slot = task.kind.ordinal();
                 String name = task.kind.fileName;
+                if (task.epoch != epoch) {
+                    // 换世界了：这份任务属于上一个世界，不写盘（或写盘前被拦下）、不动任何状态
+                    LOCK.notifyAll();
+                    continue;
+                }
                 if (task.compact) {
                     // 这一份全量已经落地（或彻底放弃）：解除在途标记，让下一轮重新判断要不要再压
                     COMPACTING[slot] = false;
+                }
+                if (written == ABANDONED) {
+                    // 写线程在真正落盘前发现代次变了：什么都不能应用（不重试、不回写增量）
+                    LOCK.notifyAll();
+                    continue;
                 }
                 if (written == REBUILD_NEEDED) {
                     // 文件比已知基线小：**这一批绝不能写出去**（写出去就是"只有后几行"的碎文件，
@@ -825,42 +929,56 @@ public final class WriteQueue {
      *         {@link #REBUILD_NEEDED} = 文件比已知基线小（被删 / 被截断），这一批追加不能写
      */
     private static long write(Task task) {
+        synchronized (LOCK) {
+            if (!isCurrent(task.epoch)) {
+                return ABANDONED;
+            }
+        }
         File target = file(task.kind);
         int slot = task.kind.ordinal();
         long startedAt = System.currentTimeMillis();
         long written;
         if (task.compact) {
-            byte[] bytes;
+            // **边编码边写临时文件**：旧实现先把快照整份 encode 成 byte[]，有后续追加行时再拼一份
+            // payload，压缩历史这种大快照时堆里同时压着 2–3 倍；现在只保留流式输出与那一行追加。
             try {
-                bytes = task.snapshot.encode();
-            } catch (RuntimeException e) {
+                written = Ndjson.replace(target, new Ndjson.Writer() {
+                    @Override
+                    public void writeTo(OutputStream out) throws IOException {
+                        checkEpoch(task.epoch);
+                        try {
+                            task.snapshot.encodeTo(out);
+                        } catch (EncodeFailure e) {
+                            throw e;
+                        } catch (RuntimeException e) {
+                            throw new EncodeFailure(e);
+                        } catch (Throwable t) {
+                            throw new EncodeFailure(t);
+                        }
+                        // 编码完、提交改名之前再看一次代次：换世界后旧快照不能盖住新索引
+                        checkEpoch(task.epoch);
+                        if (task.lines.length > 0) {
+                            out.write(task.lines);
+                        }
+                    }
+                });
+            } catch (Abandoned e) {
+                // 编码期间换了世界：Ndjson 已经把临时文件删掉，旧快照绝不能覆盖新存档
+                return ABANDONED;
+            } catch (EncodeFailure e) {
                 // 编码失败是内容本身的问题，重试一万次也是同一份坏数据。但**增量行是好的**：
                 // 返回失败走失败路径，`prepend` 会把它们放回累积器，下一次照样能写出去。
                 // （返回 0 会被当成成功：那批增量就跟着被清掉的统计一起没了。）
-                Log.error("write encode failed file=" + task.kind.fileName, e);
+                Log.error("write encode failed file=" + task.kind.fileName, e.getCause());
                 return ENCODE_FAILED;
-            } catch (Throwable t) {
-                Log.error("write encode failed file=" + task.kind.fileName, t);
-                return ENCODE_FAILED;
-            }
-            // 压缩写出的是"快照 + 快照提交之后新追加的行"：后者在快照里没有，丢了就是静默丢变更
-            byte[] payload;
-            if (task.lines.length == 0) {
-                payload = bytes;
-            } else {
-                payload = new byte[bytes.length + task.lines.length];
-                System.arraycopy(bytes, 0, payload, 0, bytes.length);
-                System.arraycopy(task.lines, 0, payload, bytes.length, task.lines.length);
-            }
-            try {
-                Ndjson.replace(target, payload);
             } catch (IOException e) {
-                Log.error("write failed file=" + task.kind.fileName + " bytes=" + payload.length, e);
+                Log.error("write failed file=" + task.kind.fileName, e);
                 return -1L;
             }
-            written = payload.length;
             synchronized (LOCK) {
-                BASE[slot] = payload.length;
+                if (isCurrent(task.epoch)) {
+                    BASE[slot] = written;
+                }
             }
         } else {
             // **写之前先比大小**：比已知基线小，说明盘上这份已经不是我们写的那份
@@ -869,6 +987,9 @@ public final class WriteQueue {
             long size = Ndjson.sizeOf(target);
             long base;
             synchronized (LOCK) {
+                if (!isCurrent(task.epoch)) {
+                    return ABANDONED;
+                }
                 base = BASE[slot];
             }
             if (base > 0L && size < base) {
@@ -876,7 +997,10 @@ public final class WriteQueue {
                 return REBUILD_NEEDED;
             }
             try {
+                checkEpoch(task.epoch);
                 Ndjson.append(target, task.lines);
+            } catch (Abandoned e) {
+                return ABANDONED;
             } catch (IOException e) {
                 Log.error("write failed file=" + task.kind.fileName
                     + " bytes=" + task.lines.length, e);
@@ -885,7 +1009,9 @@ public final class WriteQueue {
             written = task.lines.length;
             synchronized (LOCK) {
                 // 写成功之后盘上就是这么大了：下次比的是新的基线
-                BASE[slot] = size + written;
+                if (isCurrent(task.epoch)) {
+                    BASE[slot] = size + written;
+                }
             }
         }
         long tookMs = System.currentTimeMillis() - startedAt;

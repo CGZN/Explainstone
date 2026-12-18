@@ -169,21 +169,26 @@ public final class AdminService {
      * <p>三种结果分开回话——"没有可认领的状态"（索引好好的 / 本来就是新装的服）与
      * "`store/` 读不出名单"（什么都别动）是完全不同的处境，回同一句会让人以为命令坏了。
      */
-    private static void adopt(ICommandSender sender, String actor, AdminAction action) {
-        CatalogStore.AdoptResult result = CatalogStore.adoptStore();
-        if (!result.ok) {
-            reply(sender, result.unreadable
-                ? "msg.explainstone.admin.adopt_failed"
-                : "msg.explainstone.admin.adopt_not_needed");
-            AuditLog.record(actor, action, AdminResult.FAILED,
-                result.unreadable ? "store-unreadable" : "not-applicable");
-            return;
-        }
-        reply(sender, "msg.explainstone.admin.adopt", result.adopted, result.dropped,
-            result.cleared, result.named);
-        AuditLog.record(actor, action, AdminResult.OK,
-            "adopted=" + result.adopted + " dropped=" + result.dropped
-                + " cleared=" + result.cleared + " named=" + result.named);
+    private static void adopt(final ICommandSender sender, final String actor, final AdminAction action) {
+        // 认领要判合规、删不合规、解析每份页头（可能几十上百首）：交给后台线程，回调在主线程回话与记审计
+        CatalogStore.adoptStoreAsync(new java.util.function.Consumer<CatalogStore.AdoptResult>() {
+            @Override
+            public void accept(CatalogStore.AdoptResult result) {
+                if (!result.ok) {
+                    reply(sender, result.unreadable
+                        ? "msg.explainstone.admin.adopt_failed"
+                        : "msg.explainstone.admin.adopt_not_needed");
+                    AuditLog.record(actor, action, AdminResult.FAILED,
+                        result.unreadable ? "store-unreadable" : "not-applicable");
+                    return;
+                }
+                reply(sender, "msg.explainstone.admin.adopt", result.adopted, result.dropped,
+                    result.cleared, result.named);
+                AuditLog.record(actor, action, AdminResult.OK,
+                    "adopted=" + result.adopted + " dropped=" + result.dropped
+                        + " cleared=" + result.cleared + " named=" + result.named);
+            }
+        });
     }
 
     /**
@@ -277,11 +282,9 @@ public final class AdminService {
      * 二次确认，而是靠等级把它关在管理员以内。
      */
     private static void purgeDrop(ICommandSender sender, String actor, AdminAction action) {
-        // 先记"清之前有多少"：清完再算就只剩 0，审计里看不出"本来有 50 份、一份都没删掉"这种残局
-        DropStore.Usage beforeDrop = DropStore.usage();
-        DropStore.Usage beforeReject = DropStore.rejectUsage();
+        // 清空自己已经走一遍两处目录：直接用它看到的数（不再先各调一次 usage / rejectUsage 全目录 stat）
         DropStore.PurgeResult result = DropStore.purge();
-        if (beforeDrop.files <= 0 && beforeReject.files <= 0) {
+        if (result.sawFiles <= 0 && result.sawRejectFiles <= 0) {
             reply(sender, "msg.explainstone.admin.purged_none");
             AuditLog.record(actor, action, AdminResult.NOTHING_TO_DO, "scope=drop+reject");
             return;
@@ -292,7 +295,7 @@ public final class AdminService {
         if (result.clearedNothing()) {
             // 有东西、一份都没删掉（被占用 / 权限）：**不能回"都是空的"**——那会让管理员以为清过了
             reply(sender, "msg.explainstone.admin.purge_failed",
-                beforeDrop.files, beforeReject.files);
+                result.sawFiles, result.sawRejectFiles);
         } else if (result.rejectFiles > 0) {
             reply(sender, "msg.explainstone.admin.purged_both", result.files, result.rejectFiles);
         } else {
@@ -301,7 +304,7 @@ public final class AdminService {
         AuditLog.record(actor, action, result.clearedNothing() ? AdminResult.FAILED : AdminResult.OK,
             "scope=drop+reject removed=" + result.files + " reject=" + result.rejectFiles
                 + " bytes=" + result.bytes + " reject-bytes=" + result.rejectBytes
-                + " saw-drop=" + beforeDrop.files + " saw-reject=" + beforeReject.files);
+                + " saw-drop=" + result.sawFiles + " saw-reject=" + result.sawRejectFiles);
     }
 
     private static void reply(ICommandSender sender, String key, Object... args) {

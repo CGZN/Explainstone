@@ -1,5 +1,6 @@
 package com.ginka.explainstone.server;
 
+import com.ginka.explainstone.media.TestOggPages;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -116,7 +117,7 @@ public class CacheAdoptTest {
         byte[] packet = {1, 'v', 'o', 'r', 'b', 'i', 's'};
         System.arraycopy(packet, 0, bytes, 28, packet.length);
         bytes[40] = (byte) marker;
-        return bytes;
+        return TestOggPages.seal(bytes, 35);
     }
 
     private static File put(File dir, String name, byte[] content) throws Exception {

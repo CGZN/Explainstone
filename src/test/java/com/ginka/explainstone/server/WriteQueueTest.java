@@ -6,12 +6,17 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
 import org.junit.Test;
@@ -47,6 +52,20 @@ public class WriteQueueTest {
     @AfterClass
     public static void tearDown() {
         // 临时目录与 configDir 由 CONFIG 收（还原原值，不是置 null）
+    }
+
+    /**
+     * 每个用例前把 WriteQueue 的**类级静态状态**清回全新世界：待写槽、压缩阈值基线
+     * （{@code COMPACT_BYTES}）、追加计数、大小基线全都是跨用例共享的。不清的话
+     * "小增量不该压缩"这类断言会被别的用例留下的增长量污染，只能自我放弃（G.6）。
+     */
+    @Before
+    public void isolate() throws Exception {
+        WriteQueue.resetEpoch();
+        for (WriteQueue.Kind kind : WriteQueue.Kind.values()) {
+            Files.deleteIfExists(WriteQueue.file(kind).toPath());
+            WriteQueue.noteBaseline(kind);
+        }
     }
 
     private static byte[] bytes(String text) {
@@ -220,17 +239,20 @@ public class WriteQueueTest {
     }
 
     /**
-     * 增量攒够了就该压缩：只追加不压缩，文件会无限长（同一 id 的每条历史都留着）。
+     * 增量攒够了就该压缩、没攒够就不该：只追加不压缩，文件会无限长（同一 id 的每条历史都留着）。
      *
-     * <p>这里只守一个方向（"够大了要压"）：{@code shouldCompact} 的下界依赖
-     * {@code COMPACT_BYTES}，而它是跨用例的静态值，断言"小增量不压"会被别的用例污染。
+     * <p>以前这里只敢守"够大了要压"一个方向，注释写着"小增量不压会被别的用例污染"——
+     * 根源是 {@code COMPACT_BYTES} / {@code APPENDED} 是跨用例静态状态。现在
+     * {@link #isolate()} 每个用例前重置，两个方向都能钉死。
      */
     @Test
     public void shouldCompactAfterEnoughAppends() throws Exception {
         WriteQueue.compact(WriteQueue.Kind.INDEX, new Fixed(bytes("base\n")), true);
         WriteQueue.flushAndWait(5000L);
-        WriteQueue.append(WriteQueue.Kind.INDEX, new byte[64 * 1024 + 1], false);
-        assertTrue(WriteQueue.shouldCompact(WriteQueue.Kind.INDEX));
+        WriteQueue.append(WriteQueue.Kind.INDEX, new byte[64], false);
+        assertFalse("小于 64KiB 的增量不该触发压缩", WriteQueue.shouldCompact(WriteQueue.Kind.INDEX));
+        WriteQueue.append(WriteQueue.Kind.INDEX, new byte[64 * 1024], false);
+        assertTrue("超过 64KiB 的累计增量应当触发压缩", WriteQueue.shouldCompact(WriteQueue.Kind.INDEX));
     }
 
     /**
@@ -440,6 +462,58 @@ public class WriteQueueTest {
         assertTrue("重写出来的必须是完整快照（带 v 行）", text.contains("\"op\":\"v\""));
         assertTrue(text.contains("\"base\":1"));
         assertFalse(WriteQueue.baselineLost(WriteQueue.Kind.INDEX));
+        assertTrue(WriteQueue.isIdle());
+    }
+
+    /**
+     * 换世界时旧世界的在途全量任务必须被代次拦下：不能等它编完把旧快照原子改名盖住新索引，
+     * 也不能把它的基线 / 统计写回新世界；之后新世界的追加照常落盘。
+     */
+    @Test
+    public void resetEpochDropsStaleInFlightCompact() throws Exception {
+        clear(WriteQueue.Kind.HISTORY);
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        WriteQueue.compact(WriteQueue.Kind.HISTORY, new WriteQueue.Snapshot() {
+            @Override
+            public byte[] encode() {
+                return bytes("stale-snapshot\n");
+            }
+
+            @Override
+            public void encodeTo(OutputStream out) throws IOException {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                out.write(bytes("stale-snapshot\n"));
+            }
+        }, true);
+        assertTrue("写线程应当开始编码旧快照", entered.await(5, TimeUnit.SECONDS));
+
+        // 停服等不到 / 已超时：调用方（CatalogStore.reset）推进代次清空槽，然后新世界立刻追加
+        WriteQueue.resetEpoch();
+        WriteQueue.append(WriteQueue.Kind.HISTORY, bytes("new-world\n"), true);
+        release.countDown();
+        WriteQueue.flushAndWait(5000L);
+
+        assertEquals("旧快照不能覆盖新世界的文件", "new-world\n",
+            read(WriteQueue.Kind.HISTORY));
+        assertTrue(WriteQueue.isIdle());
+    }
+
+    /** 槽里还没被取走的旧世界追加：resetEpoch 清掉后不会跟新世界的行拼进同一份文件。 */
+    @Test
+    public void resetEpochDropsQueuedAppend() throws Exception {
+        clear(WriteQueue.Kind.DELETED);
+        // 非紧急：静默 1 秒后才写，给 resetEpoch 留出确定的时间窗
+        WriteQueue.append(WriteQueue.Kind.DELETED, bytes("old-world\n"), false);
+        WriteQueue.resetEpoch();
+        WriteQueue.append(WriteQueue.Kind.DELETED, bytes("new-world\n"), true);
+        WriteQueue.flushAndWait(5000L);
+        assertEquals("new-world\n", read(WriteQueue.Kind.DELETED));
         assertTrue(WriteQueue.isIdle());
     }
 

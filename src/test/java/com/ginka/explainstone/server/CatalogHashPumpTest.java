@@ -1,5 +1,6 @@
 package com.ginka.explainstone.server;
 
+import com.ginka.explainstone.media.TestOggPages;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -178,6 +179,6 @@ public class CatalogHashPumpTest {
         byte[] packet = {1, 'v', 'o', 'r', 'b', 'i', 's'};
         System.arraycopy(packet, 0, bytes, 28, packet.length);
         bytes[40] = (byte) marker;   // 只改页头之后的字节：编码判定不受影响，内容哈希各不相同
-        return bytes;
+        return TestOggPages.seal(bytes, 35);
     }
 }

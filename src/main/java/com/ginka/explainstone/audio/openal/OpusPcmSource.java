@@ -4,6 +4,7 @@ import java.io.IOException;
 
 import com.ginka.explainstone.audio.AudioException;
 import com.ginka.explainstone.audio.PcmSource;
+import com.ginka.explainstone.media.OggDuration;
 import com.jcraft.jogg.Packet;
 import com.jcraft.jogg.Page;
 import com.jcraft.jogg.StreamState;
@@ -71,7 +72,11 @@ final class OpusPcmSource implements PcmSource {
     private boolean streamInited;
     private boolean eos;
 
-    OpusPcmSource(byte[] ogg) throws IOException {
+    /**
+     * @param totalGranule 先算好的末页 granule（由 {@code OggFile.open} 在后台经
+     *                     {@link OggDuration#lastGranuleOf(byte[])} 算一次并传进来，不再每次开流全文件扫描）
+     */
+    OpusPcmSource(byte[] ogg, long totalGranule) throws IOException {
         if (ogg == null || ogg.length == 0) {
             throw new AudioException(AudioException.Kind.CORRUPT, "空的音频文件");
         }
@@ -92,9 +97,8 @@ final class OpusPcmSource implements PcmSource {
                 "Opus 解码器起不来（" + channels + " 声道）：" + e, e);
         }
 
-        long granule = OggPages.lastGranule(ogg);
-        long samples = granule > 0L ? granule - preSkip : -1L;
-        this.totalSamples = samples > 0L ? samples : -1L;
+        // 与登记 / 时长解析共用 OggDuration 的算式（granule - pre_skip）；读不出保持 -1（不裁尾）
+        this.totalSamples = OggDuration.opusAudibleSamples(totalGranule, preSkip);
     }
 
     /** 读出 OpusHead 与 OpusTags 两个头部包，返回头里的格式信息。 */
@@ -230,6 +234,11 @@ final class OpusPcmSource implements PcmSource {
         } catch (OpusException e) {
             // 中途撞到坏包：按接口约定抛 RuntimeException，上层当"这首播完了"处理
             throw new IllegalStateException("Opus 解码失败（第 " + emittedFrames + " 帧处）", e);
+        } catch (AssertionError e) {
+            // Concentus 用的 Inlines.OpusAssert 抛 AssertionError（Error 不是 Exception）：畸形包
+            // 触发内部断言时转成 RuntimeException，让播放线程、曲目分析（只 catch Exception）等
+            // 所有调用方都按"文件损坏"处理，而不是漏出 Error 把各自线程打死/留下卡住的队列项。
+            throw new IllegalStateException("Opus 解码器内部断言失败（第 " + emittedFrames + " 帧处）", e);
         }
         if (samples <= 0) {
             return;

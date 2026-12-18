@@ -1,0 +1,162 @@
+package com.ginka.explainstone.server;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.util.List;
+
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.ClassRule;
+import org.junit.Test;
+
+import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.logic.DropCapacity;
+import com.ginka.explainstone.media.CatalogScan;
+import com.ginka.explainstone.testutil.ConfigDirRule;
+
+/**
+ * 投放口治理（拒收 / 超限淘汰）改吃"一次扫描列好的目录属性"之后，规则本身的行为校验：
+ * 拒收仍按格式 / 大小 / settle 窗口，淘汰仍按总量与名字顺序，**不再自己重新列目录**。
+ */
+public class DropStoreFactsTest {
+
+    private static final long OLD_MS = 60L * 1000L;
+
+    private static File root;
+
+    @ClassRule
+    public static final ConfigDirRule CONFIG = new ConfigDirRule();
+
+    @BeforeClass
+    public static void setUp() throws Exception {
+        root = CONFIG.root();
+    }
+
+    @AfterClass
+    public static void tearDown() {
+        CatalogStore.reset();
+    }
+
+    @Test
+    public void rejectInvalidFromPrelistedFactsMovesBadFormatAndHonoursSettleWindow() throws Exception {
+        clean();
+        File mp3 = writeFile(new File(musicDir(), "song.mp3"), 8);
+        File freshMp3 = writeFile(new File(musicDir(), "fresh.mp3"), 8);
+        File ogg = writeFile(new File(musicDir(), "ok.ogg"), 64);
+        assertTrue(mp3.setLastModified(System.currentTimeMillis() - OLD_MS));
+        assertTrue(ogg.setLastModified(System.currentTimeMillis() - OLD_MS));
+        // freshMp3 的 mtime = 现在：在 5 秒 settle 窗口内，这一轮不动
+
+        List<CatalogScan.FileInfo> facts = CatalogScan.listFiles(musicDir());
+        assertEquals(3, facts.size());
+        int moved = DropStore.rejectInvalid(facts,
+            DropCapacity.singleFileLimit(ServerSettings.bytes()), ServerSettings.formats());
+
+        assertEquals("只有拨老的 mp3 被挪走", 1, moved);
+        assertFalse(mp3.isFile());
+        assertTrue(new File(rejectDir(), "song.mp3").isFile());
+        assertTrue("settle 窗口内的文件这一轮不碰", freshMp3.isFile());
+        assertTrue("ogg 原件不受影响", ogg.isFile());
+    }
+
+    @Test
+    public void enforceLimitFromPrelistedFactsEvictsOldestByNameWhenTimesTie() throws Exception {
+        clean();
+        // 两个 600 KiB 的 .ogg，总 1.2 MiB > 下限 1 MiB；都没有 addedAt 记录 → 按名字定序，先删 a.ogg
+        File a = writeSparse(new File(musicDir(), "a.ogg"), 600L * 1024L);
+        File b = writeSparse(new File(musicDir(), "b.ogg"), 600L * 1024L);
+        long old = System.currentTimeMillis() - OLD_MS;
+        assertTrue(a.setLastModified(old));
+        assertTrue(b.setLastModified(old));
+
+        List<CatalogScan.FileInfo> facts = CatalogScan.listFiles(musicDir());
+        assertEquals(2, facts.size());
+        DropStore.Eviction eviction = DropStore.enforceLimit(facts, DropCapacity.MIN_BYTES);
+
+        assertEquals(1, eviction.files);
+        assertEquals(600L * 1024L, eviction.bytes);
+        assertFalse("a.ogg 被淘汰", a.isFile());
+        assertTrue("b.ogg 留下", b.isFile());
+    }
+
+    @Test
+    public void enforceLimitSkipsFilesStillInSettleWindow() throws Exception {
+        clean();
+        // 刚写入的两个文件（mtime=现在）不参与淘汰：总量 1.2 MiB 超限也不该删任何东西
+        File a = writeSparse(new File(musicDir(), "a.ogg"), 600L * 1024L);
+        File b = writeSparse(new File(musicDir(), "b.ogg"), 600L * 1024L);
+
+        List<CatalogScan.FileInfo> facts = CatalogScan.listFiles(musicDir());
+        DropStore.Eviction eviction = DropStore.enforceLimit(facts, DropCapacity.MIN_BYTES);
+        assertEquals(0, eviction.files);
+        assertTrue(a.isFile());
+        assertTrue(b.isFile());
+    }
+
+    private static void clean() {
+        CatalogStore.reset();
+        DropStore.reset();
+        ServerSettings.reset();
+        File dir = configDir();
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                if (file.isDirectory()) {
+                    deleteTree(file);
+                } else {
+                    file.delete();
+                }
+            }
+        }
+        dir.mkdirs();
+    }
+
+    private static void deleteTree(File dir) {
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File file : files) {
+                if (file.isDirectory()) {
+                    deleteTree(file);
+                }
+                file.delete();
+            }
+        }
+        dir.delete();
+    }
+
+    private static File configDir() {
+        return new File(root, Explainstone.MODID);
+    }
+
+    private static File musicDir() {
+        File dir = new File(configDir(), "music");
+        if (!dir.isDirectory()) {
+            assertTrue(dir.mkdirs());
+        }
+        return dir;
+    }
+
+    private static File rejectDir() {
+        return new File(configDir(), "rejected");
+    }
+
+    private static File writeFile(File file, int bytes) throws Exception {
+        Files.write(file.toPath(), new byte[bytes]);
+        return file;
+    }
+
+    private static File writeSparse(File file, long bytes) throws Exception {
+        RandomAccessFile raf = new RandomAccessFile(file, "rw");
+        try {
+            raf.setLength(bytes);
+        } finally {
+            raf.close();
+        }
+        return file;
+    }
+}

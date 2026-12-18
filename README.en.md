@@ -184,7 +184,7 @@ src/main/java/com/ginka/explainstone/
 - The "Explainstone" artwork in this mod is modified from [Explanation-Stone](https://github.com/Mcking-Gong/Explanation-Stone), whose author is [Mcking-Gong](https://github.com/Mcking-Gong).
 - Copyright of the Explainstone texture assets belongs to Mojang.
 - The build is based on Minecraft Forge and MCP, under their respective licenses.
-- Opus decoding uses **Concentus**, whose classes are bundled into the main jar; the full license text is in `LICENSE-concentus.txt` at the jar root.
+- Opus decoding uses **Concentus** (1.0.2), whose classes are bundled into the main jar. Explainstone modifies it locally (security patch P1; see [`libs/CONCENTUS-PATCHES.md`](libs/CONCENTUS-PATCHES.md), and the modification notice is also shipped as `META-INF/explainstone/concentus-patch.txt` inside the jar); the full license text is in `LICENSE-concentus.txt` at the jar root.
 - If you have any objection to this repository, please contact the author.
 
 ## Feedback

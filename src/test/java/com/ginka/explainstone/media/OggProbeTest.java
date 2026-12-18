@@ -57,7 +57,7 @@ public class OggProbeTest {
         out[26] = 1;     // page_segments
         out[27] = (byte) packet.length;
         System.arraycopy(packet, 0, out, 28, packet.length);
-        return out;
+        return TestOggPages.seal(out);
     }
 
     private static byte[] vorbisId() {
@@ -75,6 +75,23 @@ public class OggProbeTest {
         head[8] = 1;
         head[9] = 2;
         return head;
+    }
+
+    /** 多声道 Opus / 截断头 / 坏 CRC 页：上传前提示与服务端拒收口径必须一致地判"不是可播 ogg"。 */
+    @Test
+    public void invalidOpusHeadsAndBadCrcAreRejected() throws IOException {
+        byte[] multi = opusHead();
+        multi[9] = 6;
+        multi[18] = 1;
+        assertFalse(OggProbe.looksLikeOgg(write("multi.ogg", page(multi))));
+
+        byte[] shortHead = new byte[12];
+        System.arraycopy(opusHead(), 0, shortHead, 0, shortHead.length);
+        assertFalse(OggProbe.looksLikeOgg(write("short-head.ogg", page(shortHead))));
+
+        byte[] badCrc = page(opusHead());
+        badCrc[badCrc.length - 1] ^= 0x5A;
+        assertFalse(OggProbe.looksLikeOgg(write("bad-crc.ogg", badCrc)));
     }
 
     @Test

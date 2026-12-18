@@ -71,15 +71,10 @@ final class ChunkProducer {
         closed = true;
         worker.interrupt();
         queue.clear();
-        // **等它真的停下**（上限 200ms）：{@code pcm.close()} 在解码线程的 finally 里，
-        // 不等的话调用方以为"已释放"，而那一份解码器（连同 Opus/Vorbis 的缓冲）还挂在
-        // 一个正在退出的线程上——连续换歌时会短暂叠几份，几十兆的量级。
-        // 上限而不是无限等：解码器要是对中断没反应，宁可漏一份缓冲，也不能把客户端线程卡住。
-        try {
-            worker.join(200L);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        // **不在这里等解码线程退出**：调用方（{@code OpenAlTrack.close}）在客户端主线程，
+        // 原来 join(200ms) 会把换歌 / 关界面 / 失去 AL context 直接卡成一次明显掉帧。
+        // 现在 interrupt 后立即返回：解码线程最多再解完手上这一块（几毫秒）就会在循环条件处退出，
+        // 并在 finally 里调用 pcm.close()。重复 close 无害，标志位与 interrupt 都是幂等的。
     }
 
     private void decodeLoop(long startMs) {
@@ -92,8 +87,10 @@ final class ChunkProducer {
                 int length;
                 try {
                     length = pcm.read(chunk);
-                } catch (RuntimeException e) {
-                    // 解码中途损坏：当作播完，不要把异常抛到客户端线程
+                } catch (RuntimeException | AssertionError e) {
+                    // 解码中途损坏：当作播完，不要把异常抛到客户端线程。
+                    // 带上 AssertionError 是因为 Concentus 的 OpusAssert 抛的是 Error（见 OpusPcmSource）；
+                    // 只接 RuntimeException 的话它会逃出后台线程并留下未捕获异常日志。
                     return;
                 }
                 if (length < 0) {
@@ -106,8 +103,9 @@ final class ChunkProducer {
             }
         } catch (InterruptedException e) {
             // close() 打断的：直接退出
-        } catch (RuntimeException e) {
-            // 起播跳转时就撞到坏数据：当作播完，别把异常抛到线程外面（客户端会看到一坨堆栈）
+        } catch (RuntimeException | AssertionError e) {
+            // 起播跳转时就撞到坏数据：当作播完，别把异常抛到线程外面（客户端会看到一坨堆栈）。
+            // AssertionError 同样来自 Concentus 的内部断言，不接住会变成未捕获 Error。
         } finally {
             finished = true;
             pcm.close();

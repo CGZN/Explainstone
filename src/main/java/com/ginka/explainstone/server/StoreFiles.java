@@ -304,23 +304,26 @@ public final class StoreFiles {
      */
     public static Sweep sweep(String trigger, boolean judgeEntities, Reference reference) {
         File store = dir();
-        File[] files = store.isDirectory() ? store.listFiles() : null;
-        if (files == null) {
+        // **只列名字，不逐文件 stat**：`store/` 里绝大多数是索引引用着的实体，只看名字就留下了；
+        // 旧实现先对每个文件调 isFile()（Windows 上一次 stat），几千首时每次登录 / 下线都白跑几千次。
+        // 只有名字确实像孤儿 / 半成品的才去碰盘（isFile + isSettling）。
+        String[] names = store.isDirectory() ? store.list() : null;
+        if (names == null) {
             return new Sweep(0, 0, 0);
         }
         int moved = 0;
         int kept = 0;
         int failed = 0;
-        for (File file : files) {
-            if (file == null || !file.isFile()) {
-                // 子目录 / 特殊文件：留着让人自己看，不替管理员决定
-                kept++;
-                continue;
-            }
-            String name = file.getName();
+        for (String name : names) {
             TrackId id = AdoptRules.idOf(name);
             if (id != null && (!judgeEntities || reference.contains(id))) {
                 // 索引引用的实体，或索引不可信状态下的一切实体
+                kept++;
+                continue;
+            }
+            File file = new File(store, name);
+            if (!file.isFile()) {
+                // 子目录 / 特殊文件：留着让人自己看，不替管理员决定
                 kept++;
                 continue;
             }

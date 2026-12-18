@@ -210,6 +210,46 @@ public class CatalogScanTest {
         assertEquals(before, CatalogScan.scan(dir, MAX_BYTES).fingerprint);
     }
 
+    /**
+     * 一次 inspect 同时给出"对外快照"与"目录里全部普通文件属性"：投放口治理（拒收/淘汰）共用
+     * 这一份结果，不再自己再 list 一遍、再逐文件 stat 一遍。
+     */
+    @Test
+    public void inspectReturnsSinglePassFactsAlongsideSnapshot() throws Exception {
+        writeFile(new File(dir, "ok.ogg"), 12);
+        writeFile(new File(dir, "notes.txt"), 3);
+        writeFile(new File(dir, "big.ogg"), 200);
+        assertTrue(new File(dir, "sub").mkdir());
+
+        CatalogScan.Listing listing = CatalogScan.inspect(dir, 100L);
+        assertTrue(listing.readable());
+        CatalogScan.Snapshot snapshot = listing.snapshot();
+        assertEquals(1, snapshot.size());
+        assertEquals("ok.ogg", snapshot.entries().get(0).name);
+        assertEquals(2, snapshot.skipped().size());
+
+        // files 含所有普通文件（包括被跳过的 notes.txt / 超大的 big.ogg），但不含子目录
+        List<CatalogScan.FileInfo> files = listing.files();
+        assertEquals(3, files.size());
+        assertEquals("big.ogg", files.get(0).name);
+        assertEquals(200L, files.get(0).sizeBytes);
+        assertEquals("notes.txt", files.get(1).name);
+        assertEquals("ok.ogg", files.get(2).name);
+        assertEquals(12L, files.get(2).sizeBytes);
+        assertTrue(files.get(2).mtimeMs > 0L);
+    }
+
+    /** 目录不存在 / 读不出：快照仍是空目录那一份，但 readable=false 让调用方别再拿它做治理判断。 */
+    @Test
+    public void inspectOnMissingDirectoryIsUnreadableWithEmptySnapshot() {
+        CatalogScan.Listing listing = CatalogScan.inspect(new File(dir, "not-there"), MAX_BYTES);
+        assertFalse(listing.readable());
+        assertTrue(listing.files().isEmpty());
+        assertTrue(listing.snapshot().isEmpty());
+        assertEquals(CatalogScan.scan(dir, MAX_BYTES).fingerprint,
+            listing.snapshot().fingerprint);
+    }
+
     private static void writeFile(File file, int bytes) throws Exception {
         RandomAccessFile out = new RandomAccessFile(file, "rw");
         try {

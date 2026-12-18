@@ -4,6 +4,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
 import com.ginka.explainstone.client.ClientPackets;
@@ -26,6 +28,16 @@ import com.ginka.explainstone.server.ServerPackets;
  * 都不需要 Forge 的加载器、事件总线或客户端环境。
  */
 public class PacketRegistrationTest {
+
+    @Before
+    public void clearBefore() {
+        PacketRouter.clearForTest();
+    }
+
+    @After
+    public void clearAfter() {
+        PacketRouter.clearForTest();
+    }
 
     @Test
     public void initRegistersEveryPacket() {

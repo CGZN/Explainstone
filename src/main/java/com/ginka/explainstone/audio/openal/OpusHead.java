@@ -1,6 +1,7 @@
 package com.ginka.explainstone.audio.openal;
 
 import com.ginka.explainstone.audio.AudioException;
+import com.ginka.explainstone.media.OpusHeadInfo;
 
 /**
  * Opus 的标识头（{@code OpusHead}，RFC 7845 §5.1）。
@@ -23,8 +24,8 @@ import com.ginka.explainstone.audio.AudioException;
  */
 final class OpusHead {
 
-    /** 头里最少要有这么多字节（family = 0，后面不带映射表）。 */
-    static final int MIN_BYTES = 19;
+    /** 头里最少要有这么多字节（family = 0，后面不带映射表）。与探针/时长解析共用同一常量。 */
+    static final int MIN_BYTES = OpusHeadInfo.MIN_BYTES;
 
     private final int version;
     private final int channels;
@@ -41,41 +42,41 @@ final class OpusHead {
     }
 
     /**
+     * 解析并校验标识头。校验规则只有一份：{@link OpusHeadInfo}（与投放口/上传探针、服务端时长解析共用）。
+     *
      * @throws AudioException {@code CORRUPT}（头不成立）、{@code UNSUPPORTED}（版本太新 / 多声道）
      */
     static OpusHead parse(byte[] data, int offset, int length) throws AudioException {
-        if (data == null || offset < 0 || length < MIN_BYTES || offset + length > data.length) {
-            throw corrupt("Opus 标识头太短");
+        OpusHeadInfo info = OpusHeadInfo.parse(data, offset, length);
+        if (!info.isValid()) {
+            throw errorOf(info);
         }
-        for (int i = 0; i < 8; i++) {
-            if (data[offset + i] != "OpusHead".charAt(i)) {
-                throw corrupt("第一个包不是 OpusHead");
-            }
+        return new OpusHead(info.version(), info.channels(), info.preSkip(),
+            info.inputSampleRate(), info.mappingFamily());
+    }
+
+    /** 把共用校验的结论翻译成解码层的异常类别（{@code CORRUPT} / {@code UNSUPPORTED}）。 */
+    static AudioException errorOf(OpusHeadInfo info) {
+        switch (info.problem()) {
+            case TOO_SHORT:
+                return corrupt("Opus 标识头太短");
+            case NOT_OPUS:
+                return corrupt("第一个包不是 OpusHead");
+            case VERSION_TOO_NEW:
+                return new AudioException(AudioException.Kind.UNSUPPORTED,
+                    "这份 Opus 用的头版本 " + info.version() + " 太新，本版只认 0–15");
+            case ZERO_CHANNELS:
+                return corrupt("Opus 头里的声道数是 0");
+            case MULTICHANNEL_FAMILY:
+                return new AudioException(AudioException.Kind.UNSUPPORTED,
+                    "多声道 Opus（mapping family " + info.mappingFamily()
+                        + "，共 " + info.channels() + " 声道）本版不支持");
+            case TOO_MANY_CHANNELS:
+                return new AudioException(AudioException.Kind.UNSUPPORTED,
+                    "Opus 头写着 " + info.channels() + " 声道，但 family 是 0（只允许 1–2）");
+            default:
+                return corrupt("Opus 标识头不成立");
         }
-        int version = data[offset + 8] & 0xFF;
-        // RFC 7845：0 ≤ version ≤ 15 都要能读；更高的按"将来才有的格式"拒掉，而不是硬解
-        if (version > 15) {
-            throw new AudioException(AudioException.Kind.UNSUPPORTED,
-                "这份 Opus 用的头版本 " + version + " 太新，本版只认 0–15");
-        }
-        int channels = data[offset + 9] & 0xFF;
-        if (channels <= 0) {
-            throw corrupt("Opus 头里的声道数是 0");
-        }
-        int preSkip = readU16(data, offset + 10);
-        long inputSampleRate = readU32(data, offset + 12) & 0xFFFFFFFFL;
-        int family = data[offset + 18] & 0xFF;
-        // family 0 只允许单声道 / 立体声；别的 family 带一张映射表，是 1–8 声道的排布，
-        // 我们的播放链（两声道 OpenAL 源 + 声道数决定块宽）不支持，宁可明确拒播也不出错声
-        if (family != 0) {
-            throw new AudioException(AudioException.Kind.UNSUPPORTED,
-                "多声道 Opus（mapping family " + family + "，共 " + channels + " 声道）本版不支持");
-        }
-        if (channels > 2) {
-            throw new AudioException(AudioException.Kind.UNSUPPORTED,
-                "Opus 头写着 " + channels + " 声道，但 family 是 0（只允许 1–2）");
-        }
-        return new OpusHead(version, channels, preSkip, inputSampleRate, family);
     }
 
     int version() {
@@ -102,16 +103,5 @@ final class OpusHead {
 
     private static AudioException corrupt(String message) {
         return new AudioException(AudioException.Kind.CORRUPT, message);
-    }
-
-    private static int readU16(byte[] data, int offset) {
-        return (data[offset] & 0xFF) | ((data[offset + 1] & 0xFF) << 8);
-    }
-
-    private static long readU32(byte[] data, int offset) {
-        return (data[offset] & 0xFFL)
-            | ((data[offset + 1] & 0xFFL) << 8)
-            | ((data[offset + 2] & 0xFFL) << 16)
-            | ((data[offset + 3] & 0xFFL) << 24);
     }
 }

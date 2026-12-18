@@ -19,6 +19,7 @@ import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.playback.PlaybackState;
+import com.ginka.explainstone.testutil.SourceTree;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -77,7 +78,7 @@ public class PacketWireTest {
     /** 每个 {@code Packet*} 类都在表里：加包忘了登记会在这里红。 */
     @Test
     public void everyPacketClassIsRegistered() throws Exception {
-        File dir = new File("src/main/java/com/ginka/explainstone/net");
+        File dir = new File(SourceTree.mainJava(), "com/ginka/explainstone/net");
         assertTrue("找不到 net 包源码目录：" + dir.getAbsolutePath(), dir.isDirectory());
         File[] files = dir.listFiles();
         assertNotNull(files);

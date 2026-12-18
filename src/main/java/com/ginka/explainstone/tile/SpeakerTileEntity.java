@@ -395,10 +395,19 @@ public class SpeakerTileEntity extends TileEntity {
         sync();
     }
 
-    /** 同一首重播（{@code REPEAT_ONE}）：进度归零，保留已测出的时长。 */
+    /**
+     * 同一首重播（{@code REPEAT_ONE}）：进度归零，保留已测出的时长。
+     *
+     * <p>方块状态没变（一直 PLAYING），所以不走整份 {@code sync()} 的 {@code notifyBlockUpdate}——
+     * 单曲循环每绕一圈都重发方块更新包没有意义；只标脏（新锚点要随 NBT 存盘）并把新快照经
+     * 状态通道推给附近听者（没人在范围内就一个包都不发）。
+     */
     public void restartTimeline(long now) {
         timeline.seekTo(0L, now);
-        sync();
+        markDirty();
+        if (world != null && !world.isRemote) {
+            broadcastState();
+        }
     }
 
     /**

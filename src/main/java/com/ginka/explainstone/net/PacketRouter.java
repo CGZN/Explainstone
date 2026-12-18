@@ -144,4 +144,19 @@ public final class PacketRouter {
     public static boolean hasServerSink(Class<? extends IMessage> type) {
         return SERVER_SINKS.containsKey(type);
     }
+
+    /**
+     * 单元测试用：直接取已登记的客户端落点（没有则 null），**不经过** Netty / 主线程调度。
+     *
+     * <p>为什么需要它：{@code CLIENT_HANDLER} 一进来就 {@code Minecraft.getMinecraft().addScheduledTask}，
+     * 裸 JVM 里没有那个实例；而"畸形包整份丢弃且不改状态"要测的正是落点本身那几行判断。
+     */
+    public static ClientSink clientSinkForTest(Class<? extends IMessage> type) {
+        return CLIENT_SINKS.get(type);
+    }
+
+    /** 单元测试用：直接取已登记的服务端落点（没有则 null）。 */
+    public static ServerSink serverSinkForTest(Class<? extends IMessage> type) {
+        return SERVER_SINKS.get(type);
+    }
 }

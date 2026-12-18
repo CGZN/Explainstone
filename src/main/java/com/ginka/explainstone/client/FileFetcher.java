@@ -11,6 +11,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 import com.ginka.explainstone.client.TrackAnalysisCache;
 import com.ginka.explainstone.client.SpeakerPlayback;
@@ -40,8 +43,9 @@ import net.minecraft.client.Minecraft;
  * <p>为什么要校验：分片是按 id 索要的，但网络、磁盘、服务端换文件都可能让到手的内容不是这个 id。
  * 不校验的话错内容会被当成"这首"播出去，而且永远不会自愈——因为文件名是对的。
  *
- * <p>线程：全部在客户端主线程（包的 Handler 会切回来）。一次只拉一首，避免多人同时要歌时
- * 把带宽摊平、每首都很久才出声。
+ * <p>线程：下载状态机（{@link DownloadJob}、超时、请求）全在客户端主线程；磁盘写入、临时文件
+ * 创建 / 删除、sha1 收尾与改名在后台单线程 {@code explainstone-fetch-io}，结果切回主线程落状态。
+ * 一次只拉一首，避免多人同时要歌时把带宽摊平、每首都很久才出声。
  */
 public final class FileFetcher {
 
@@ -49,6 +53,16 @@ public final class FileFetcher {
     private static final int TIMEOUT_TICKS = 100;
     /** 挂起后隔多久重新要（tick）：服务端也没有时就别每 tick 都问一遍。 */
     private static final int RETRY_COOLDOWN_TICKS = 200;
+    /**
+     * 同一个下载任务的磁盘 IO 单线程：原来 {@code onChunk} 在主线程 seek/write 28KB、收尾时
+     * 关句柄 / 删旧文件 / 改名，网络盘或杀软扫描时直接卡帧。现在主线程只改状态机，磁盘操作
+     * 按到达顺序排给这条线程，结果再切回主线程。
+     */
+    private static final ExecutorService IO = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "explainstone-fetch-io");
+        thread.setDaemon(true);
+        return thread;
+    });
     /**
      * 同一连接内**连续**超时几次才算"服务端不响应"（决策 AP）。
      *
@@ -68,13 +82,19 @@ public final class FileFetcher {
          * 边收边算的 sha1。
          *
          * <p>为什么不在收齐后重读整文件：一首 32MB 的曲子重读一遍要一百多毫秒，
-         * 而这段代码跑在客户端主线程（会卡一帧）。分片本来就是顺序到达的，
-         * 顺手 update 一下不要钱。
+         * 而分片本来就是顺序到达的，后台 IO 线程顺手 update 一下不要钱。
          */
         final MessageDigest digest = Hasher.newDigest();
         DownloadJob download;
-        RandomAccessFile out;
+        /** 目标文件与临时文件（只做路径运算；打开/写入/改名/删除全在 IO 线程）。 */
+        File target;
         File part;
+        /** 最后一片已收下、正在后台收尾：期间迟到的重复片直接忽略，不打断收尾。 */
+        boolean finalizing;
+        /** 只在 {@code explainstone-fetch-io} 线程里打开 / 写 / 关闭的句柄。 */
+        volatile RandomAccessFile ioOut;
+        /** 任务被移除 / 作废后为 true：排队中的写任务跳过，清理任务负责关句柄与删临时文件。 */
+        volatile boolean released;
         long lastChunkTick;
         int requests;
         /** 挂起中：在等重试，不要按超时再判一次（决策 AP）。 */
@@ -223,16 +243,14 @@ public final class FileFetcher {
      * 次数"一起清（那是玩家主动要求重来）。这里只收拾现场——失败计数跨会话仍然有效，
      * 一部始终坏的文件不该靠"退一下世界"把重试预算洗掉。
      *
-     * <p><b>不收拾会怎样</b>：{@code RandomAccessFile} 与 {@code .part} 只在这里和 {@code fail()}
-     * 里关。整段断开时 world 变 null，{@link #tick()} 不再被调用，于是那个句柄会一直开着、
-     * 半成品一直躺着——玩家退到标题画面就再也等不到超时（超时计时也停了）。
+     * <p><b>不收拾会怎样</b>：{@code RandomAccessFile} 与 {@code .part} 只在
+     * reset / clearState / refetch / fail 里排给后台 IO 线程关闭与删除。整段断开时 world 变 null，
+     * {@link #tick()} 不再被调用，于是那个句柄会一直开着、半成品一直躺着——玩家退到标题画面
+     * 就再也等不到超时（超时计时也停了）。
      */
     public static void reset() {
         for (Job job : JOBS.values()) {
-            closeQuietly(job);
-            if (job.part != null) {
-                job.part.delete();
-            }
+            releaseJob(job);
         }
         JOBS.clear();
         // 这三张表存的都是**世界 tick**：换了世界它们就是一堆未来/过去的绝对数
@@ -244,10 +262,7 @@ public final class FileFetcher {
     /** `/es reload` 调用：把"服务端没有/失败冷却"这类记忆清掉，允许立刻重试。 */
     public static void clearState() {
         for (Job job : JOBS.values()) {
-            closeQuietly(job);
-            if (job.part != null) {
-                job.part.delete();
-            }
+            releaseJob(job);
         }
         JOBS.clear();
         ABSENT_UNTIL.clear();
@@ -263,7 +278,8 @@ public final class FileFetcher {
      */
     public static void onChunk(PacketFileChunk message) {
         Job job = jobFor(message.trackId());
-        if (job == null) {
+        if (job == null || job.finalizing) {
+            // 已经收齐、正在后台写最后一片 / 校验改名：迟到的重复片直接忽略（旧同步实现已把 job 摘掉）
             return;
         }
         job.lastChunkTick = tick;
@@ -281,10 +297,15 @@ public final class FileFetcher {
         if (job.download == null) {
             job.download = new DownloadJob(job.track, message.totalBytes(), ChunkPlan.CHUNK_BYTES);
             job.download.begin();
-            if (!openPart(job)) {
+            // 只做路径运算（不打开文件、不建目录）：真正的打开 / 写入 / 收尾交给后台 IO 线程
+            File target = TrackLibrary.cachedFileOf(job.id);
+            if (target == null || target.getParentFile() == null) {
+                Log.warn("下载缓存目录未初始化，无法落地 id=" + job.id.shortHex());
                 fail(job.track, "无法写入音频文件目录");
                 return;
             }
+            job.target = target;
+            job.part = new File(target.getParentFile(), job.id.hex() + ".ogg.part");
         }
         int index = message.index();
         int length = message.data().length;
@@ -292,20 +313,15 @@ public final class FileFetcher {
             fail(job.track, job.download.lastError());
             return;
         }
-        try {
-            job.out.seek(ChunkPlan.chunkStart(index, ChunkPlan.CHUNK_BYTES));
-            job.out.write(message.data());
-            // 顺序分片：写到哪就算到哪（DownloadJob 已经把"索引跳跃"挡在外面）
-            job.digest.update(message.data(), 0, length);
-        } catch (IOException e) {
-            fail(job.track, "写入失败：" + e.getMessage());
-            return;
+        // 顺序分片：写到哪就算到哪（DownloadJob 已经把"索引跳跃"挡在外面）；写盘与摘要都在后台线程
+        boolean last = job.download.progressPercent() >= 100 && job.download.complete();
+        if (last) {
+            job.finalizing = true;
         }
-        if (job.download.progressPercent() >= 100 && job.download.complete()) {
-            finish(job);
-            return;
+        enqueueWrite(job, message.data(), index, last);
+        if (!last) {
+            sendNext(job);
         }
-        sendNext(job);
     }
 
     /** 进度百分比；没有在下载返回 -1。 */
@@ -392,10 +408,7 @@ public final class FileFetcher {
         }
         Job job = JOBS.remove(track);
         if (job != null) {
-            closeQuietly(job);
-            if (job.part != null) {
-                job.part.delete();
-            }
+            releaseJob(job);
         }
         RETRY_AT.remove(track);
         ABSENT_UNTIL.remove(track);
@@ -408,48 +421,115 @@ public final class FileFetcher {
         request(track);
     }
 
-    private static boolean openPart(Job job) {
-        File target = TrackLibrary.cachedFileOf(job.id);
-        if (target == null || target.getParentFile() == null) {
-            Log.warn("下载缓存目录未初始化，无法落地 id=" + job.id.shortHex());
-            return false;
-        }
-        if (!target.getParentFile().isDirectory() && !target.getParentFile().mkdirs()) {
-            return false;
-        }
-        job.part = new File(target.getParentFile(), job.id.hex() + ".ogg.part");
+    /** 把一个分片写盘任务排给后台 IO 线程（与到达顺序一致）；主线程只改状态机。 */
+    private static void enqueueWrite(final Job job, final byte[] data, final int index,
+                                     final boolean last) {
         try {
-            job.part.delete();
-            job.out = new RandomAccessFile(job.part, "rw");
-            return true;
-        } catch (IOException e) {
-            Log.error("无法创建临时文件 " + job.part, e);
-            return false;
+            IO.execute(new Runnable() {
+                @Override
+                public void run() {
+                    writeChunk(job, data, index, last);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            postToMain(new Runnable() {
+                @Override
+                public void run() {
+                    failIfCurrent(job, "写入失败：" + e.getMessage());
+                }
+            });
         }
     }
 
-    private static void finish(Job job) {
-        File target = TrackLibrary.cachedFileOf(job.id);
-        closeQuietly(job);
-        if (target == null || job.part == null) {
-            fail(job.track, "收齐了但没有目标路径");
+    /**
+     * 后台 IO 线程：懒打开 {@code .part}、按偏移写这一片、更新摘要；最后一片时顺手完成
+     * sha1 校验、删旧缓存与改名，再把结论交回主线程。
+     */
+    private static void writeChunk(final Job job, final byte[] data, final int index,
+                                   final boolean last) {
+        if (job.released) {
+            return;
+        }
+        try {
+            if (job.ioOut == null) {
+                File parent = job.part.getParentFile();
+                if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) {
+                    postFail(job, "无法写入音频文件目录");
+                    return;
+                }
+                job.part.delete();
+                job.ioOut = new RandomAccessFile(job.part, "rw");
+            }
+            job.ioOut.seek(ChunkPlan.chunkStart(index, ChunkPlan.CHUNK_BYTES));
+            job.ioOut.write(data);
+            job.digest.update(data, 0, data.length);
+        } catch (IOException e) {
+            Log.error("无法写入缓存文件 " + job.part, e);
+            postFail(job, "写入失败：" + e.getMessage());
+            return;
+        }
+        if (!last) {
+            return;
+        }
+        closeIo(job);
+        if (job.released) {
             return;
         }
         // **收齐之后必须校验**（用的是一路算下来的摘要，不重读文件）：按 id 要来的东西
         // 不一定是这个 id 的内容（服务端换了文件、传输途中出了差错都有可能）。
         // 不校验的话，错内容会顶着正确的文件名一直播下去，永不自愈。
+        String failure = null;
         TrackId actual = Hasher.finish(job.digest);
         if (!actual.equals(job.id)) {
-            fail(job.track, "内容校验失败（要的是 " + job.id.shortHex() + "，收到 "
-                + actual.shortHex() + "）");
+            failure = "内容校验失败（要的是 " + job.id.shortHex() + "，收到 "
+                + actual.shortHex() + "）";
+        } else if (job.target == null || job.part == null) {
+            failure = "收齐了但没有目标路径";
+        } else if (job.target.exists() && !job.target.delete()) {
+            failure = "旧文件删不掉";
+        } else if (!job.part.renameTo(job.target)) {
+            failure = "改名失败（可能被杀软占用）";
+        }
+        final String reason = failure;
+        if (reason != null) {
+            postFail(job, reason);
+        } else {
+            postToMain(new Runnable() {
+                @Override
+                public void run() {
+                    finishSucceeded(job);
+                }
+            });
+        }
+    }
+
+    private static void postFail(final Job job, final String reason) {
+        postToMain(new Runnable() {
+            @Override
+            public void run() {
+                failIfCurrent(job, reason);
+            }
+        });
+    }
+
+    private static void postToMain(Runnable task) {
+        Minecraft minecraft = Minecraft.getMinecraft();
+        if (minecraft != null) {
+            minecraft.addScheduledTask(task);
+        }
+    }
+
+    /** 只在任务仍占着 JOBS 里这个 track 时收尾（作废后迟到的结果不能误伤同名新任务）。 */
+    private static void failIfCurrent(Job job, String reason) {
+        if (JOBS.get(job.track) != job) {
             return;
         }
-        if (target.exists() && !target.delete()) {
-            fail(job.track, "旧文件删不掉");
-            return;
-        }
-        if (!job.part.renameTo(target)) {
-            fail(job.track, "改名失败（可能被杀软占用）");
+        fail(job.track, reason);
+    }
+
+    /** 主线程：文件已落地，清失败计数、作废这一首的元信息、让引擎立刻重扫。 */
+    private static void finishSucceeded(Job job) {
+        if (JOBS.get(job.track) != job) {
             return;
         }
         JOBS.remove(job.track);
@@ -463,9 +543,43 @@ public final class FileFetcher {
         // 不再 `TrackLibrary.rescan()`：缓存目录不参与"本地曲源"的扫描，引擎按 id 直接找得到它
         SpeakerPlayback.requestScan();
         // 成功也只在日志里留一行：取回一首歌是后台常态，而玩家已经能听见声音了
+        long bytes = job.download == null ? 0L : job.download.totalBytes();
         Log.info("曲目已从服务端取回：id=" + job.id.shortHex()
             + " name=" + job.track
-            + " bytes=" + target.length());
+            + " bytes=" + bytes);
+    }
+
+    /** 作废一个任务的磁盘现场：置标记、排后台关句柄与删临时文件（主线程不碰磁盘）。 */
+    private static void releaseJob(final Job job) {
+        job.released = true;
+        try {
+            IO.execute(new Runnable() {
+                @Override
+                public void run() {
+                    closeIo(job);
+                    if (job.part != null) {
+                        job.part.delete();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            closeIo(job);
+            if (job.part != null) {
+                job.part.delete();
+            }
+        }
+    }
+
+    private static void closeIo(Job job) {
+        RandomAccessFile out = job.ioOut;
+        job.ioOut = null;
+        if (out != null) {
+            try {
+                out.close();
+            } catch (IOException e) {
+                // 关不掉就算了，下一次会先 delete 再重建
+            }
+        }
     }
 
     private static void fail(String track, String reason) {
@@ -480,10 +594,7 @@ public final class FileFetcher {
     private static void fail(String track, String reason, boolean countFailure) {
         Job job = JOBS.remove(track);
         if (job != null) {
-            closeQuietly(job);
-            if (job.part != null) {
-                job.part.delete();
-            }
+            releaseJob(job);
         }
         int fails = countFailure ? failures(track) + 1 : failures(track);
         if (countFailure) {
@@ -508,14 +619,4 @@ public final class FileFetcher {
         return value == null ? 0 : value.intValue();
     }
 
-    private static void closeQuietly(Job job) {
-        if (job.out != null) {
-            try {
-                job.out.close();
-            } catch (IOException e) {
-                // 关不掉就算了，下一次会先 delete 再重建
-            }
-            job.out = null;
-        }
-    }
 }

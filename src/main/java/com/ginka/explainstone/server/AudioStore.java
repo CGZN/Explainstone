@@ -3,6 +3,10 @@ package com.ginka.explainstone.server;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.logic.TrackNames;
@@ -29,6 +33,11 @@ import net.minecraft.entity.player.EntityPlayerMP;
  * <p>安全边界：文件名必须过 {@link TrackNames#sanitize}（挡路径穿越），大小上限
  * {@link #MAX_BYTES}，只发 {@code .ogg}。不按"附近有没有方块在播这首"做鉴权——
  * 音频文件目录本来就是服务端给玩家听的东西，多一道检查只会让"走近才要得到"变成新的一类怪问题。
+ *
+ * <p><b>分片读的线程与复用</b>：{@link #send} 全在主线程；同一 tick 内按 id 缓存解析结果
+ * （文件 / 大小 / 缺失），并复用打开的 {@code RandomAccessFile}（LRU 上限
+ * {@link #MAX_OPEN_HANDLES}）；每 tick 末由 {@link #endTick()} 统一关闭句柄并清缓存，
+ * 不再每片都 open/seek/close 与多次 stat。
  */
 public final class AudioStore {
 
@@ -146,26 +155,154 @@ public final class AudioStore {
         return file.isFile() && file.length() > 0L && file.length() <= MAX_BYTES;
     }
 
+    /** 同一 tick 内最多同时留着几个打开的读句柄（多人并发下每个活跃曲目一个）。 */
+    private static final int MAX_OPEN_HANDLES = 8;
+
+    /** 一个打开的分片读句柄（按路径缓存；一次 tick 结束时全部关掉）。 */
+    private static final class Handle {
+        final File file;
+        final RandomAccessFile raf;
+
+        Handle(File file, RandomAccessFile raf) {
+            this.file = file;
+            this.raf = raf;
+        }
+
+        void close() {
+            try {
+                raf.close();
+            } catch (IOException ignored) {
+                // 只读句柄，关不掉不影响下一次打开
+            }
+        }
+    }
+
+    /** 同一 tick 内的解析结果（文件 + 总长）；没有解析到就是 missing。 */
+    private static final class Resolved {
+        final File file;
+        final long totalBytes;
+
+        Resolved(File file, long totalBytes) {
+            this.file = file;
+            this.totalBytes = totalBytes;
+        }
+    }
+
+    /** 本 tick 已打开的读句柄（访问顺序 LRU）。只在主线程上由 synchronized 入口访问。 */
+    private static final LinkedHashMap<String, Handle> HANDLES =
+        new LinkedHashMap<String, Handle>(16, 0.75f, true);
+
+    /** 本 tick 已解析过的 id → 文件 / 大小（含缺失哨兵，免得同一首的 180 片反复 stat）。 */
+    private static final Map<TrackId, Resolved> RESOLVED = new HashMap<TrackId, Resolved>();
+
+    /** {@link #RESOLVED} 里的"本 tick 解析过、确认发不了"哨兵。 */
+    private static final Resolved MISSING = new Resolved(null, 0L);
+
     /**
-     * 发 id 的第 {@code index} 片给这个玩家（按内容寻址）。
+     * 一个 tick 收尾：关掉复用句柄并作废本 tick 的解析缓存（{@link CatalogTicker} 每 tick 调一次）。
      *
-     * <p>文件不存在时发一个 {@code totalBytes = -1} 的空片，客户端据此收尾并给出原因
-     * ——**不能静默不发**，否则客户端会一直等，表现又回到"没声音也没提示"。
+     * <p>把句柄生命周期限制在一个 tick 内：同一首的连续几十片不再每片 open/seek/read/close 一次，
+     * 同时句柄不会跨 tick 长期占着文件（Windows 上不会挡住管理员下架 / 替换实体）。
      */
-    public static void send(EntityPlayerMP player, TrackId id, int index) {
-        // **只发列表里有的 id**：客户端不该能用猜出来的 id 探服务端磁盘。
-        // 列表还没扫过时先扫一遍，否则连第一片都发不出去（表现为"一首歌永远下载中"）。
+    public static synchronized void endTick() {
+        closeHandles();
+        RESOLVED.clear();
+    }
+
+    /** 关停 / 换世界：与 {@link #endTick()} 相同（由 {@link CatalogTicker#reset()} 调）。 */
+    public static synchronized void reset() {
+        closeHandles();
+        RESOLVED.clear();
+    }
+
+    private static void closeHandles() {
+        Iterator<Map.Entry<String, Handle>> it = HANDLES.entrySet().iterator();
+        while (it.hasNext()) {
+            it.next().getValue().close();
+            it.remove();
+        }
+    }
+
+    private static Handle openHandle(File file, String key) throws IOException {
+        Handle existing = HANDLES.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        if (HANDLES.size() >= MAX_OPEN_HANDLES) {
+            Iterator<Map.Entry<String, Handle>> it = HANDLES.entrySet().iterator();
+            if (it.hasNext()) {
+                Handle eldest = it.next().getValue();
+                it.remove();
+                eldest.close();
+            }
+        }
+        Handle created = new Handle(file, new RandomAccessFile(file, "r"));
+        HANDLES.put(key, created);
+        return created;
+    }
+
+    /** 按偏移读一片（同 tick 复用句柄）。 */
+    private static void readChunk(File file, long offset, byte[] data) throws IOException {
+        String key = file.getAbsolutePath();
+        Handle handle = openHandle(file, key);
+        try {
+            handle.raf.seek(offset);
+            handle.raf.readFully(data);
+        } catch (IOException e) {
+            // 句柄坏了（文件被换 / 截断）：立刻丢掉，下一次请求重新打开 / 重新解析
+            HANDLES.remove(key);
+            handle.close();
+            throw e;
+        }
+    }
+
+    /**
+     * 本 tick 内解析 id → 文件；同一 tick 里同一首的多个分片只查一次索引 / 做一次 stat / 一次补拷贝决策。
+     * 返回 {@code null} = 发不了（缺失）。
+     */
+    private static Resolved resolveForSend(TrackId id) {
+        Resolved cached = RESOLVED.get(id);
+        if (cached != null) {
+            return cached == MISSING ? null : cached;
+        }
         CatalogStore.ensureScanned();
         if (!CatalogStore.containsId(id)) {
-            ModNetwork.sendTo(player, PacketFileChunk.missing(id.hex()));
-            return;
+            RESOLVED.put(id, MISSING);
+            return null;
         }
         File file = resolveById(id);
         if (file == null) {
+            RESOLVED.put(id, MISSING);
+            return null;
+        }
+        long total = file.length();
+        if (total <= 0L || total > MAX_BYTES) {
+            RESOLVED.put(id, MISSING);
+            return null;
+        }
+        Resolved resolved = new Resolved(file, total);
+        RESOLVED.put(id, resolved);
+        return resolved;
+    }
+
+    /**
+     * 发 id 的第 {@code index} 片给这个玩家（按内容寻址）。
+     *
+     * <p>每片都会走到这里（一首 5MB 的歌 ≈ 180 片）；同一 tick 内的索引解析、实体 stat 与
+     * 文件句柄都复用（{@link #resolveForSend} / {@link #readChunk}），不再每片重新 open/close 一次。
+     * 文件不存在时发一个 {@code totalBytes = -1} 的空片，客户端据此收尾并给出原因
+     * ——**不能静默不发**，否则客户端会一直等，表现又回到"没声音也没提示"。
+     */
+    public static synchronized void send(EntityPlayerMP player, TrackId id, int index) {
+        // **只发列表里有的 id**：客户端不该能用猜出来的 id 探服务端磁盘。
+        // 列表还没扫过时 resolveForSend 会先扫一遍，否则连第一片都发不出去（表现为"一首歌永远下载中"）。
+        Resolved resolved = resolveForSend(id);
+        if (resolved == null) {
             ModNetwork.sendTo(player, PacketFileChunk.missing(id.hex()));
             return;
         }
-        long total = file.length();
+        File file = resolved.file;
+        long total = resolved.totalBytes;
         // **先验索引再算偏移**：index 由客户端给，`chunkStart` 对负数会抛 IllegalArgumentException，
         // 而这段跑在服务端主线程的调度任务里——一个畸形包就能换一次异常栈，客户端那边则白等 5 秒。
         if (!ChunkPlan.isValidIndex(index, total, ChunkPlan.CHUNK_BYTES)) {
@@ -179,23 +316,12 @@ public final class AudioStore {
             return;
         }
         byte[] data = new byte[length];
-        RandomAccessFile raf = null;
         try {
-            raf = new RandomAccessFile(file, "r");
-            raf.seek(offset);
-            raf.readFully(data);
+            readChunk(file, offset, data);
         } catch (IOException e) {
             Log.error("读曲目失败 " + file.getName(), e);
             ModNetwork.sendTo(player, PacketFileChunk.missing(id.hex()));
             return;
-        } finally {
-            if (raf != null) {
-                try {
-                    raf.close();
-                } catch (IOException ignored) {
-                    // 只读句柄，关不掉也不影响下一次打开
-                }
-            }
         }
         // 每片一行会写成百上千行（30MB ≈ 1100 片），把真正的错误埋掉；只记首片与末片
         if (index == 0 || offset + length >= total) {

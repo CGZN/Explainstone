@@ -1,7 +1,12 @@
 package com.ginka.explainstone.media;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -79,6 +84,70 @@ public final class CatalogScan {
         }
     }
 
+    /**
+     * 目录里一个普通文件在**一次**属性读取里拿到的三样东西：名字、大小、mtime。
+     *
+     * <p>扫描与投放口治理（拒收 / 超限淘汰）都要这三样。以前三处各自 `listFiles()` 再逐文件
+     * `length()/lastModified()`，每趟都是整目录枚举 + 多次 stat；{@link #inspect} 一次列目录、
+     * 每个文件只读一次 `BasicFileAttributes`，把结果交出来给两条规则共用。
+     */
+    public static final class FileInfo {
+        public final String name;
+        public final long sizeBytes;
+        public final long mtimeMs;
+
+        FileInfo(String name, long sizeBytes, long mtimeMs) {
+            this.name = name;
+            this.sizeBytes = sizeBytes;
+            this.mtimeMs = mtimeMs;
+        }
+    }
+
+    /**
+     * 一次 {@link #inspect} 的结果：给对外快照（条目 / 忽略名单 / 指纹）**加上**目录里的全部普通文件。
+     *
+     * <p>{@code files} 含未被收录的普通文件（`.mp3`、空文件、超大文件）：投放口拒收与超限淘汰要用
+     * 它们；子目录与非普通文件不在其中（与旧实现的 `isFile()` 过滤一致）。
+     */
+    public static final class Listing {
+        private final Snapshot snapshot;
+        private final List<FileInfo> files;
+        private final boolean readable;
+
+        Listing(Snapshot snapshot, List<FileInfo> files, boolean readable) {
+            this.snapshot = snapshot;
+            this.files = files == null
+                ? Collections.<FileInfo>emptyList() : Collections.unmodifiableList(files);
+            this.readable = readable;
+        }
+
+        public Snapshot snapshot() {
+            return snapshot;
+        }
+
+        /** 目录里全部普通文件的属性（按名字排序）。目录不存在 / 读不出时为空表。 */
+        public List<FileInfo> files() {
+            return files;
+        }
+
+        /**
+         * 目录是否真的读得出来：{@code false} = 不存在或列举失败。
+         *
+         * <p>实体审计靠它区分"投放口里没有这个原件"（该下架）与"整个目录读不出来"（先不乱动）——
+         * 与 `EntityAudit` 的三态判据同一条底线。
+         */
+        public boolean readable() {
+            return readable;
+        }
+    }
+
+    private static final Comparator<FileInfo> BY_FILE_NAME = new Comparator<FileInfo>() {
+        @Override
+        public int compare(FileInfo left, FileInfo right) {
+            return left.name.compareTo(right.name);
+        }
+    };
+
     /** 名字排序：先不分大小写（与 `TrackLibrary` 的展示顺序一致），再按原名兜底保证全序。 */
     private static final Comparator<Entry> BY_NAME = new Comparator<Entry>() {
         @Override
@@ -101,37 +170,93 @@ public final class CatalogScan {
      * @param maxBytes 单文件上限，与传输层同量级；超了当"不存在"
      */
     public static Snapshot scan(File dir, long maxBytes) {
+        return inspect(dir, maxBytes).snapshot();
+    }
+
+    /**
+     * 一次列目录 + 每文件一次属性读取：同时产出扫描快照与全部普通文件属性。
+     *
+     * <p>用 `Files.readAttributes` 而不是 `File.isFile()/length()/lastModified()` 分开取：
+     * Windows 上那三个方法各是一次系统调用，这里一次拿全。单个条目在列举与读属性之间消失
+     * （管理员正在删/改名）就跳过它，下一轮再看。
+     *
+     * <p>目录不存在 / 不是目录 / 列举失败：返回空快照且 {@link Listing#readable()} 为 false
+     * （旧 {@link #scan} 同样把这类目录当空，指纹是空目录那一份）。
+     */
+    public static Listing inspect(File dir, long maxBytes) {
+        List<FileInfo> files = listFiles(dir);
+        if (files == null) {
+            List<Entry> emptyEntries = new ArrayList<Entry>();
+            List<String> emptySkipped = new ArrayList<String>();
+            return new Listing(new Snapshot(emptyEntries, emptySkipped, fingerprintOf(emptyEntries)),
+                Collections.<FileInfo>emptyList(), false);
+        }
         List<Entry> entries = new ArrayList<Entry>();
         List<String> skipped = new ArrayList<String>();
-        File[] files = dir != null && dir.isDirectory() ? dir.listFiles() : null;
-        if (files != null) {
-            for (File file : files) {
-                if (file == null || !file.isFile()) {
-                    continue;
-                }
-                String raw = file.getName();
-                String safe = TrackNames.sanitize(raw);
-                // 与 AudioStore.resolve 同一条判据：clean 过之后必须与原名完全一致，
-                // 否则 ../ 这类名字会被"清洗成"另一个合法名字，等于绕过路径检查
-                if (safe == null || !safe.equals(raw)) {
-                    skipped.add(raw + "（" + rejectReason(raw) + "）");
-                    continue;
-                }
-                long size = file.length();
-                if (size <= 0L) {
-                    skipped.add(raw + "（空文件）");
-                    continue;
-                }
-                if (size > maxBytes) {
-                    skipped.add(raw + "（超过单文件上限）");
-                    continue;
-                }
-                entries.add(new Entry(safe, size, file.lastModified(), 0L));
+        for (FileInfo info : files) {
+            String raw = info.name;
+            String safe = TrackNames.sanitize(raw);
+            // 与 AudioStore.resolve 同一条判据：clean 过之后必须与原名完全一致，
+            // 否则 ../ 这类名字会被"清洗成"另一个合法名字，等于绕过路径检查
+            if (safe == null || !safe.equals(raw)) {
+                skipped.add(raw + "（" + rejectReason(raw) + "）");
+                continue;
             }
+            if (info.sizeBytes <= 0L) {
+                skipped.add(raw + "（空文件）");
+                continue;
+            }
+            if (info.sizeBytes > maxBytes) {
+                skipped.add(raw + "（超过单文件上限）");
+                continue;
+            }
+            entries.add(new Entry(safe, info.sizeBytes, info.mtimeMs, 0L));
         }
         Collections.sort(entries, BY_NAME);
         Collections.sort(skipped, String.CASE_INSENSITIVE_ORDER);
-        return new Snapshot(entries, skipped, fingerprintOf(entries));
+        return new Listing(new Snapshot(entries, skipped, fingerprintOf(entries)), files, true);
+    }
+
+    /**
+     * 列出目录里的普通文件属性（按名字排序）。**不 stat 子目录、也不递归**。
+     *
+     * @return {@code null} = 目录不存在 / 不是目录 / 列举失败（调用方要分开"空目录"与"读不出"）
+     */
+    public static List<FileInfo> listFiles(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return null;
+        }
+        List<FileInfo> files = new ArrayList<FileInfo>();
+        DirectoryStream<Path> stream = null;
+        try {
+            stream = Files.newDirectoryStream(dir.toPath());
+            for (Path path : stream) {
+                try {
+                    // 一次拿全 isRegularFile/size/mtime；只跟着符号链接走（与 File.isFile 同口径）
+                    BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+                    if (!attrs.isRegularFile()) {
+                        continue;
+                    }
+                    Path fileName = path.getFileName();
+                    files.add(new FileInfo(fileName == null ? path.toString() : fileName.toString(),
+                        attrs.size(), attrs.lastModifiedTime().toMillis()));
+                } catch (IOException ignored) {
+                    // 列举与读属性之间被删 / 被改名：这一条跳过，下一轮再看
+                }
+            }
+        } catch (IOException e) {
+            return null;
+        } finally {
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (IOException ignored) {
+                    // 只读句柄关闭失败没有补救动作
+                }
+            }
+        }
+        Collections.sort(files, BY_FILE_NAME);
+        return files;
     }
 
     /** 给"为什么这个文件没被收"一句人话。只用于日志，不参与任何判断。 */

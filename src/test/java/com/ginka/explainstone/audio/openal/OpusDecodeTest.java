@@ -14,15 +14,20 @@ import org.junit.Test;
 import com.ginka.explainstone.audio.PcmSource;
 import com.ginka.explainstone.audio.PeakScanner;
 import com.ginka.explainstone.audio.TrackAnalysis;
+import com.ginka.explainstone.testutil.TestAudioSamples;
 
 /**
- * 用**真实 Opus 文件**验证解码链。和 {@link StreamingDecodeTest} 一样走环境变量：
+ * 用**真实 Opus 文件**验证解码链。默认样本是仓库内置的 6.5 秒 Opus 夹具
+ * （{@link TestAudioSamples#opus()}，5.8 KB 的自生成正弦波，见该类注释的 ffmpeg 命令），
+ * 所以**默认套件不再跳过**这组用例。
+ *
+ * <p>想验证某个外部文件时仍可指定（{@code EXPLAINSTONE_TEST_OPUS_MS} 是 ffprobe 的毫秒基准，
+ * 不设则按内置夹具的 6506ms；外部文件不配基准时只跳过"外部时长对拍"那一条）：
  * <pre>
  *   EXPLAINSTONE_TEST_OPUS="C:/Temp/opus-stereo.ogg" \
  *   EXPLAINSTONE_TEST_OPUS_MS=60006 \
  *     gradle test --tests "com.ginka.explainstone.audio.openal.OpusDecodeTest" --offline
  * </pre>
- * 未设变量时整类跳过。
  *
  * <p>核心那条是 {@link #decodedBytesMatchGranule()}：它同时钉住 **pre_skip 丢弃**与
  * **末页 granule 裁尾**两个算术——两者任一做错，字节数就对不上 granule，而这是唯一能在
@@ -34,11 +39,7 @@ public class OpusDecodeTest {
     private static final String ENV_MS = "EXPLAINSTONE_TEST_OPUS_MS";
 
     private File sample() {
-        String path = System.getenv(ENV);
-        Assume.assumeTrue("未设置 " + ENV + "，跳过真实 Opus 用例", path != null && !path.isEmpty());
-        File file = new File(path);
-        Assume.assumeTrue("文件不存在: " + path, file.isFile());
-        return file;
+        return TestAudioSamples.opus();
     }
 
     @Test
@@ -73,8 +74,16 @@ public class OpusDecodeTest {
     public void durationMatchesExternalReference() throws Exception {
         File file = sample();
         String expected = System.getenv(ENV_MS);
-        Assume.assumeTrue("未设置 " + ENV_MS + "，跳过外部时长对拍", expected != null && !expected.isEmpty());
-        long expectedMs = Long.parseLong(expected.trim());
+        long expectedMs;
+        if (expected != null && !expected.isEmpty()) {
+            expectedMs = Long.parseLong(expected.trim());
+        } else if (!TestAudioSamples.isExternal(ENV)) {
+            // 内置夹具自己带确定时长（ffprobe 6.5065 秒 → 6506ms），默认套件照跑
+            expectedMs = TestAudioSamples.BUNDLED_OPUS_MS;
+        } else {
+            Assume.assumeTrue("外部文件未配 " + ENV_MS + "，跳过外部时长对拍", false);
+            return;
+        }
 
         PcmSource source = OggFile.open(file).newStream();
         long actualMs;

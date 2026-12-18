@@ -8,6 +8,8 @@ import com.ginka.explainstone.server.ServerPackets;
 
 import net.minecraftforge.fml.relauncher.Side;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -22,6 +24,17 @@ import org.junit.Test;
  * 加一条新包只改了表、忘了写落点，这里当场红。
  */
 public class PacketRouterTest {
+
+    /** 两张落点表是全局静态的：用例前后都清，别把登记留给别的测试类。 */
+    @Before
+    public void clearBefore() {
+        PacketRouter.clearForTest();
+    }
+
+    @After
+    public void clearAfter() {
+        PacketRouter.clearForTest();
+    }
 
     @Test
     public void everyEntryHasALandingPoint() {

@@ -1,5 +1,6 @@
 package com.ginka.explainstone.server;
 
+import com.ginka.explainstone.media.TestOggPages;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -107,7 +108,7 @@ public class StoreOrphanSweepTest {
         bytes[27] = 7;
         byte[] packet = {1, 'v', 'o', 'r', 'b', 'i', 's'};
         System.arraycopy(packet, 0, bytes, 28, packet.length);
-        return bytes;
+        return TestOggPages.seal(bytes, 35);
     }
 
     private static File storeFile(String name, byte[] content) throws Exception {

@@ -1,8 +1,11 @@
 Concentus 1.0.2 — pure Java implementation of the Opus audio codec
-https://github.com/jaredmdobson/concentus  (upstream: https://github.com/lostromb/concentus)
+https://github.com/lostromb/concentus  (Maven artifact originally published via the now-gone fork jaredmdobson/concentus)
 
-This jar embeds the unmodified classes of io.github.jaredmdobson:concentus:1.0.2
-(artifact sha1 3658ef53df76c1fb635617c03320cd56dfdd49f3) under the license below.
+This jar embeds the classes of io.github.jaredmdobson:concentus:1.0.2
+(original artifact sha1 3658ef53df76c1fb635617c03320cd56dfdd49f3) under the license below,
+modified by Explainstone: patch P1 in io/github/jaredmdobson/concentus/NLSF.class applies the
+libopus CVE-2017-0381 fix (saturating add in silk_NLSF_stabilize), see
+META-INF/explainstone/concentus-patch.txt and libs/CONCENTUS-PATCHES.md.
 The upstream artifact does not ship a LICENSE file; this one is copied from
 https://raw.githubusercontent.com/lostromb/concentus/master/LICENSE
 

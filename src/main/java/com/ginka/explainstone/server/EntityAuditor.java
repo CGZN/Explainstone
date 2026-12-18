@@ -47,7 +47,7 @@ import com.ginka.explainstone.util.Log;
  * 账上——它不再回头摸 `CatalogStore` 的静态字段，也不参与"叫醒子系统"的顺序。
  *
  * <p><b>锁</b>：本类的方法全都只在 {@code CatalogStore} 的类锁里被调用（{@link #audit} 来自
- * `bootstrap` / `scanOnce` / `rescanNow`，{@link #suspect} 来自
+ * `bootstrap` / `scanOnce` / `rescanNow` / `applyScanned`，{@link #suspect} 来自
  * `CatalogStore.suspectBrokenEntity`），所以 {@link #SUSPECT} 不必自己再加锁。
  * **别从没有那把锁的线程直接调这两个方法**——那会把这个前提悄悄破坏掉。
  */
@@ -139,9 +139,12 @@ final class EntityAuditor {
     /**
      * 跑一轮审计：先摘"确认两处都没有"的可疑份，再按名字集合判"补 / 摘 / 观望"。
      *
-     * @param ops 四个动作；{@code null} 一律不许
+     * @param ops        三个动作；{@code null} 一律不许
+     * @param storeNames `store/` 当前的文件名集合；{@code null} = 读不出名单（记一行 WARN，一条结论都不下）。
+     *                   周期审计由后台扫描随投放口一起列好递进来，**不在 tick 线程再列一次目录**
+     * @param sources    原件还在不在；周期审计用同一份扫描列出的名字集合判，不必逐条 `exists()`
      */
-    static void audit(Ops ops) {
+    static void audit(Ops ops, String[] storeNames, EntityAudit.Sources sources) {
         // 计数每轮先清零：这是"这一次看到什么"，不是累计值（rescan 的回话直接读它）
         lastMissing = 0;
         lastRestored = 0;
@@ -149,22 +152,21 @@ final class EntityAuditor {
         lastDeferred = 0;
         // 先处理"客户端要过、但发不出去"的那几份（实体 0 字节且没有原件）：它们不会出现在
         // 下面的名字集合判据里（文件名在、所以"看起来在"），只能靠这条单独的通道摘掉
-        int suspected = dropSuspected(ops);
+        int suspected = dropSuspected(ops, sources);
         // 目录不在 = 一个实体都没有（该补 / 该下架）；目录在但读不出名单 = 不下任何结论
         File store = StoreFiles.dir();
-        String[] names = store.isDirectory() ? store.list() : new String[0];
-        if (names == null) {
+        if (storeNames == null) {
             Log.warn("catalog audit cannot list dir=" + store.getAbsolutePath()
                 + " (entries kept)");
             return;
         }
-        Set<String> storeNames = new HashSet<String>(Math.max(16, names.length * 2));
-        Collections.addAll(storeNames, names);
+        Set<String> storeNamesSet = new HashSet<String>(Math.max(16, storeNames.length * 2));
+        Collections.addAll(storeNamesSet, storeNames);
         List<EntityAudit.Item> items = new ArrayList<EntityAudit.Item>(IndexLedger.CATALOG.size());
         for (TrackEntry entry : IndexLedger.CATALOG.entries()) {
             items.add(new EntityAudit.Item(entry.id(), entry.name()));
         }
-        EntityAudit.Plan plan = EntityAudit.plan(items, storeNames, MAX_RESTORES_PER_AUDIT, ops);
+        EntityAudit.Plan plan = EntityAudit.plan(items, storeNamesSet, MAX_RESTORES_PER_AUDIT, sources);
         lastMissing = plan.missing();
         lastDeferred = plan.deferred();
         int restored = 0;
@@ -206,7 +208,7 @@ final class EntityAuditor {
      *
      * @return 摘掉了几条
      */
-    private static int dropSuspected(Ops ops) {
+    private static int dropSuspected(Ops ops, EntityAudit.Sources sources) {
         if (SUSPECT.isEmpty()) {
             return 0;
         }
@@ -232,7 +234,7 @@ final class EntityAuditor {
                 SUSPECT.add(hex);               // 正在落地：下一轮再看，别跟复制抢同一个 id
                 continue;
             }
-            Boolean source = ops.has(name);
+            Boolean source = sources.has(name);
             if (source == null || source.booleanValue()) {
                 continue;                       // 原件在（或判断不了）：交给"补"，不摘
             }

@@ -4,6 +4,8 @@ import static org.junit.Assert.assertEquals;
 
 import org.junit.Test;
 
+import com.ginka.explainstone.media.TestOggPages;
+
 /**
  * Ogg 页链扫描：只要能可靠回答"末页 granulepos 是多少"。
  *
@@ -31,7 +33,7 @@ public class OggPagesTest {
         }
         data[26] = 1; // 一个 lacing 值
         data[27] = (byte) bodyLength;
-        return data;
+        return TestOggPages.seal(data);
     }
 
     private static byte[] concat(byte[]... parts) {
@@ -88,5 +90,13 @@ public class OggPagesTest {
         byte[] truncated = new byte[HEADER + 1];
         System.arraycopy(second, 0, truncated, 0, truncated.length);
         assertEquals(7200L, OggPages.lastGranule(concat(first, truncated)));
+    }
+
+    @Test
+    public void skipsCorruptedCrcPage() {
+        byte[] good = page(7200L, 5, 4);
+        byte[] bad = page(9999L, 5, 4);
+        bad[bad.length - 1] ^= 0x5A;
+        assertEquals(7200L, OggPages.lastGranule(concat(good, bad)));
     }
 }

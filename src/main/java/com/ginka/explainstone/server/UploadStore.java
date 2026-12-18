@@ -7,13 +7,21 @@ import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 import com.ginka.explainstone.logic.DropCapacity;
 import com.ginka.explainstone.logic.SubmissionRule;
 import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.logic.UploadQuota;
+import com.ginka.explainstone.media.Codec;
+import com.ginka.explainstone.media.OggCodec;
+import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.OggProbe;
 import com.ginka.explainstone.media.TrackCatalog;
 import com.ginka.explainstone.media.TrackEntry;
@@ -47,7 +55,9 @@ import net.minecraftforge.fml.common.FMLCommonHandler;
  * 上传者的本机：管理员把 `store/<id>.ogg` 删掉之后它补不回来，会被自愈逻辑摘掉条目
  * （决策 AJ）——这与"管理员手动删实体"是同一个出口，不算新语义。
  *
- * <p>线程：全部在主线程（包的 Handler 会切回 ServerWorld 的调度队列）。
+ * <p>线程：询问 / 收片 / 超时 / 文件登记都在主线程（包的 Handler 会切回 ServerWorld 的调度队列）；
+ * 收尾的磁盘部分（页头校验、移入 `store/`、读编码与时长）交给后台单线程
+ * {@code explainstone-upload}，结果由 {@link #tick()} 每拍在主线程登记并回执（{@link #applyFinalized()}）。
  */
 public final class UploadStore {
 
@@ -97,7 +107,136 @@ public final class UploadStore {
     /** "没有会话"的包只回一次就够：不然断线重连时每条残片都会换来一句提示。 */
     private static final Map<UUID, Long> NO_SESSION_WARNED = new HashMap<UUID, Long>();
 
+    /** 收尾后台线程（单线程 daemon、低一档）：只做校验 / 移动 / 读页头解析。 */
+    private static final ExecutorService FINALIZER = Executors.newSingleThreadExecutor(
+        new ThreadFactory() {
+            private int index;
+
+            @Override
+            public synchronized Thread newThread(Runnable task) {
+                Thread thread = new Thread(task, "explainstone-upload-" + (++index));
+                thread.setDaemon(true);
+                thread.setPriority(Thread.NORM_PRIORITY - 1);
+                return thread;
+            }
+        });
+
+    /** 后台收尾完成、等主线程登记与回执的结果队列（见 {@link #applyFinalized()}）。 */
+    private static final Queue<Finalized> FINISHED = new ConcurrentLinkedQueue<Finalized>();
+
+    /** 换世界 / 关停代次：{@link #reset()} 递增，旧世界后台收尾的迟到结果一律丢弃。 */
+    private static volatile int uploadEpoch;
+
+    /** 已交给后台收尾、还没在主线程登记的在途字节（计入全局上限，防并发超卖）。 */
+    private static long finalizingBytes;
+
+    static final int FINALIZE_OK = 0;
+    static final int FINALIZE_NOT_OGG = 1;
+    static final int FINALIZE_IO_ERROR = 2;
+
+    /** 后台收尾任务提交时拍下的上下文（之后只在后台读、主线程登记时读）。 */
+    private static final class FinalizeJob {
+        final int epoch;
+        final TrackId id;
+        final String name;
+        final long totalBytes;
+        final String playerName;
+        final UUID playerUuid;
+        final long addedAt;
+        final boolean freshContent;
+        final int token;
+        final File part;
+        final File target;
+
+        FinalizeJob(int epoch, TrackId id, String name, long totalBytes, String playerName,
+                    UUID playerUuid, long addedAt, boolean freshContent, int token,
+                    File part, File target) {
+            this.epoch = epoch;
+            this.id = id;
+            this.name = name;
+            this.totalBytes = totalBytes;
+            this.playerName = playerName;
+            this.playerUuid = playerUuid;
+            this.addedAt = addedAt;
+            this.freshContent = freshContent;
+            this.token = token;
+            this.part = part;
+            this.target = target;
+        }
+    }
+
+    /** 后台收尾对盘上文件做的事的结果（纯 IO；单测直接调 {@link #finalizeUploadFile}）。 */
+    static final class FileResult {
+        final int outcome;
+        final Codec codec;
+        final long durationMs;
+        final IOException error;
+
+        FileResult(int outcome, Codec codec, long durationMs, IOException error) {
+            this.outcome = outcome;
+            this.codec = codec;
+            this.durationMs = durationMs;
+            this.error = error;
+        }
+    }
+
+    private static final class Finalized {
+        final FinalizeJob job;
+        final FileResult result;
+
+        Finalized(FinalizeJob job, FileResult result) {
+            this.job = job;
+            this.result = result;
+        }
+    }
+
     private UploadStore() {
+    }
+
+    /**
+     * 上传收尾的磁盘部分（后台线程 / 单测直接调）：验页头 → 移动到 `store/<id>.ogg` →
+     * 从实体解析编码与时长。**不碰任何索引 / 内存状态**。
+     */
+    static FileResult finalizeUploadFile(File part, File target, long totalBytes) {
+        if (!OggProbe.looksLikeOgg(part)) {
+            part.delete();
+            return new FileResult(FINALIZE_NOT_OGG, Codec.UNKNOWN, 0L, null);
+        }
+        try {
+            File dir = target.getParentFile();
+            if (dir != null && !dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+                throw new IOException("cannot create store dir: " + dir);
+            }
+            if (target.isFile() && target.length() == totalBytes) {
+                // 同一份内容别人刚传完（或两次上传撞在一起）：目标已经在，直接丢掉临时文件。
+                // **不要 REPLACE_EXISTING**：目标可能正被别人的下载读着，Windows 上替换会失败
+                part.delete();
+            } else {
+                try {
+                    Files.move(part.toPath(), target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    part.delete();
+                    throw e;
+                }
+                // 落地之后再量一次：盘满 / 配额 / 网络盘截断都可能让"移动成功但只有半截"
+                if (target.length() != totalBytes) {
+                    throw new IOException("entity truncated after move: "
+                        + target.length() + "/" + totalBytes);
+                }
+            }
+            Codec codec = OggCodec.detect(target);
+            long durationMs = OggDuration.durationMsOf(target);
+            return new FileResult(FINALIZE_OK, codec, durationMs, null);
+        } catch (IOException e) {
+            part.delete();
+            return new FileResult(FINALIZE_IO_ERROR, Codec.UNKNOWN, 0L, e);
+        } catch (RuntimeException e) {
+            part.delete();
+            Log.error("upload finalize failed target=" + target.getAbsolutePath(), e);
+            return new FileResult(FINALIZE_IO_ERROR, Codec.UNKNOWN, 0L,
+                new IOException(e.toString(), e));
+        }
     }
 
     /**
@@ -118,8 +257,9 @@ public final class UploadStore {
         return new File(CatalogStore.audioDir(), id.hex() + "." + who + PART_SUFFIX);
     }
 
-    /** 服务端每 tick 调一次（由 {@link CatalogTicker} 带着走）：清掉过期会话。 */
+    /** 服务端每 tick 调一次（由 {@link CatalogTicker} 带着走）：清掉过期会话 + 回填后台收尾结果。 */
     public static synchronized void tick() {
+        applyFinalized();
         tick++;
         Iterator<Map.Entry<UUID, Job>> it = JOBS.entrySet().iterator();
         while (it.hasNext()) {
@@ -194,6 +334,10 @@ public final class UploadStore {
         }
         JOBS.clear();
         NO_SESSION_WARNED.clear();
+        // 换世界 / 关停：后台收尾的迟到结果作废（已经落进 store/ 的实体由孤儿清扫收口）
+        uploadEpoch++;
+        FINISHED.clear();
+        finalizingBytes = 0L;
         tick = 0L;
         if (count > 0) {
             Log.info("upload reset sessions=" + count + " (server stopping)");
@@ -402,85 +546,129 @@ public final class UploadStore {
         // 口径必须与投放口扫描 / 认领（OggCodec.detect + AdoptRules）一致：只看前 4 字节 `OggS`
         // 会放过"魔数后面全是垃圾"的文件，所有客户端下载后解码失败。客户端上传前也按同一判断提醒，
         // 但**客户端的话不能信**，服务端落盘前再判一次。
-        if (!OggProbe.looksLikeOgg(job.session.part())) {
-            job.session.part().delete();
-            Log.warn("upload not-ogg id=" + id.shortHex()
-                + " name=" + job.session.name() + " by=" + job.playerName);
-            send(player, new PacketUploadReply(PacketUploadReply.NOT_OGG, job.session.name()),
-                job.token);
-            return;
-        }
-        File target = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
+        // **校验 / 移动 / 页头解析全交给后台 FINALIZER**：它们在主线程上要读 8 KB 头、移动文件、
+        // 再读 8 KB + 最多 256 KB 尾算时长；多人同时收尾 / 杀软扫新文件时会卡 tick。
+        // 主线程只做内存判断（是否已存在 / 归属 / 全局上限），后台成功后下一 tick 在主线程登记并回执。
+        final TrackId finalId = id;
+        final String finalName = job.session.name();
+        final long totalBytes = job.session.totalBytes();
+        final File part = job.session.part();
+        final File target = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
         // 落盘之前先看三处：任何一处已经有这份内容，这次就不是"新提交"，归属保留原样
         // （含"上次删除只删干净了两处"的残留——那份内容不是他带来的）
-        boolean alreadyStored = target.isFile() && target.length() == job.session.totalBytes();
-        boolean fresh = SubmissionRule.isFresh(CatalogStore.containsId(id),
-            target.isFile(), new File(CatalogStore.musicDir(), job.session.name()).isFile());
+        boolean alreadyStored = target.isFile() && target.length() == totalBytes;
+        boolean catalogHad = CatalogStore.containsId(id);
+        final boolean fresh = SubmissionRule.isFresh(catalogHad,
+            target.isFile(), new File(CatalogStore.musicDir(), finalName).isFile());
         // 全局上限在落盘前**再复核一次**：受理（Query）到收尾（Done）之间别的会话可能已经落盘，
         // 把剩余空间用掉了。已经存在同内容实体的（下面只扔残片）不占新空间，不拦。
-        if (!alreadyStored && !CatalogStore.containsId(id)) {
+        if (!alreadyStored && !catalogHad) {
             long storeLimit = ServerSettings.storeBytes();
             if (storeLimit > 0L) {
                 long storeUsed = CatalogStore.storeBytes();
                 long pending = pendingUploadBytes();
-                if (overStoreLimit(storeUsed, pending, job.session.totalBytes(), storeLimit)) {
-                    job.session.part().delete();
-                    Log.warn("upload store full name=" + job.session.name()
+                if (overStoreLimit(storeUsed, pending, totalBytes, storeLimit)) {
+                    part.delete();
+                    Log.warn("upload store full name=" + finalName
                         + " id=" + id.shortHex() + " by=" + job.playerName);
                     send(player, new PacketUploadReply(PacketUploadReply.STORE_FULL,
-                        storeUsed + pending + job.session.totalBytes(), storeLimit), job.token);
+                        storeUsed + pending + totalBytes, storeLimit), job.token);
                     return;
                 }
             }
         }
+        final int epoch = uploadEpoch;
+        final long addedAt = System.currentTimeMillis();
+        final FinalizeJob finalJob = new FinalizeJob(epoch, id, finalName, totalBytes,
+            job.playerName, job.uuid, addedAt, fresh, job.token, part, target);
+        finalizingBytes += totalBytes;
         try {
-            if (!CatalogStore.audioDir().isDirectory() && !CatalogStore.audioDir().mkdirs()) {
-                throw new IOException("cannot create store dir");
-            }
-            if (target.isFile() && target.length() == job.session.totalBytes()) {
-                // 同一份内容别人刚传完（或两次上传撞在一起）：目标已经在，直接丢掉临时文件。
-                // **不要 REPLACE_EXISTING**：目标可能正被别人的下载读着，Windows 上替换会失败，
-                // 而失败的原因（"文件被占用"）跟这次上传其实没关系。
-                job.session.part().delete();
-            } else {
-                Files.move(job.session.part().toPath(), target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING);
-                // 落地之后再量一次：盘满 / 配额 / 网络盘截断都可能让"移动成功但只有半截"。
-                // 不查的话，索引里就多一条"说有、却永远发不出去"的歌——而玩家重传还会被判重复
-                if (target.length() != job.session.totalBytes()) {
-                    throw new IOException("entity truncated after move: "
-                        + target.length() + "/" + job.session.totalBytes());
+            FINALIZER.execute(new Runnable() {
+                @Override
+                public void run() {
+                    FileResult result;
+                    try {
+                        result = finalizeUploadFile(finalJob.part, finalJob.target,
+                            finalJob.totalBytes);
+                    } catch (Throwable t) {
+                        // 任务异常必须自己吞掉并交结果：漏一条，这个上传的客户端只能等到超时
+                        Log.warn("upload finalize crashed id=" + finalJob.id.shortHex(), t);
+                        finalJob.part.delete();
+                        result = new FileResult(FINALIZE_IO_ERROR, Codec.UNKNOWN, 0L,
+                            new IOException(t.toString(), t));
+                    }
+                    if (result.outcome == FINALIZE_NOT_OGG) {
+                        Log.warn("upload not-ogg id=" + finalJob.id.shortHex()
+                            + " name=" + finalJob.name + " by=" + finalJob.playerName);
+                    } else if (result.outcome == FINALIZE_IO_ERROR) {
+                        Log.error("upload move failed id=" + finalJob.id.shortHex(), result.error);
+                    }
+                    FINISHED.add(new Finalized(finalJob, result));
                 }
-            }
-        } catch (IOException e) {
-            job.session.part().delete();
-            Log.error("upload move failed id=" + id.shortHex(), e);
+            });
+        } catch (RuntimeException e) {
+            finalizingBytes -= totalBytes;
+            part.delete();
+            Log.error("upload finalize schedule failed id=" + id.shortHex(), e);
             send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), job.token);
-            return;
         }
-        TrackCatalog.AddResult added = CatalogStore.registerUploaded(id, job.session.name(),
-            job.session.totalBytes(), job.playerName, job.uuid.toString(),
-            System.currentTimeMillis(), fresh);
-        if (added == TrackCatalog.AddResult.NAME_TAKEN) {
-            // 只在竞态下发生（Query 与 Done 之间有人用同一个名字传了别的文件）。
-            // 这一份内容没登记上：文件留着就是永远不会被引用的孤儿（最大 32 MiB）；
-            // 但若同一份内容已被别人登记，`store/<id>.ogg` 正是他在用的实体，不能删。
-            if (!CatalogStore.containsId(id)) {
-                target.delete();
+    }
+
+    /**
+     * 主线程回填后台收尾结果（{@link #tick()} 每 tick 调）：登记索引并回执上传者。
+     * 上传者在后台期间断开也照常登记，只是没法把回执发回去。
+     */
+    private static void applyFinalized() {
+        Finalized done;
+        while ((done = FINISHED.poll()) != null) {
+            FinalizeJob job = done.job;
+            if (job.epoch != uploadEpoch) {
+                // 换世界 / 关停前的结果：不登记进新世界，也不动新世界的在途计数
+                continue;
             }
-            send(player, new PacketUploadReply(PacketUploadReply.NAME_TAKEN, job.session.name()),
-                job.token);
-            return;
+            finalizingBytes = Math.max(0L, finalizingBytes - job.totalBytes);
+            EntityPlayerMP player = findPlayer(job.playerUuid);
+            FileResult result = done.result;
+            if (result.outcome == FINALIZE_NOT_OGG) {
+                send(player, new PacketUploadReply(PacketUploadReply.NOT_OGG, job.name), job.token);
+                continue;
+            }
+            if (result.outcome != FINALIZE_OK) {
+                send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), job.token);
+                continue;
+            }
+            TrackCatalog.AddResult added = CatalogStore.registerUploadedKnown(job.id, job.name,
+                job.totalBytes, job.playerName, job.playerUuid.toString(), job.addedAt,
+                job.freshContent, result.codec, result.durationMs);
+            if (added == TrackCatalog.AddResult.NAME_TAKEN) {
+                // 只在竞态下发生（Query 与 Done 之间有人用同一个名字传了别的文件）。
+                // 这一份内容没登记上：文件留着就是永远不会被引用的孤儿；但若同一份内容已被别人登记，
+                // `store/<id>.ogg` 正是他在用的实体，不能删。
+                if (!CatalogStore.containsId(job.id)) {
+                    job.target.delete();
+                }
+                send(player, new PacketUploadReply(PacketUploadReply.NAME_TAKEN, job.name),
+                    job.token);
+                continue;
+            }
+            send(player, new PacketUploadReply(PacketUploadReply.DONE, job.name,
+                job.totalBytes, 0L), job.token);
         }
-        send(player, new PacketUploadReply(PacketUploadReply.DONE, job.session.name(),
-            job.session.totalBytes(), 0L), job.token);
+    }
+
+    private static EntityPlayerMP findPlayer(UUID uuid) {
+        if (uuid == null) {
+            return null;
+        }
+        MinecraftServer server = FMLCommonHandler.instance().getMinecraftServerInstance();
+        return server == null ? null : server.getPlayerList().getPlayerByUUID(uuid);
     }
 
     // ------------------------------------------------------------------ 工具
 
     /** 所有在途上传会话还欠着的字节数（已受理、尚未落盘）。调用方在主线程且持有类锁。 */
     private static long pendingUploadBytes() {
-        long total = 0L;
+        long total = finalizingBytes;
         for (Job job : JOBS.values()) {
             total += job.session.totalBytes();
         }

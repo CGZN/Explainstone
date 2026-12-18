@@ -12,7 +12,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
+import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.Hasher;
+import com.ginka.explainstone.media.OggCodec;
+import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.util.Log;
 
@@ -42,21 +45,27 @@ public final class HashPipeline {
         void apply(Result result);
     }
 
-    /** 一次哈希的结果：名字 + 内容 id 或失败原因。 */
+    /** 一次哈希的结果：名字 + 内容 id 或失败原因（连同后台解析出的编码与时长）。 */
     public static final class Result {
         public final String name;
         public final TrackId id;
         public final long mtimeMs;
         public final IOException error;
+        /** 实体页头认出的编码 / 解析出的时长（后台已从落好的 `store/<id>.ogg` 读完，主线程不再碰盘）。 */
+        public final Codec codec;
+        public final long durationMs;
         /** 投出时的代次；只有与当前代次相同才认。 */
         final int epoch;
 
-        Result(String name, TrackId id, long mtimeMs, IOException error, int epoch) {
+        Result(String name, TrackId id, long mtimeMs, IOException error, int epoch,
+               Codec codec, long durationMs) {
             this.name = name;
             this.id = id;
             this.mtimeMs = mtimeMs;
             this.error = error;
             this.epoch = epoch;
+            this.codec = codec;
+            this.durationMs = durationMs;
         }
     }
 
@@ -234,6 +243,8 @@ public final class HashPipeline {
             long mtime = 0L;
             IOException error = null;
             File tmp = null;
+            Codec codec = Codec.UNKNOWN;
+            long durationMs = 0L;
             try {
                 mtime = source.lastModified();
                 // **一遍读完**：同时算 sha1 与写副本（原来"算哈希读一遍、复制再读一遍"）
@@ -242,6 +253,11 @@ public final class HashPipeline {
                 // 目标名要等哈希算完才知道：临时副本在这里落成 store/<id>.ogg（已有同内容就丢掉）
                 StoreFiles.settle(id, tmp);
                 tmp = null;   // 已经落成正式文件（或被判重合丢掉），finally 别再动它
+                // 编码与时长也从落好的实体读（8 KB 头 + 最多 256 KB 尾）：后台线程本来就在做文件 IO，
+                // 顺带读掉，主线程登记时不再为新曲目逐首碰盘（附录 G.1）。
+                File entity = new File(StoreFiles.dir(), id.hex() + ".ogg");
+                codec = OggCodec.detect(entity);
+                durationMs = OggDuration.durationMsOf(entity);
             } catch (IOException e) {
                 error = e;
             } catch (RuntimeException e) {
@@ -258,7 +274,7 @@ public final class HashPipeline {
                 }
             }
             synchronized (RESULT_LOCK) {
-                results.add(new Result(name, id, mtime, error, epoch));
+                results.add(new Result(name, id, mtime, error, epoch, codec, durationMs));
             }
         }
     }

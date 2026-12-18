@@ -16,6 +16,8 @@ import java.util.TreeMap;
 
 import org.junit.Test;
 
+import com.ginka.explainstone.testutil.SourceTree;
+
 /**
  * 分层边界检查：**读源码文本，不反射、不加载类**。
  *
@@ -37,8 +39,8 @@ import org.junit.Test;
  */
 public class ImportRulesTest {
 
-    /** 工作目录是工程根（Gradle 的 test 就这样跑）；找不到源码树就让测试红，而不是静默跳过。 */
-    private static final File SRC = new File("src/main/java");
+    /** 不再假设工作目录是工程根：{@link SourceTree} 从工作目录 / 类路径逐级找。 */
+    private static final File SRC = SourceTree.mainJava();
 
     /** 纯逻辑包：不许碰 Minecraft / lwjgl。 */
     private static final String[] PURE = {
@@ -95,7 +97,7 @@ public class ImportRulesTest {
     public void scanActuallyFoundTheSourceTree() throws IOException {
         List<SourceFile> files = sources();
         assertTrue("没扫到源码树，工作目录是 " + new File(".").getAbsolutePath()
-            + "（期望能看到 " + SRC.getAbsolutePath() + "）", files.size() > 100);
+            + "（定位到的源码目录 " + SRC.getAbsolutePath() + "）", files.size() > 100);
         int inNet = 0;
         for (SourceFile file : files) {
             if (file.packageName.equals("com.ginka.explainstone.net")) {
