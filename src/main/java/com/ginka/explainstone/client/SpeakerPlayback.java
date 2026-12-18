@@ -190,11 +190,11 @@ public final class SpeakerPlayback {
     }
 
     /**
-     * 这一块"现在该播哪一首"：**优先服务端快照**（D.28），没有快照才退回方块实体。
+     * 这一块"现在该播哪一首"：**优先服务端快照**（D.28）；没有快照，或快照已到但名单还没拼出当前曲目时，退回方块实体。
      *
-     * <p>为什么要统一走这里：{@link #tickGroups} 建源用的是快照里的曲目，查询类接口若直接读
-     * 方块实体，两处就会对不上——TE 的 NBT 同步会整份重置 / 晚到（D.21），表现为"引擎明明在响、
-     * 状态行却说正在起播"，而且 {@link #positionMsOf} 拿不到声源。取曲目只留这一个入口。
+     * <p>为什么要统一走这里：{@link #tickGroups} 建源与查询类接口必须用同一个曲目来源，若查询类
+     * 接口直接读方块实体，两处就会对不上——TE 的 NBT 同步会整份重置 / 晚到（D.21），表现为
+     * "引擎明明在响、状态行却说正在起播"，而且 {@link #positionMsOf} 拿不到声源。取曲目只留这一个入口。
      */
     private static String currentTrackOf(BlockPos pos, SpeakerTileEntity tile) {
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
@@ -504,7 +504,8 @@ public final class SpeakerPlayback {
                 skippedStarting++;
                 continue;
             }
-            // 已播位置：**只认快照**（快照 + 本设备时钟累加）。没有快照就从 0 起，等它到达再纠正。
+            // 已播位置：**只认快照**（快照 + 本设备时钟累加）。等不到快照（等待超时兜底）才从 0 起；
+            // 快照晚到不会主动改现有声源，偏差由后续 5 秒对账纠正。
             long elapsedMs = snapshot != null ? snapshot.elapsedMs(now) : 0L;
             long serverDurationMs = snapshot != null ? snapshot.durationMs : 0L;
             PlayMode mode = snapshot != null ? snapshot.mode : speaker.getMode();

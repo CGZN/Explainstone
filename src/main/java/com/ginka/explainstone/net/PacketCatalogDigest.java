@@ -3,6 +3,8 @@ package com.ginka.explainstone.net;
 import java.util.Collections;
 import java.util.List;
 
+import com.ginka.explainstone.logic.TrackNames;
+import com.ginka.explainstone.media.CatalogAssembler;
 import com.ginka.explainstone.media.CatalogBatch;
 import com.ginka.explainstone.media.CatalogFilter;
 import com.ginka.explainstone.media.Capability;
@@ -191,6 +193,13 @@ public class PacketCatalogDigest implements IMessage {
         total = buffer.readInt();
         offset = Math.max(0, buffer.readInt());
         int count = buffer.readInt();
+        if (total > CatalogAssembler.MAX_ENTRIES) {
+            // total 极大（或超过曲库上限）整份作废：退化成 ANNOUNCE 让客户端重新要一次
+            malformed = "total " + total + " 超出上限 " + CatalogAssembler.MAX_ENTRIES;
+            entries = Collections.emptyList();
+            total = ANNOUNCE;
+            return;
+        }
         if (count <= 0) {
             // 两种正常情况都走这里：版本通告（total<0）与**空列表**（total==0）。
             // 只有"声称有条目却一个都没给"才是畸形包，退化成"来要一次"。
@@ -241,7 +250,9 @@ public class PacketCatalogDigest implements IMessage {
                 total = ANNOUNCE;
                 return;
             }
-            if (id == null || name == null || name.isEmpty() || size < 0L || durationMs < 0L) {
+            if (id == null || name == null || name.isEmpty()
+                || name.length() > TrackNames.MAX_LENGTH
+                || size < 0L || durationMs < 0L) {
                 // 任何一条不合法就整批作废：半个列表比没列表更难查（与 CatalogAssembler 同一条原则）
                 malformed = "第 " + i + " 条不合法";
                 entries = Collections.emptyList();

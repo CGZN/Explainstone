@@ -68,7 +68,7 @@ public final class TrackAnalysisCache {
     }
 
     /**
-     * 整表作废（`/es reload`、下载完成、缓存校验失败重下时用）。
+     * 整表作废（`/es reload`、曲目目录变更时用；单首下载完成或判坏删文件走 {@link #invalidate(String)}）。
      *
      * <p>只清失败标记是不够的：同名文件被换掉之后，时长与峰值还留在缓存里，
      * 服务端会继续按旧时长推进曲末。

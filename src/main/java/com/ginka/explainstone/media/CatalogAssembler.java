@@ -23,6 +23,12 @@ import java.util.List;
  */
 public final class CatalogAssembler {
 
+    /**
+     * 一份目录最多几条：4096 条按每条名字最长 128 字符 + id + 数字字段估算不到 2 MiB，
+     * 足以容纳正常曲库，又能在恶意服务端分批灌入时把客户端堆内存封顶（G9-I2）。
+     */
+    public static final int MAX_ENTRIES = 4096;
+
     private int version = -1;
     private int total;
     private final List<TrackEntry> entries = new ArrayList<TrackEntry>();
@@ -53,6 +59,11 @@ public final class CatalogAssembler {
         if (total < 0) {
             return null;
         }
+        if (total > MAX_ENTRIES || offset < 0 || offset > MAX_ENTRIES) {
+            // 超限整份作废：清掉正在拼的旧数据，等调用方从 0 重新要
+            reset();
+            return null;
+        }
         if (offset == 0) {
             // **从 0 开始的一批一定是"一份新列表"**：版本、总数、已有条目全部重置。
             // 不重置总数会出这种事：丢批后重新要来的那份 total 变了，
@@ -68,6 +79,11 @@ public final class CatalogAssembler {
             return null;
         }
         if (batch != null) {
+            if (batch.size() > MAX_ENTRIES - entries.size()) {
+                // 累计条数超限：整份作废，不能让超发批次把列表撑爆
+                reset();
+                return null;
+            }
             entries.addAll(batch);
         }
         // **超发也接受**（{@code batchLargerThanTotalStillCompletes} 钉着这条）：total 是服务端

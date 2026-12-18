@@ -18,7 +18,9 @@ import org.junit.Test;
 
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.testutil.ConfigDirRule;
+import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.TrackEntry;
+import com.ginka.explainstone.media.TrackId;
 
 /**
  * 4.4.10 的哈希队列：**积压时两路并行，但登记必须按投出顺序**。
@@ -93,6 +95,54 @@ public class CatalogHashPumpTest {
 
         assertEquals(Arrays.asList("one.ogg", "two.ogg"), names());
         assertTrue(CatalogStore.hashQueueIdle());
+    }
+
+    /**
+     * G9-S1：哈希完成后、结果登记前源文件被覆盖——结果里的 (length, mtime) 快照与当前文件不一致。
+     * 不能把新文件的属性写进索引，也不能留下旧实体；必须回滚实体并重新入队，第二次哈希登记新内容。
+     */
+    @Test
+    public void sourceChangedAfterHashRollsBackAndRequeues() throws Exception {
+        clean();
+        File source = new File(musicDir(), "changing.ogg");
+        Files.write(source.toPath(), vorbisPage(64, 11));
+        final TrackId oldId = Hasher.sha1Of(source);
+        assertTrue(CatalogStore.rescanNow().ok);
+
+        final List<Runnable> tasks = new ArrayList<Runnable>();
+        HashPipeline.setTaskQueueForTest(new HashPipeline.TaskQueue() {
+            @Override
+            public void execute(Runnable task) {
+                tasks.add(task);
+            }
+        });
+        try {
+            CatalogStore.pumpHashQueue(false);
+            assertEquals("应投出一个哈希任务", 1, tasks.size());
+            tasks.remove(0).run();   // 把旧内容落成 store/<oldId>.ogg
+
+            // 覆盖源文件并显式改 mtime，保证与哈希时快照不同
+            Files.write(source.toPath(), vorbisPage(128, 12));
+            assertTrue(source.setLastModified(source.lastModified() + 5000L));
+
+            CatalogStore.pumpHashQueue(false);
+            assertEquals("源文件变化后不得登记旧结果", 0, CatalogStore.size());
+            assertTrue("旧实体应被回滚删除",
+                !new File(StoreFiles.dir(), oldId.hex() + ".ogg").exists());
+            assertEquals("应重新入队并投出新的哈希任务", 1, tasks.size());
+            assertTrue("重新入队后队列不应空闲", !CatalogStore.hashQueueIdle());
+
+            tasks.remove(0).run();
+            CatalogStore.pumpHashQueue(false);
+            assertEquals(1, CatalogStore.size());
+            TrackEntry entry = CatalogStore.entries().get(0);
+            assertEquals("changing.ogg", entry.name());
+            assertEquals("条目大小必须是快照对应的当前文件", source.length(), entry.sizeBytes());
+            assertEquals("登记的内容 id 必须是新内容的哈希", Hasher.sha1Of(source), entry.id());
+            assertTrue("登记完成后队列应跑空", CatalogStore.hashQueueIdle());
+        } finally {
+            HashPipeline.setTaskQueueForTest(null);
+        }
     }
 
     /**

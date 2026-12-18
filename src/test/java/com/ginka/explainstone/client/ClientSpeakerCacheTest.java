@@ -2,12 +2,15 @@ package com.ginka.explainstone.client;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -68,7 +71,7 @@ public class ClientSpeakerCacheTest {
      * 客户端不能每个版本各发一条 REQUEST_LIST：2 秒内只发一条，到点由 tick 补拉最新版。
      */
     @Test
-    public void rapidVersionChangesDoNotStormRequests() {
+    public void rapidVersionChangesDoNotStormRequests() throws Exception {
         final List<BlockPos> sent = new ArrayList<BlockPos>();
         ClientSpeakerCache.RequestSender previous = ClientSpeakerCache.SENDER;
         ClientSpeakerCache.SENDER = new ClientSpeakerCache.RequestSender() {
@@ -92,6 +95,8 @@ public class ClientSpeakerCacheTest {
             assertEquals("间隔到点：tick 补发一条请求最新版", 2, sent.size());
             assertEquals(pos, sent.get(1));
 
+            // 客户端在此之前已收到快照（名单只接受有快照的坐标）
+            cacheMap().put(pos, snapshot(0, Collections.<String>emptyList()));
             // 服务端按最新版回一份完整名单（1 首）：拼完后不再请求
             ClientSpeakerCache.acceptList(listPacket(pos, 8, 0, 1, "a.ogg"));
             ClientSpeakerCache.requestListIfStale(pos, 8, 9000L);
@@ -100,6 +105,65 @@ public class ClientSpeakerCacheTest {
             ClientSpeakerCache.SENDER = previous;
             ClientSpeakerCache.clear();
         }
+    }
+
+    /** G9-I2：没有先收到状态快照的坐标不能建立名单缓存（防按任意坐标灌 LISTS）。 */
+    @Test
+    public void listWithoutSnapshotIsDropped() throws Exception {
+        ClientSpeakerCache.clear();
+        try {
+            BlockPos pos = new BlockPos(4, 64, 5);
+            ClientSpeakerCache.acceptList(listPacket(pos, 1, 0, 1, "a.ogg"));
+            assertTrue("没有快照时不得建立名单缓存", listsMap().isEmpty());
+        } finally {
+            ClientSpeakerCache.clear();
+        }
+    }
+
+    /** G9-I2：大量坐标的名单请求也受坐标上限约束，孤儿名单可被一次清掉。 */
+    @Test
+    public void listTableIsBoundedAndOrphansArePruned() throws Exception {
+        ClientSpeakerCache.RequestSender previous = ClientSpeakerCache.SENDER;
+        final int[] sent = {0};
+        ClientSpeakerCache.SENDER = new ClientSpeakerCache.RequestSender() {
+            @Override
+            public void sendRequest(BlockPos pos) {
+                sent[0]++;
+            }
+        };
+        try {
+            ClientSpeakerCache.clear();
+            int count = ClientSpeakerCache.MAX_ENTRIES + 64;
+            for (int i = 0; i < count; i++) {
+                ClientSpeakerCache.requestListIfStale(new BlockPos(i, 64, 0), 1, 1000L);
+            }
+            assertTrue("名单缓存不能超过坐标上限：" + listsMap().size(),
+                listsMap().size() <= ClientSpeakerCache.MAX_ENTRIES);
+            assertTrue("每个坐标都应发出过请求", sent[0] > 0);
+
+            ClientSpeakerCache.pruneOrphanLists();
+            assertTrue("没有快照的名单孤儿应被清理", listsMap().isEmpty());
+        } finally {
+            ClientSpeakerCache.SENDER = previous;
+            ClientSpeakerCache.clear();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<BlockPos, Object> listsMap() throws Exception {
+        return mapField("LISTS");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<BlockPos, Object> cacheMap() throws Exception {
+        return mapField("CACHE");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<BlockPos, Object> mapField(String name) throws Exception {
+        Field field = ClientSpeakerCache.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return (Map<BlockPos, Object>) field.get(null);
     }
 
     private static PacketSpeakerList listPacket(BlockPos pos, int version, int offset, int total,

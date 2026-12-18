@@ -43,6 +43,14 @@ public class ChunkPlanTest {
         assertEquals(1, ChunkPlan.chunkLength(3, total, CHUNK));
     }
 
+    /** totalBytes 接近 Long.MAX_VALUE 时先减 1 再除，不能让加法溢出成负数（G9-I1）。 */
+    @Test
+    public void hugeTotalDoesNotOverflowChunkCount() {
+        assertEquals(Integer.MAX_VALUE, ChunkPlan.chunkCount(Long.MAX_VALUE, CHUNK));
+        assertEquals(Integer.MAX_VALUE, ChunkPlan.chunkCount(Long.MAX_VALUE, 1));
+        assertTrue(ChunkPlan.chunkCount(Long.MAX_VALUE, CHUNK) > 0);
+    }
+
     @Test
     public void chunkStartIsIndexTimesSize() {
         assertEquals(0L, ChunkPlan.chunkStart(0, CHUNK));

@@ -33,7 +33,8 @@ public final class ChunkPlan {
         if (chunkBytes <= 0) {
             throw new IllegalArgumentException("chunkBytes 必须 > 0");
         }
-        long count = (totalBytes + chunkBytes - 1L) / chunkBytes;
+        // 先减 1 再除，避免 totalBytes 接近 Long.MAX_VALUE 时 totalBytes + chunkBytes - 1 溢出成负数
+        long count = (totalBytes - 1L) / chunkBytes + 1L;
         return (int) Math.min(count, Integer.MAX_VALUE);
     }
 

@@ -108,6 +108,40 @@ public class CatalogAssemblerTest {
         assertTrue(done.get(1).id().equals(idOf("outro")));
     }
 
+    /** G9-I2：total 极大或超过曲库上限时整份作废，并清掉正在拼的旧数据。 */
+    @Test
+    public void totalAboveLimitIsRejectedAndPartialDataDiscarded() {
+        CatalogAssembler assembler = new CatalogAssembler();
+        assembler.accept(1, 5, 0, entries("a"));
+        assertEquals(1, assembler.received());
+        assertNull("total 极大必须拒收",
+            assembler.accept(1, Integer.MAX_VALUE, 0, entries("b")));
+        assertEquals("超限后旧半份必须清掉", 0, assembler.received());
+        assertNull("超过曲库上限必须拒收",
+            assembler.accept(1, CatalogAssembler.MAX_ENTRIES + 1, 0, entries("c")));
+        assertEquals(0, assembler.received());
+    }
+
+    /** G9-I2：累计条数超过曲库上限同样整份作废，不能只靠单包 512 条上限。 */
+    @Test
+    public void accumulatedEntriesAboveLimitAreDiscarded() {
+        CatalogAssembler assembler = new CatalogAssembler();
+        List<TrackEntry> huge = new ArrayList<TrackEntry>();
+        for (int i = 0; i < CatalogAssembler.MAX_ENTRIES + 1; i++) {
+            huge.add(new TrackEntry(idOf("t" + i), "t" + i + ".ogg", 1L, 0L));
+        }
+        assertNull(assembler.accept(1, CatalogAssembler.MAX_ENTRIES, 0, huge));
+        assertEquals(0, assembler.received());
+    }
+
+    @Test
+    public void limitStillAllowsOversizedBatchWithinCap() {
+        CatalogAssembler assembler = new CatalogAssembler();
+        List<TrackEntry> done = assembler.accept(1, 1, 0, entries("a", "b"));
+        assertNotNull("既有超发契约不能因为上限被破坏", done);
+        assertEquals(2, done.size());
+    }
+
     /** 按名字造一个稳定的 40 位十六进制 id：测试只关心"同名字同 id"，不关心它像不像真 sha1。 */
     static TrackId idOf(String name) {
         StringBuilder builder = new StringBuilder();

@@ -7,6 +7,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 
 import com.ginka.explainstone.block.SpeakerBlock;
+import com.ginka.explainstone.logic.TrackListLimits;
 import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerState;
@@ -48,7 +49,7 @@ public class SpeakerTileEntity extends TileEntity {
     public static final int RANGE_MAX = 48;
     public static final int RANGE_DEFAULT = 32;
     /** 勾选曲目数上限，同时兜住 NBT / 网络包的大小。 */
-    public static final int MAX_TRACKS = 256;
+    public static final int MAX_TRACKS = TrackListLimits.MAX_TRACKS;
     /**
      * 上报时长的合法区间（tick）。
      *

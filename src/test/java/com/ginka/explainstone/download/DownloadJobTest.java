@@ -7,6 +7,9 @@ import static org.junit.Assert.fail;
 
 import org.junit.Test;
 
+import com.ginka.explainstone.logic.TransferLimits;
+import com.ginka.explainstone.net.ChunkPlan;
+
 /**
  * 下载状态机。核心保证只有一条：**没下完不许播**。
  *
@@ -166,6 +169,36 @@ public class DownloadJobTest {
         DownloadJob job = job();
         assertFalse(job.acceptChunk(0, CHUNK));
         assertTrue(job.lastError().contains("不在下载状态"));
+    }
+
+    @Test
+    public void oversizedTotalRejected() {
+        try {
+            new DownloadJob("k", TransferLimits.MAX_TRACK_BYTES + 1L, CHUNK);
+            fail("应当抛 IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("totalBytes"));
+        }
+        try {
+            new DownloadJob("k", Long.MAX_VALUE, CHUNK);
+            fail("Long.MAX_VALUE 也应当被拒");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("totalBytes"));
+        }
+        DownloadJob max = new DownloadJob("max", TransferLimits.MAX_TRACK_BYTES,
+            ChunkPlan.CHUNK_BYTES);
+        assertTrue("恰好等于上限应被接受", max.begin());
+        assertTrue(max.totalChunks() > 0);
+    }
+
+    @Test
+    public void chunkLongerThanChunkSizeFails() {
+        DownloadJob job = job();
+        job.begin();
+        assertFalse(job.acceptChunk(0, CHUNK + 1));
+        assertTrue(job.lastError().contains("长度不符"));
+        assertEquals(0, job.receivedChunks());
+        assertEquals(0L, job.receivedBytes());
     }
 
     @Test

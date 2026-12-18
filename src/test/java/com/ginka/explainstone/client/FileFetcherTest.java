@@ -21,9 +21,12 @@ import java.util.concurrent.ExecutorService;
 import org.junit.After;
 import org.junit.Test;
 
+import com.ginka.explainstone.download.DownloadJob;
+import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.net.ChunkPlan;
+import com.ginka.explainstone.net.PacketFileChunk;
 
 /**
  * {@link FileFetcher} 的取回时序：
@@ -226,6 +229,136 @@ public class FileFetcherTest {
             }
         }
         dir.delete();
+    }
+
+    /**
+     * G9-I1：恶意服务端在首片声明 0 / 超过 32 MiB / Long.MAX_VALUE 的总长，必须在构造
+     * DownloadJob 前拒掉，不得创建任务、.part 或目标文件。
+     */
+    @Test
+    public void illegalTotalFailsBeforeCreatingFiles() throws Exception {
+        File dir = newTempDir();
+        long[] badTotals = {0L, TransferLimits.MAX_TRACK_BYTES + 1L, Long.MAX_VALUE};
+        try {
+            for (long badTotal : badTotals) {
+                String track = "bad-total-" + badTotal + ".ogg";
+                byte[] data = new byte[ChunkPlan.CHUNK_BYTES];
+                TrackId id = idOf(data);
+                FileFetcher.Job job = new FileFetcher.Job(track, id);
+                job.target = new File(dir, "bad-" + badTotal + ".ogg");
+                job.part = new File(dir, "bad-" + badTotal + ".ogg.part");
+                job.requestedIndex = 0;
+                jobsMap().put(track, job);
+
+                FileFetcher.onChunk(new PacketFileChunk(id, badTotal, 0, data));
+
+                assertFalse("非法总长 " + badTotal + " 必须移除任务", jobsMap().containsKey(track));
+                assertFalse("非法总长 " + badTotal + " 不得创建临时文件", job.part.exists());
+                assertFalse("非法总长 " + badTotal + " 不得落地目标", job.target.exists());
+                assertTrue("非法总长 " + badTotal + " 应记一次失败",
+                    staticMap("FAILURES").containsKey(track));
+                forgetTrack(track);
+            }
+            assertEquals("目录里不应留下任何文件", 0, dir.listFiles().length);
+        } finally {
+            ClientThreads.clearForTest();
+            deleteDir(dir);
+        }
+    }
+
+    /** 伪服务端未等客户端请求就主动推送分片：没有在途请求（requestedIndex = -1）必须拒收。 */
+    @Test
+    public void unsolicitedChunkWithoutRequestIsRejected() throws Exception {
+        File dir = newTempDir();
+        String track = "pushed.ogg";
+        byte[] data = new byte[64];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) (i + 1);
+        }
+        TrackId id = idOf(data);
+        FileFetcher.Job job = new FileFetcher.Job(track, id);
+        job.target = new File(dir, "pushed.ogg");
+        job.part = new File(dir, "pushed.ogg.part");
+        try {
+            jobsMap().put(track, job);
+            FileFetcher.onChunk(new PacketFileChunk(id, data.length, 0, data));
+            assertFalse("未请求的分片必须移除任务", jobsMap().containsKey(track));
+            assertFalse("未请求的分片不得写 .part", job.part.exists());
+            assertFalse(job.target.exists());
+            assertTrue("未请求的分片应记一次失败", staticMap("FAILURES").containsKey(track));
+        } finally {
+            forgetTrack(track);
+            ClientThreads.clearForTest();
+            deleteDir(dir);
+        }
+    }
+
+    /** 已开始下载后伪造换了 totalBytes：与首片锁定的总长不一致必须拒收，不能按旧总长写盘。 */
+    @Test
+    public void changedTotalAfterStartIsRejected() throws Exception {
+        File dir = newTempDir();
+        String track = "changed-total.ogg";
+        byte[] data = new byte[64];
+        TrackId id = idOf(data);
+        FileFetcher.Job job = new FileFetcher.Job(track, id);
+        job.target = new File(dir, "changed.ogg");
+        job.part = new File(dir, "changed.ogg.part");
+        job.download = new DownloadJob(track, 64L, ChunkPlan.CHUNK_BYTES);
+        job.download.begin();
+        job.requestedIndex = 0;
+        try {
+            jobsMap().put(track, job);
+            FileFetcher.onChunk(new PacketFileChunk(id, 128L, 0, data));
+            assertFalse("换来路不明的 totalBytes 必须移除任务", jobsMap().containsKey(track));
+            assertFalse("不得写 .part", job.part.exists());
+            assertFalse(job.target.exists());
+        } finally {
+            forgetTrack(track);
+            ClientThreads.clearForTest();
+            deleteDir(dir);
+        }
+    }
+
+    /** 分片索引 / 长度与最近一次请求或预期不符：在写盘前拒收。 */
+    @Test
+    public void wrongIndexOrLengthIsRejectedBeforeWrite() throws Exception {
+        File dir = newTempDir();
+        try {
+            String track = "wrong-index.ogg";
+            byte[] data = new byte[64];
+            TrackId id = idOf(data);
+            FileFetcher.Job wrongIndex = new FileFetcher.Job(track, id);
+            wrongIndex.target = new File(dir, "wrong-index.ogg");
+            wrongIndex.part = new File(dir, "wrong-index.ogg.part");
+            wrongIndex.download = new DownloadJob(track, 64L, ChunkPlan.CHUNK_BYTES);
+            wrongIndex.download.begin();
+            wrongIndex.requestedIndex = 0;
+            jobsMap().put(track, wrongIndex);
+
+            FileFetcher.onChunk(new PacketFileChunk(id, 64L, 1, data));
+            assertFalse("索引与最近请求不符必须移除任务", jobsMap().containsKey(track));
+            assertFalse(wrongIndex.part.exists());
+            forgetTrack(track);
+
+            String track2 = "wrong-length.ogg";
+            FileFetcher.Job wrongLength = new FileFetcher.Job(track2, id);
+            wrongLength.target = new File(dir, "wrong-length.ogg");
+            wrongLength.part = new File(dir, "wrong-length.ogg.part");
+            wrongLength.download = new DownloadJob(track2, 64L, ChunkPlan.CHUNK_BYTES);
+            wrongLength.download.begin();
+            wrongLength.requestedIndex = 0;
+            jobsMap().put(track2, wrongLength);
+
+            byte[] tooLong = new byte[65];
+            FileFetcher.onChunk(new PacketFileChunk(id, 64L, 0, tooLong));
+            assertFalse("单片长度不符必须移除任务", jobsMap().containsKey(track2));
+            assertFalse(wrongLength.part.exists());
+            forgetTrack(track2);
+            assertEquals(0, dir.listFiles().length);
+        } finally {
+            ClientThreads.clearForTest();
+            deleteDir(dir);
+        }
     }
 
     @Test

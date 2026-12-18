@@ -22,7 +22,7 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  *       （不静默丢任务；队列有上界，超出时记一行 WARN 再丢弃最旧的）；</li>
  *   <li>{@link #execute(ExecutorService, Runnable)} 是任务提交口子：默认交给各自线程池，单测可经
  *       {@code setSchedulerForTest} 换成手动队列 / 立即执行，不必靠真实线程与轮询 wait；</li>
- *   <li>{@link #reset()} 在换服 / 回主菜单时清掉排队中的旧世界回调（由 {@code ClientSetup} 的 tick 调用）。</li>
+ *   <li>{@link #reset()} 在换服 / 回主菜单时清掉 {@link #PENDING_MAIN} 里尚未投出的旧世界回调（由 {@code ClientSetup} 的 tick 调用；已交给 {@code Minecraft.addScheduledTask} 的任务清不到，见附录 G.9）。</li>
  * </ul>
  */
 @SideOnly(Side.CLIENT)
@@ -141,7 +141,7 @@ public final class ClientThreads {
         }
     }
 
-    /** 换服 / 回主菜单：清掉排队中的旧世界回调（只清尚未投出的，不碰正在执行的）。 */
+    /** 换服 / 回主菜单：清掉 {@link #PENDING_MAIN} 里尚未投出的旧世界回调（已交给 Minecraft 调度或正在执行的不清）。 */
     public static void reset() {
         synchronized (POST_LOCK) {
             int dropped = PENDING_MAIN.size();

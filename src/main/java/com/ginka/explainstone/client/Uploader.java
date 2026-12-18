@@ -69,7 +69,7 @@ public final class Uploader {
 
     /** 每 tick 发几片（28KB/片）。 */
     private static final int CHUNKS_PER_TICK = 4;
-    /** 等回执的时限（tick）。200 tick = 10 秒：正常情况下服务端下一 tick 就回。 */
+    /** 等回执 / 等后台哈希结果的时限（tick）。200 tick = 10 秒：正常情况下服务端下一 tick 就回，哈希也就几百毫秒。 */
     private static final int TIMEOUT_TICKS = 200;
     /**
      * 等玩家确认的时限（tick）：60 秒。

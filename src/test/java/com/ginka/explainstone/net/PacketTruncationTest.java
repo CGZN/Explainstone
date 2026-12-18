@@ -17,6 +17,8 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 import org.junit.Test;
 
 import com.ginka.explainstone.media.TrackId;
+import com.ginka.explainstone.logic.TrackListLimits;
+import com.ginka.explainstone.logic.TrackNames;
 
 /**
  * 截断 / 畸形 / 垃圾字节必须在解析阶段被判畸形（或安全降级），**不能在 Netty 线程上抛**。
@@ -160,6 +162,86 @@ public class PacketTruncationTest {
             assertNotNull("片长度 " + length + " 越界就该判畸形", parsed.malformed());
             assertTrue(parsed.data().length == 0);
         }
+    }
+
+    /** G9-I2：名单包 total 极大或单名超过 TrackNames 上限时必须在解析阶段判畸形。 */
+    @Test
+    public void speakerListExtremeTotalOrOverlongNameIsMalformed() {
+        ByteBuf hugeTotal = Unpooled.buffer();
+        hugeTotal.writeLong(new BlockPos(1, 64, 2).toLong());
+        hugeTotal.writeInt(1);
+        hugeTotal.writeInt(Integer.MAX_VALUE);
+        hugeTotal.writeInt(0);
+        hugeTotal.writeInt(0);
+        PacketSpeakerList hugeTotalParsed = new PacketSpeakerList();
+        hugeTotalParsed.fromBytes(hugeTotal);
+        assertNotNull("total 极大必须判畸形", hugeTotalParsed.malformed());
+
+        ByteBuf overBound = Unpooled.buffer();
+        overBound.writeLong(new BlockPos(1, 64, 2).toLong());
+        overBound.writeInt(1);
+        overBound.writeInt(TrackListLimits.MAX_TRACKS + 1);
+        overBound.writeInt(0);
+        overBound.writeInt(0);
+        PacketSpeakerList overBoundParsed = new PacketSpeakerList();
+        overBoundParsed.fromBytes(overBound);
+        assertNotNull("total 超过满编上限必须判畸形", overBoundParsed.malformed());
+
+        byte[] bytes = new byte[TrackNames.MAX_UTF8_BYTES];
+        java.util.Arrays.fill(bytes, (byte) 'a');
+        ByteBuf longName = Unpooled.buffer();
+        longName.writeLong(new BlockPos(1, 64, 2).toLong());
+        longName.writeInt(1);
+        longName.writeInt(1);
+        longName.writeInt(0);
+        longName.writeInt(1);
+        longName.writeInt(bytes.length);
+        longName.writeBytes(bytes);
+        PacketSpeakerList longNameParsed = new PacketSpeakerList();
+        longNameParsed.fromBytes(longName);
+        assertNotNull("名字字节超过上限必须判畸形", longNameParsed.malformed());
+        assertTrue(longNameParsed.names().isEmpty());
+    }
+
+    /** G9-I2：目录包 total 极大或单名超长同样整批作废并退化成 ANNOUNCE。 */
+    @Test
+    public void catalogDigestExtremeTotalOrOverlongNameIsMalformed() {
+        ByteBuf hugeTotal = Unpooled.buffer();
+        hugeTotal.writeInt(1);
+        hugeTotal.writeInt(Integer.MAX_VALUE);
+        hugeTotal.writeInt(0);
+        hugeTotal.writeInt(1);
+        ByteBufUtils.writeUTF8String(hugeTotal, ID.hex());
+        ByteBufUtils.writeUTF8String(hugeTotal, "a.ogg");
+        hugeTotal.writeLong(10L);
+        hugeTotal.writeLong(0L);
+        hugeTotal.writeByte(0);
+        PacketCatalogDigest hugeParsed = new PacketCatalogDigest();
+        hugeParsed.fromBytes(hugeTotal);
+        assertNotNull("目录 total 极大必须判畸形", hugeParsed.malformed());
+        assertTrue(hugeParsed.entries().isEmpty());
+        assertTrue("畸形目录包应退化成 ANNOUNCE",
+            hugeParsed.total() == PacketCatalogDigest.ANNOUNCE);
+
+        StringBuilder name = new StringBuilder();
+        for (int i = 0; i < TrackNames.MAX_LENGTH + 1; i++) {
+            name.append('a');
+        }
+        ByteBuf longName = Unpooled.buffer();
+        longName.writeInt(1);
+        longName.writeInt(1);
+        longName.writeInt(0);
+        longName.writeInt(1);
+        ByteBufUtils.writeUTF8String(longName, ID.hex());
+        ByteBufUtils.writeUTF8String(longName, name.toString());
+        longName.writeLong(10L);
+        longName.writeLong(0L);
+        longName.writeByte(0);
+        PacketCatalogDigest longParsed = new PacketCatalogDigest();
+        longParsed.fromBytes(longName);
+        assertNotNull("目录名字超长必须判畸形", longParsed.malformed());
+        assertTrue(longParsed.entries().isEmpty());
+        assertTrue(longParsed.total() == PacketCatalogDigest.ANNOUNCE);
     }
 
     // ------------------------------------------------------------------ 属性型：全部注册包

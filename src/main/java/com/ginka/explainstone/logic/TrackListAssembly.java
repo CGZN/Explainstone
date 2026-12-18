@@ -1,5 +1,6 @@
 package com.ginka.explainstone.logic;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -57,14 +58,34 @@ public final class TrackListAssembly {
      */
     public static Result accept(int total, int offset, List<String> batch, List<String> already) {
         List<String> base = already == null ? Collections.<String>emptyList() : already;
-        if (batch == null || total < 0 || offset < 0 || offset != base.size()
-            || offset + batch.size() > total) {
+        // total / 累计条数 / 名字长度 / 累计字节都必须有硬上限：线上来的 total 可能是 Integer.MAX_VALUE
+        if (batch == null || total < 0 || total > TrackListLimits.MAX_TRACKS
+            || offset < 0 || offset > total || offset != base.size()
+            || base.size() > TrackListLimits.MAX_TRACKS
+            || batch.size() > total - offset) {
             return new Result(false, false, base);
+        }
+        int nameBytes = 0;
+        for (String existing : base) {
+            if (existing == null || existing.length() > TrackNames.MAX_LENGTH
+                || TrackNames.sanitize(existing) == null) {
+                return new Result(false, false, base);
+            }
+            nameBytes += utf8Length(existing);
+            if (nameBytes > TrackListLimits.MAX_LIST_BYTES) {
+                return new Result(false, false, base);
+            }
         }
         for (String name : batch) {
             // 服务端上传路径与读盘路径都校验过，但线上来的东西不能当可信：
             // 一个带分隔符/控制字符的名字进了界面，轻则显示错乱，重则被拼进路径
-            if (TrackNames.sanitize(name) == null) {
+            if (name == null || name.length() > TrackNames.MAX_LENGTH
+                || TrackNames.sanitize(name) == null
+                || utf8Length(name) > TrackNames.MAX_UTF8_BYTES) {
+                return new Result(false, false, base);
+            }
+            nameBytes += utf8Length(name);
+            if (nameBytes > TrackListLimits.MAX_LIST_BYTES) {
                 return new Result(false, false, base);
             }
         }
@@ -72,5 +93,9 @@ public final class TrackListAssembly {
         merged.addAll(base);
         merged.addAll(batch);
         return new Result(true, merged.size() >= total, merged);
+    }
+
+    private static int utf8Length(String name) {
+        return name.getBytes(StandardCharsets.UTF_8).length;
     }
 }

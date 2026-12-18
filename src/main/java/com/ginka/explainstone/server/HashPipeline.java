@@ -50,7 +50,15 @@ public final class HashPipeline {
     public static final class Result {
         public final String name;
         public final TrackId id;
+        /** 哈希时读到的源文件快照（长度 + mtime）；登记前必须与当前源文件逐项相同。 */
+        public final long lengthBytes;
         public final long mtimeMs;
+        /**
+         * 读取期间或落成后源文件快照已变化（含被覆盖 / 截断 / 删除）。
+         *
+         * <p>这种结果**不得写 MTIME、不得登记**：实体可能来自旧内容，主线程要按孤儿实体回滚并把名字重新入队。
+         */
+        public final boolean sourceChanged;
         public final IOException error;
         /** 实体页头认出的编码 / 解析出的时长（后台已从落好的 `store/<id>.ogg` 读完，主线程不再碰盘）。 */
         public final Codec codec;
@@ -58,11 +66,13 @@ public final class HashPipeline {
         /** 投出时的代次；只有与当前代次相同才认。 */
         final int epoch;
 
-        Result(String name, TrackId id, long mtimeMs, IOException error, int epoch,
-               Codec codec, long durationMs) {
+        Result(String name, TrackId id, long lengthBytes, long mtimeMs, boolean sourceChanged,
+               IOException error, int epoch, Codec codec, long durationMs) {
             this.name = name;
             this.id = id;
+            this.lengthBytes = lengthBytes;
             this.mtimeMs = mtimeMs;
+            this.sourceChanged = sourceChanged;
             this.error = error;
             this.epoch = epoch;
             this.codec = codec;
@@ -277,41 +287,64 @@ public final class HashPipeline {
         @Override
         public void run() {
             TrackId id = null;
+            long length = 0L;
             long mtime = 0L;
+            boolean changed = false;
             IOException error = null;
             File tmp = null;
             Codec codec = Codec.UNKNOWN;
             long durationMs = 0L;
             try {
+                // 读前拍快照：长度与 mtime 一起作为"读到的是哪一份"的凭据，随结果带回主线程复核
+                length = source.length();
                 mtime = source.lastModified();
                 // **一遍读完**：同时算 sha1 与写副本（原来"算哈希读一遍、复制再读一遍"）
                 tmp = StoreFiles.incoming();
                 id = Hasher.sha1OfWhileCopying(source, tmp);
-                // 目标名要等哈希算完才知道：临时副本在这里落成 store/<id>.ogg（已有同内容就丢掉）
-                StoreFiles.settle(id, tmp);
-                tmp = null;   // 已经落成正式文件（或被判重合丢掉），finally 别再动它
-                // 编码与时长也从落好的实体读（8 KB 头 + 最多 256 KB 尾）：后台线程本来就在做文件 IO，
-                // 顺带读掉，主线程登记时不再为新曲目逐首碰盘（附录 G.1）。
-                // **解析单独 try/catch**（G.8 A2）：哈希与实体已经成功，解析抛异常只回落 UNKNOWN / 0，
-                // 不能把整条结果判死（否则实体已落盘却永远不登记，MTIME 又把重试也堵死）。
-                File entity = new File(StoreFiles.dir(), id.hex() + ".ogg");
-                try {
-                    EntityProbe probe = entityProbe;
-                    codec = probe.codecOf(entity);
-                    durationMs = probe.durationMsOf(entity);
-                } catch (Throwable t) {
-                    Log.warn("hash entity probe failed id=" + id.shortHex(), t);
-                    codec = Codec.UNKNOWN;
-                    durationMs = 0L;
+                // 读后立刻再拍一次：覆盖中 / 尚未拷完的源文件会被这里拦下，绝不落成实体
+                if (source.length() != length || source.lastModified() != mtime) {
+                    changed = true;
+                    id = null;
+                } else {
+                    // 目标名要等哈希算完才知道：临时副本在这里落成 store/<id>.ogg（已有同内容就丢掉）
+                    StoreFiles.settle(id, tmp);
+                    tmp = null;   // 已经落成正式文件（或被判重合丢掉），finally 别再动它
+                    // 编码与时长也从落好的实体读（8 KB 头 + 最多 256 KB 尾）：后台线程本来就在做文件 IO，
+                    // 顺带读掉，主线程登记时不再为新曲目逐首碰盘（附录 G.1）。
+                    // **解析单独 try/catch**（G.8 A2）：哈希与实体已经成功，解析抛异常只回落 UNKNOWN / 0，
+                    // 不能把整条结果判死（否则实体已落盘却永远不登记，MTIME 又把重试也堵死）。
+                    File entity = new File(StoreFiles.dir(), id.hex() + ".ogg");
+                    try {
+                        EntityProbe probe = entityProbe;
+                        codec = probe.codecOf(entity);
+                        durationMs = probe.durationMsOf(entity);
+                    } catch (Throwable t) {
+                        Log.warn("hash entity probe failed id=" + id.shortHex(), t);
+                        codec = Codec.UNKNOWN;
+                        durationMs = 0L;
+                    }
+                    // 落成并探测实体后最终复核：此刻源文件又被换掉也要交回主线程回滚实体并重新入队
+                    if (source.length() != length || source.lastModified() != mtime) {
+                        changed = true;
+                    }
                 }
             } catch (IOException e) {
                 error = e;
+                if (source.length() != length || source.lastModified() != mtime) {
+                    changed = true;
+                }
             } catch (RuntimeException e) {
                 // 内存不够、路径非法这类：当成一次失败，队列必须能继续往下走
                 error = new IOException(e.toString(), e);
+                if (source.length() != length || source.lastModified() != mtime) {
+                    changed = true;
+                }
             } catch (Throwable e) {
                 // Error（OOM 之类）也兜住：漏一条结果，它的名字就永远堵在 submitted 里
                 error = new IOException(e.toString());
+                if (source.length() != length || source.lastModified() != mtime) {
+                    changed = true;
+                }
             } finally {
                 // 中途失败（读到一半 IO 错、内存不够）会留下一份几十兆的临时副本：
                 // 它不以 `.ogg` 结尾，扫描与"放错目录"警告都看不见，只能在这里清
@@ -320,7 +353,8 @@ public final class HashPipeline {
                 }
             }
             synchronized (RESULT_LOCK) {
-                results.add(new Result(name, id, mtime, error, epoch, codec, durationMs));
+                results.add(new Result(name, id, length, mtime, changed, error, epoch,
+                    codec, durationMs));
             }
         }
     }

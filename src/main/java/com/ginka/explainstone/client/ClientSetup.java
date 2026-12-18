@@ -187,7 +187,7 @@ public final class ClientSetup {
                     CommandExplainstone.reset();
                     // 拒收回包的目标关联也不跨世界保留
                     RejectGate.reset();
-                    // 上个世界排回主线程的回调不再作数：清掉排队任务，别把它投进下一个世界
+                    // 清掉 PENDING_MAIN 里尚未投出的旧会话回调；已交给 Minecraft.addScheduledTask 的任务不在此列（见附录 G.9）
                     ClientThreads.reset();
                     // 换服/回主菜单时把上一个服的身份清掉，否则单人里的 OP 会带进别人的服
                     if (helloSent || ClientSession.isKnown()) {

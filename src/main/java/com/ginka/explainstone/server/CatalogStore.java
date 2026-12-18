@@ -1521,7 +1521,7 @@ public final class CatalogStore {
      *
      * <p>在类锁内取一份"哪些 id 还被引用"的快照与代次，重 IO（列目录、判孤儿、挪进 `rejected/`）
      * 交给后台 `explainstone-sweep`；索引不可信时不做实体判定。同一时间最多一个在途，重复触发
-     * 直接忽略。{@link #reset()} 推进代次后旧世界的在途任务自行放弃。
+     * 直接忽略。{@link #reset()} 推进代次，后台任务在开始前核一次代次；已在遍历中的 sweep 不会被中断（见附录 G.9）。
      */
     public static void sweepOrphansAsync(final String trigger) {
         final boolean judge;
@@ -1720,6 +1720,16 @@ public final class CatalogStore {
 
     /** 登记一条算好的结果（主线程，且已经轮到它）。 */
     private static void applyHashed(HashPipeline.Result done) {
+        if (done.sourceChanged) {
+            // 读取期间 / 落成后源文件就变了：结果可能是旧内容或半截内容，不能登记
+            discardUnregisteredEntity(done.id);
+            IndexLedger.MTIME.remove(done.name);
+            HASH.enqueue(done.name);
+            Log.warn("hash source changed name=" + done.name
+                + " id=" + (done.id == null ? "-" : done.id.shortHex())
+                + " bytes=" + done.lengthBytes + " mtime=" + done.mtimeMs);
+            return;
+        }
         if (done.error != null) {
             // 还没算出 id 的失败才记时间防重复重试；已经算出内容 id（实体可能已落盘）的失败不记，
             // 否则之后扫描会因 "大小与 mtime 没变" 永远跳过这首，条目永远登记不上（G.8 A2）
@@ -1734,7 +1744,19 @@ public final class CatalogStore {
             IndexLedger.MTIME.remove(done.name);
             return;
         }
-        register(done.name, new File(musicDir(), done.name), done.id, done.codec, done.durationMs);
+        register(done.name, new File(musicDir(), done.name), done.id,
+            done.lengthBytes, done.mtimeMs, done.codec, done.durationMs);
+    }
+
+    /** 源文件快照已变化时回滚刚落成的实体：只有目录里没人引用它才删，免得删掉已在播放的内容。 */
+    private static void discardUnregisteredEntity(TrackId id) {
+        if (id == null || IndexLedger.CATALOG.entry(id) != null) {
+            return;
+        }
+        File entity = new File(audioDir(), id.hex() + ".ogg");
+        if (entity.isFile() && !entity.delete()) {
+            Log.warn("orphan entity kept (locked): " + entity.getName());
+        }
     }
 
     /**
@@ -1746,20 +1768,22 @@ public final class CatalogStore {
 
     // ── ⑥ 登记与认领 ─────────────────────────────────────────────────────────
 
-    private static void register(String name, File source, TrackId id, Codec codec, long durationMs) {
-        if (!source.isFile()) {
-            // 排队时在、轮到它时没了（管理员刚删掉）：不登记——否则会写进一条 size=0、
-            // codec=UNKNOWN 的坏条目，客户端每次点它都白等一次超时。留给下一轮扫描按目录实际情况处理
-            IndexLedger.MTIME.remove(name);
+    private static void register(String name, File source, TrackId id, long lengthBytes,
+                                 long mtimeMs, Codec codec, long durationMs) {
+        if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs)) {
             return;
         }
         if (!copyIntoStore(name, source, id)) {
             return;
         }
+        // 复制期间源文件也可能再次被替换：落库前用同一份快照复核，不一致就回滚实体并重新入队
+        if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs)) {
+            return;
+        }
         // **同一份内容换个名字出现：扫描不替玩家改名**（实测踩到过：把一首歌拷成副本，
         // 目录里原本那首会被"改名"成副本名，引用旧名字的方块全变"缺失"）。
         // 改名只由上传触发（那是玩家的显式声明）；扫描只负责"发现新文件"。
-        if (sameContentOtherName(name, source, id)) {
+        if (sameContentOtherName(name, id, mtimeMs)) {
             return;
         }
         evictSameName(name, id);
@@ -1767,16 +1791,16 @@ public final class CatalogStore {
         // 时长仍从同一份文件的 Ogg 页头/granule 算出来，不依赖客户端上报。
         SERVER_DURATIONS.put(id, Long.valueOf(durationMs));
         long parsedDuration = durationMs;
-        TrackEntry entry = new TrackEntry(id, name, source.length(),
+        TrackEntry entry = new TrackEntry(id, name, lengthBytes,
             parsedDuration > 0L ? parsedDuration : durationOf(id), codec);
         TrackCatalog.AddResult result = IndexLedger.CATALOG.add(entry);
         switch (result) {
             case ADDED:
             case RENAMED:
-                settleAdded(entry, name, source, id);
+                settleAdded(entry, name, id, mtimeMs);
                 break;
             case ALREADY_PRESENT:
-                settleAlreadyPresent(name, source, id);
+                settleAlreadyPresent(name, id, mtimeMs);
                 // 旧索引里可能留着客户端写坏的时长（例如 30 分钟上限）：重扫到这份文件时
                 // 用页头算出的权威值改正（涨版本号与落盘由 correctDuration 处理）
                 correctDuration(id, name, parsedDuration, false);
@@ -1917,18 +1941,41 @@ public final class CatalogStore {
     }
 
     /**
+     * 源文件当前是否仍是后台哈希时读到的那一份（长度与 mtime 都相同）。
+     *
+     * <p>不一致时不能把"现在这个文件的属性"写进条目与 {@code IndexLedger.MTIME}：实体是旧 / 半截内容，
+     * 索引却记着新文件的长度与时间戳，下一轮扫描会永久判"未变"而不再重哈希（G9-S1）。
+     * 这里统一回滚未登记实体、清掉旧 MTIME 并把名字重新排入哈希队列。
+     */
+    private static boolean sourceMatchesSnapshot(String name, File source, TrackId id,
+                                                 long lengthBytes, long mtimeMs) {
+        if (source.isFile() && source.length() == lengthBytes
+            && source.lastModified() == mtimeMs) {
+            return true;
+        }
+        discardUnregisteredEntity(id);
+        IndexLedger.MTIME.remove(name);
+        HASH.enqueue(name);
+        Log.warn("hash source changed before register name=" + name
+            + " id=" + id.shortHex()
+            + " snapshot=" + lengthBytes + "/" + mtimeMs
+            + " current=" + source.length() + "/" + source.lastModified());
+        return false;
+    }
+
+    /**
      * 同一份内容已经以**别的名字**登记过：{@code true} = 已处理，调用方直接返回。
      *
      * <p>只补一条"名字 → id"的反查与 mtime，**不改目录里的名字**（理由见调用点的注释）。
      * 这样引用新名字的方块也能解析到同一个 id；列表里显示的仍是第一次登记的那个名字。
      */
-    private static boolean sameContentOtherName(String name, File source, TrackId id) {
+    private static boolean sameContentOtherName(String name, TrackId id, long mtimeMs) {
         TrackEntry sameContent = IndexLedger.CATALOG.entry(id);
         if (sameContent == null || sameContent.name().equals(name)) {
             return false;
         }
         IndexLedger.IDS.put(name, id);
-        IndexLedger.MTIME.put(name, Long.valueOf(source.lastModified()));
+        IndexLedger.MTIME.put(name, Long.valueOf(mtimeMs));
         Log.debug("catalog dup name=" + name + " id=" + id.shortHex()
             + " already known as " + sameContent.name() + " (ignored)");
         return true;
@@ -1970,13 +2017,13 @@ public final class CatalogStore {
     }
 
     /** `ADDED` / `RENAMED`：新条目真的进列表了，补反查、涨版本、标脏、记首次见到、落盘。 */
-    private static void settleAdded(TrackEntry entry, String name, File source, TrackId id) {
+    private static void settleAdded(TrackEntry entry, String name, TrackId id, long mtimeMs) {
         IndexLedger.IDS.put(name, id);
         forgetDeleted(id, name, "server", false);
         IndexLedger.bump();
         dirty = true;
         IndexLedger.mark(id);
-        IndexLedger.MTIME.put(name, Long.valueOf(source.lastModified()));
+        IndexLedger.MTIME.put(name, Long.valueOf(mtimeMs));
         rememberFirstSeen(id);
         saveIndexDeferred();
         Log.info("catalog add name=" + name
@@ -1991,13 +2038,12 @@ public final class CatalogStore {
      * 都会把这首重算一遍 sha1。mtime 也是 `put` 行的一部分，所以不标脏的话这一轮什么都没有
      * 提交，重启又重算一次。
      */
-    private static void settleAlreadyPresent(String name, File source, TrackId id) {
+    private static void settleAlreadyPresent(String name, TrackId id, long mtimeMs) {
         IndexLedger.IDS.put(name, id);
         forgetDeleted(id, name, "server", false);
         Long knownMtime = IndexLedger.MTIME.get(name);
-        long currentMtime = source.lastModified();
-        if (knownMtime == null || knownMtime.longValue() != currentMtime) {
-            IndexLedger.MTIME.put(name, Long.valueOf(currentMtime));
+        if (knownMtime == null || knownMtime.longValue() != mtimeMs) {
+            IndexLedger.MTIME.put(name, Long.valueOf(mtimeMs));
             IndexLedger.mark(id);
             saveIndexDeferred();
         }
@@ -2525,7 +2571,8 @@ public final class CatalogStore {
             job.tally.failed++;
             return;
         }
-        if (sameContentOtherName(name, source, id)) {
+        long sourceMtimeMs = source.lastModified();
+        if (sameContentOtherName(name, id, sourceMtimeMs)) {
             // 复制期间同一内容已被别的名字登记（极小竞态）：缓存留着，别删
             job.tally.failed++;
             return;
@@ -2538,10 +2585,10 @@ public final class CatalogStore {
         switch (result) {
             case ADDED:
             case RENAMED:
-                settleAdded(entry, name, source, id);
+                settleAdded(entry, name, id, sourceMtimeMs);
                 break;
             case ALREADY_PRESENT:
-                settleAlreadyPresent(name, source, id);
+                settleAlreadyPresent(name, id, sourceMtimeMs);
                 correctDuration(id, name, item.durationMs, false);
                 break;
             case NAME_TAKEN:

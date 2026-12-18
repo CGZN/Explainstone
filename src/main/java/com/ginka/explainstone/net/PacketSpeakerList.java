@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import com.ginka.explainstone.logic.TrackListLimits;
+import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.media.CatalogBatch;
 import com.ginka.explainstone.server.ChunkBudget;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
@@ -39,13 +41,13 @@ public class PacketSpeakerList implements IMessage {
 
     /** 单包载荷预算（字节），与目录列表同一条口径（按带宽定，不是帧上限）。 */
     private static final int MAX_PAYLOAD = 24 * 1024;
-    /** 单包条数硬上限，防构造超长包。 */
-    private static final int MAX_NAMES_PER_PACKET = 512;
+    /** 单包条数硬上限，与方块实体满编上限同源，防构造超长包。 */
+    private static final int MAX_NAMES_PER_PACKET = TrackListLimits.MAX_TRACKS;
     /**
-     * 单个名字的字节上限。名字本身在 {@code TrackNames} 里限制 128 字符，
-     * UTF-8 最坏 3 字节/字符（BMP）→ 384 字节；这里留到 4 KB，正常客户端永远到不了。
+     * 单个名字的字节上限：{@code TrackNames.MAX_LENGTH} 个 BMP 字符按 UTF-8 最坏 3 字节/字符
+     * 折算（{@link TrackNames#MAX_UTF8_BYTES}），不再放大到 4 KB。
      */
-    private static final int MAX_NAME_BYTES = 4 * 1024;
+    private static final int MAX_NAME_BYTES = TrackNames.MAX_UTF8_BYTES;
 
     private BlockPos pos;
     private int version;
@@ -157,8 +159,8 @@ public class PacketSpeakerList implements IMessage {
         total = buffer.readInt();
         offset = Math.max(0, buffer.readInt());
         int count = buffer.readInt();
-        if (total < 0 || count < 0 || count > MAX_NAMES_PER_PACKET
-            || offset > total || count > total - offset) {
+        if (total < 0 || total > TrackListLimits.MAX_TRACKS || count < 0
+            || count > MAX_NAMES_PER_PACKET || offset > total || count > total - offset) {
             malformed = "条数越界（total=" + total + " offset=" + offset + " count=" + count + "）";
             names = Collections.emptyList();
             return;
@@ -178,7 +180,13 @@ public class PacketSpeakerList implements IMessage {
             }
             byte[] bytes = new byte[length];
             buffer.readBytes(bytes);
-            read.add(new String(bytes, StandardCharsets.UTF_8));
+            String name = new String(bytes, StandardCharsets.UTF_8);
+            if (name.length() > TrackNames.MAX_LENGTH) {
+                malformed = "第 " + i + " 条名字过长（" + name.length() + " 字符）";
+                names = Collections.emptyList();
+                return;
+            }
+            read.add(name);
         }
         names = read;
     }

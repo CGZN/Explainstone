@@ -30,6 +30,13 @@ public final class TrackNames {
     /** 文件名长度上限，同时兜住 NBT 与网络包。 */
     public static final int MAX_LENGTH = 128;
 
+    /**
+     * 名字按 UTF-8 最坏情况的字节上限（128 个 BMP 字符 × 3 字节/字符）。
+     *
+     * <p>网络包的长度前缀按它封顶，避免先用超长字节串分配内存再被名字校验丢掉。
+     */
+    public static final int MAX_UTF8_BYTES = MAX_LENGTH * 3;
+
     private static final String FORBIDDEN = "/\\:*?\"<>|";
     private static final String OGG = ".ogg";
 

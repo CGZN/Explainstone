@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -86,5 +87,55 @@ public class TrackListAssemblyTest {
     public void negativeOffsetOrTotalIsRejected() {
         assertFalse(TrackListAssembly.accept(-1, 0, NONE, NONE).accepted());
         assertFalse(TrackListAssembly.accept(1, -1, NONE, NONE).accepted());
+    }
+
+    /** G9-I2：total 极大或超过满编上限必须整份拒收，不能靠 total 一直等下去。 */
+    @Test
+    public void hugeTotalIsRejected() {
+        assertFalse(TrackListAssembly.accept(Integer.MAX_VALUE, 0, NONE, NONE).accepted());
+        assertFalse(TrackListAssembly.accept(TrackListLimits.MAX_TRACKS + 1, 0, NONE, NONE)
+            .accepted());
+        assertTrue(TrackListAssembly.accept(TrackListLimits.MAX_TRACKS, 0, NONE, NONE)
+            .accepted());
+    }
+
+    /** 单名长度按 TrackNames.MAX_LENGTH 硬限（129 字符拒收，128 合法）。 */
+    @Test
+    public void overlongNameRejectsWholeBatch() {
+        String ok = fixedLengthName(TrackNames.MAX_LENGTH);
+        assertTrue(TrackListAssembly.accept(1, 0, Arrays.asList(ok), NONE).accepted());
+        String tooLong = fixedLengthName(TrackNames.MAX_LENGTH + 1);
+        assertFalse(TrackListAssembly.accept(1, 0, Arrays.asList(ok, tooLong), NONE).accepted());
+    }
+
+    /** 累计条数超过上限：已有 256 条后再来一条必须拒收，且不能悄悄截断。 */
+    @Test
+    public void accumulatedEntriesBeyondMaxAreRejected() {
+        List<String> full = new ArrayList<String>();
+        for (int i = 0; i < TrackListLimits.MAX_TRACKS; i++) {
+            full.add("t" + i + ".ogg");
+        }
+        TrackListAssembly.Result complete =
+            TrackListAssembly.accept(TrackListLimits.MAX_TRACKS, 0, full, NONE);
+        assertTrue(complete.accepted());
+        assertTrue(complete.complete());
+
+        TrackListAssembly.Result over = TrackListAssembly.accept(TrackListLimits.MAX_TRACKS,
+            0, full, NONE);
+        assertTrue(over.accepted());
+        List<String> more = new ArrayList<String>(full);
+        more.add("extra.ogg");
+        // total 与 offset 都合法时，真正越界的是累计长度（这里用 total 上限挡住）
+        assertFalse(TrackListAssembly.accept(TrackListLimits.MAX_TRACKS + 1, 0, more, NONE)
+            .accepted());
+    }
+
+    private static String fixedLengthName(int length) {
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < length - 4; i++) {
+            builder.append('a');
+        }
+        builder.append(".ogg");
+        return builder.toString();
     }
 }

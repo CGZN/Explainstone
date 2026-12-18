@@ -20,6 +20,7 @@ import com.ginka.explainstone.client.TrackAnalysisCache;
 import com.ginka.explainstone.client.SpeakerPlayback;
 import com.ginka.explainstone.download.DownloadJob;
 import com.ginka.explainstone.logic.RetryBackoff;
+import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.net.ChunkPlan;
@@ -95,6 +96,8 @@ public final class FileFetcher {
         volatile boolean released;
         long lastChunkTick;
         int requests;
+        /** 最近一次发出的分片请求索引；-1 = 还没有在途请求（收到的分片必须与它一致）。 */
+        int requestedIndex = -1;
         /** 挂起中：在等重试，不要按超时再判一次（决策 AP）。 */
         boolean waiting;
         /** 挂起后允许重发请求的 tick。 */
@@ -298,9 +301,47 @@ public final class FileFetcher {
      * <p>顺序校验交给 {@link DownloadJob}：它本来就为"串行分片"写的，索引错位/长度不符都会判失败。
      */
     public static void onChunk(PacketFileChunk message) {
+        if (message == null) {
+            return;
+        }
         Job job = jobFor(message.trackId());
         if (job == null || job.finalizing) {
             // 已经收齐、正在后台写最后一片 / 校验改名：迟到的重复片直接忽略，不打断收尾
+            return;
+        }
+        if (job.waiting) {
+            // 挂起中已经没有在途请求：迟到的旧片不采信，等冷却到点重发请求后再按请求收
+            return;
+        }
+        long totalBytes = message.totalBytes();
+        if (totalBytes < 0L) {
+            job.lastChunkTick = tick;
+            // 有回音就说明对面活着：挂起标记与连续超时计数一起清掉
+            job.waiting = false;
+            job.retryAt = 0L;
+            job.timeouts = 0;
+            ABSENT_UNTIL.put(job.track, tick + ABSENT_RETRY_TICKS);
+            // 只进日志（见附录 F 的「聊天栏 vs 日志」）：这是后台自动发起的请求，玩家没在等这一条，
+            // 而它每次走近大方块都会重来一遍。fail() 已经把曲目名与原因写进日志。
+            fail(job.track, "服务端也没有这首（" + job.track + "）", false);
+            return;
+        }
+        // 不可信服务端可能声明超大 / 空文件：必须在构造 DownloadJob 前硬限，且分片总长从第一片起就锁定
+        if (totalBytes <= 0L || totalBytes > TransferLimits.MAX_TRACK_BYTES) {
+            fail(job.track, "服务端声明的文件大小非法：" + totalBytes);
+            return;
+        }
+        if (job.download != null && job.download.totalBytes() != totalBytes) {
+            fail(job.track, "分片总长与已开始下载不一致：期望 "
+                + job.download.totalBytes() + "，收到 " + totalBytes);
+            return;
+        }
+        int index = message.index();
+        int expectedIndex = job.download == null ? 0 : job.download.expectedChunkIndex();
+        if (job.requestedIndex < 0 || index != job.requestedIndex || index != expectedIndex) {
+            fail(job.track, "分片与最近一次请求不符：期望 "
+                + (job.requestedIndex < 0 ? expectedIndex : job.requestedIndex)
+                + "，收到 " + index);
             return;
         }
         job.lastChunkTick = tick;
@@ -308,15 +349,8 @@ public final class FileFetcher {
         job.waiting = false;
         job.retryAt = 0L;
         job.timeouts = 0;
-        if (message.totalBytes() < 0L) {
-            ABSENT_UNTIL.put(job.track, tick + ABSENT_RETRY_TICKS);
-            // 只进日志（见附录 F 的「聊天栏 vs 日志」）：这是后台自动发起的请求，玩家没在等这一条，
-            // 而它每次走近大方块都会重来一遍。fail() 已经把曲目名与原因写进日志。
-            fail(job.track, "服务端也没有这首（" + job.track + "）", false);
-            return;
-        }
         if (job.download == null) {
-            job.download = new DownloadJob(job.track, message.totalBytes(), ChunkPlan.CHUNK_BYTES);
+            job.download = new DownloadJob(job.track, totalBytes, ChunkPlan.CHUNK_BYTES);
             job.download.begin();
             // 只做路径运算（不打开文件、不建目录）：真正的打开 / 写入 / 收尾交给后台 IO 线程
             File target = TrackLibrary.cachedFileOf(job.id);
@@ -328,7 +362,6 @@ public final class FileFetcher {
             job.target = target;
             job.part = new File(target.getParentFile(), job.id.hex() + ".ogg.part");
         }
-        int index = message.index();
         int length = message.data().length;
         if (!job.download.acceptChunk(index, length)) {
             fail(job.track, job.download.lastError());
@@ -391,6 +424,7 @@ public final class FileFetcher {
         job.waiting = false;
         job.retryAt = 0L;
         job.requests++;
+        job.requestedIndex = index;
         job.lastChunkTick = tick;
         ModNetwork.sendToServer(new PacketFileRequest(job.id, index));
     }

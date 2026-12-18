@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import com.ginka.explainstone.logic.TrackListAssembly;
+import com.ginka.explainstone.logic.TrackListLimits;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
 import com.ginka.explainstone.net.PacketSpeakerList;
@@ -210,6 +211,8 @@ public final class ClientSpeakerCache {
         /** 服务端快照里最新看到的版本（想拉到这一版；0 = 还没有人说要）。 */
         int wantedVersion;
         long requestedAtMs;
+        /** 最近一次收到状态快照 / 名单批次或发起请求的墙上时间，仅用于超限时淘汰最旧条目。 */
+        long lastTouchedMs;
 
         boolean complete() {
             return total >= 0 && names.size() >= total;
@@ -242,7 +245,7 @@ public final class ClientSpeakerCache {
     };
 
     /** 上限：一个存档玩久了会路过大几百个方块，不封顶就是慢性泄漏（每条几百字节，但只增不减）。 */
-    private static final int MAX_ENTRIES = 512;
+    static final int MAX_ENTRIES = 512;
     /** 包年龄补偿的上限（tick）：1 秒。超过就当"两端时钟不同步"，不采信。 */
     private static final long MAX_PACKET_AGE_TICKS = 20L;
     /**
@@ -291,10 +294,18 @@ public final class ClientSpeakerCache {
      * 就把这份作废、清空重来，并立刻重拉一次——否则会一直停在"半个名单"。
      */
     public static void acceptList(PacketSpeakerList message) {
-        if (message == null || message.pos() == null) {
+        if (message == null || message.pos() == null || message.malformed() != null) {
             return;
         }
         BlockPos key = message.pos().toImmutable();
+        if (!CACHE.containsKey(key)) {
+            // 必须先有状态快照才能为这个坐标建名单：否则恶意服务端可按任意坐标灌入 LISTS（G9-I2）
+            return;
+        }
+        int total = message.total();
+        if (total < 0 || total > TrackListLimits.MAX_TRACKS) {
+            return;
+        }
         TrackList list = LISTS.get(key);
         if (list == null || list.version != message.version()) {
             // 换版本时把上一份"能用的名单"带过来：新版本正在分批到达，这期间对外仍是旧名字。
@@ -302,17 +313,20 @@ public final class ClientSpeakerCache {
             List<String> previous = list == null ? Collections.<String>emptyList() : list.usable();
             list = new TrackList();
             list.version = message.version();
-            list.total = message.total();
+            list.total = total;
             list.lastComplete = previous;
+            list.lastTouchedMs = System.currentTimeMillis();
             LISTS.put(key, list);
+            evictListsIfNeeded(key);
         }
+        list.lastTouchedMs = System.currentTimeMillis();
         // 拼装规则在 TrackListAssembly（纯逻辑 + 单测）：offset 必须接在尾部，否则整份作废
         TrackListAssembly.Result result =
-            TrackListAssembly.accept(message.total(), message.offset(), message.names(), list.names);
+            TrackListAssembly.accept(total, message.offset(), message.names(), list.names);
         if (!result.accepted()) {
-            // 拼接不上：整份作废，从头再要。留半个名单比没有更难查
+            // 拼接不上 / 超限：整份作废，从头再要。留半个名单比没有更难查
             list.names.clear();
-            list.total = Math.max(0, message.total());
+            list.total = total;
             list.requestedVersion = -1;
             list.wantedVersion = list.version;
             list.requestedAtMs = 0L;
@@ -364,9 +378,12 @@ public final class ClientSpeakerCache {
         TrackList list = LISTS.get(pos);
         if (list == null) {
             list = new TrackList();
+            list.lastTouchedMs = nowMs;
             LISTS.put(pos, list);
+            evictListsIfNeeded(pos);
         }
         list.wantedVersion = version;
+        list.lastTouchedMs = nowMs;
         maybeRequestList(pos, list, nowMs);
     }
 
@@ -443,6 +460,8 @@ public final class ClientSpeakerCache {
                 LISTS.remove(pos);
             }
         }
+        // 只遍历 CACHE 会漏掉没有快照的名单孤儿（坐标任意 / 快照已淘汰），这里一并清掉
+        pruneOrphanLists();
     }
 
     public static void clear() {
@@ -450,27 +469,83 @@ public final class ClientSpeakerCache {
         LISTS.clear();
     }
 
+    /** 清掉没有对应状态快照的名单条目（{@code forgetMissing} 与快照淘汰后调用）。 */
+    static void pruneOrphanLists() {
+        for (BlockPos pos : LISTS.keySet()) {
+            if (!CACHE.containsKey(pos)) {
+                LISTS.remove(pos);
+            }
+        }
+    }
+
+    /**
+     * 名单表按坐标上限（{@link #MAX_ENTRIES}）淘汰：先清没有快照的孤儿，再按最近活动时间丢最旧的。
+     * 传入的 {@code keepKey} 是本次刚写入的坐标，不参与淘汰。
+     */
+    private static void evictListsIfNeeded(BlockPos keepKey) {
+        if (LISTS.size() <= MAX_ENTRIES) {
+            return;
+        }
+        for (Iterator<Map.Entry<BlockPos, TrackList>> iterator = LISTS.entrySet().iterator();
+             iterator.hasNext();) {
+            if (LISTS.size() <= MAX_ENTRIES) {
+                return;
+            }
+            Map.Entry<BlockPos, TrackList> entry = iterator.next();
+            if (keepKey != null && keepKey.equals(entry.getKey())) {
+                continue;
+            }
+            if (!CACHE.containsKey(entry.getKey())) {
+                iterator.remove();
+            }
+        }
+        while (LISTS.size() > MAX_ENTRIES) {
+            BlockPos oldest = null;
+            long oldestAt = Long.MAX_VALUE;
+            for (Map.Entry<BlockPos, TrackList> entry : LISTS.entrySet()) {
+                if (keepKey != null && keepKey.equals(entry.getKey())) {
+                    continue;
+                }
+                TrackList list = entry.getValue();
+                if (list != null && list.lastTouchedMs < oldestAt) {
+                    oldestAt = list.lastTouchedMs;
+                    oldest = entry.getKey();
+                }
+            }
+            if (oldest == null) {
+                return;
+            }
+            LISTS.remove(oldest);
+        }
+    }
+
     /**
      * 只在超限时动手，不每包都扫。
      *
      * <p>先按"收到时间"清掉 5 分钟没再更新过的；如果还是超限，就整表清空——
      * 快照随时会被下一次 `sync()` 重新推来，清空的代价只是短暂回到"没有快照"，
-     * 比无界增长好得多。
+     * 比无界增长好得多。名单表 {@link #LISTS} 同样受坐标上限约束：快照被淘汰或缺失时一并清孤儿。
      */
     private static void evictIfNeeded() {
-        if (CACHE.size() <= MAX_ENTRIES) {
-            return;
-        }
-        long cutoff = System.currentTimeMillis() - STALE_MS;
-        Iterator<Map.Entry<BlockPos, Snapshot>> iterator = CACHE.entrySet().iterator();
-        while (iterator.hasNext()) {
-            if (iterator.next().getValue().receivedAtWallClock < cutoff) {
-                iterator.remove();
+        boolean prunedCache = false;
+        if (CACHE.size() > MAX_ENTRIES) {
+            long cutoff = System.currentTimeMillis() - STALE_MS;
+            Iterator<Map.Entry<BlockPos, Snapshot>> iterator = CACHE.entrySet().iterator();
+            while (iterator.hasNext()) {
+                if (iterator.next().getValue().receivedAtWallClock < cutoff) {
+                    iterator.remove();
+                    prunedCache = true;
+                }
+            }
+            if (CACHE.size() > MAX_ENTRIES) {
+                CACHE.clear();
+                LISTS.clear();
+                return;
             }
         }
-        if (CACHE.size() > MAX_ENTRIES) {
-            CACHE.clear();
-            LISTS.clear();
+        if (prunedCache || LISTS.size() > MAX_ENTRIES) {
+            pruneOrphanLists();
+            evictListsIfNeeded(null);
         }
     }
 }

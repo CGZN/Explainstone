@@ -1,5 +1,6 @@
 package com.ginka.explainstone.download;
 
+import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.net.ChunkPlan;
 
 /**
@@ -49,8 +50,9 @@ public final class DownloadJob {
         if (trackKey == null || trackKey.isEmpty()) {
             throw new IllegalArgumentException("trackKey 不能为空");
         }
-        if (totalBytes < 0L) {
-            throw new IllegalArgumentException("totalBytes 不能为负");
+        if (totalBytes < 0L || totalBytes > TransferLimits.MAX_TRACK_BYTES) {
+            throw new IllegalArgumentException("totalBytes 超出合法范围（0.."
+                + TransferLimits.MAX_TRACK_BYTES + "）: " + totalBytes);
         }
         if (chunkBytes <= 0) {
             throw new IllegalArgumentException("chunkBytes 必须 > 0");
@@ -143,9 +145,19 @@ public final class DownloadJob {
             fail("分片乱序：期望 " + receivedChunks + "，收到 " + index);
             return false;
         }
+        if (length < 0 || length > chunkBytes) {
+            fail("分片长度不符：第 " + index + " 片长度 " + length
+                + " 超出单片上限 " + chunkBytes);
+            return false;
+        }
         int expectedLength = ChunkPlan.chunkLength(index, totalBytes, chunkBytes);
         if (length != expectedLength) {
             fail("分片长度不符：第 " + index + " 片应为 " + expectedLength + "，实际 " + length);
+            return false;
+        }
+        if ((long) receivedBytes + (long) length > totalBytes) {
+            fail("累计字节超限：已收 " + receivedBytes + "，再收 " + length
+                + " 超过总长 " + totalBytes);
             return false;
         }
         receivedChunks++;
