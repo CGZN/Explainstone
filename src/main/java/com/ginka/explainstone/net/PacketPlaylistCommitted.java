@@ -51,6 +51,22 @@ public class PacketPlaylistCommitted implements IMessage {
         return malformed;
     }
 
+    /**
+     * 这份回执在线上的字节数（pos 8 + count 4 + 每条 4 字节长度前缀与 UTF-8 正文）。
+     * 服务端发之前用它向 {@code ChunkBudget.allowListResponse} 扣响应字节额度。
+     */
+    public static int wireBytes(List<String> names) {
+        long total = 12L;
+        if (names != null) {
+            for (String name : names) {
+                if (name != null) {
+                    total += 4L + name.getBytes(StandardCharsets.UTF_8).length;
+                }
+            }
+        }
+        return (int) Math.min(Integer.MAX_VALUE, total);
+    }
+
     @Override
     public void fromBytes(ByteBuf buffer) {
         // 回执是 S→C，客户端造不出来；但线上一份截断的包不该让读端越界（Netty 线程抛异常 = 断线）
@@ -69,6 +85,8 @@ public class PacketPlaylistCommitted implements IMessage {
         List<String> names = new ArrayList<String>(count);
         for (int i = 0; i < count; i++) {
             if (!buffer.isReadable(4)) {
+                // 截断的回执不能当成"合法空列表"：界面会把空列表当作草稿转正
+                malformed = "第 " + i + " 条没有长度前缀";
                 tracks = Collections.emptyList();
                 return;
             }

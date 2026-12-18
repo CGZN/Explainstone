@@ -18,7 +18,7 @@ import io.github.jaredmdobson.concentus.OpusException;
  * <p>容器仍归 jogg（页 / 包），包交给 Concentus（纯 Java，无 JNI）。两边各管一半：
  * jogg 只负责"把包取出来"，Concentus 只负责"把包解成样本"。
  *
- * <p>三个必须算对的地方（算错了听感才暴露，见 PLAN 的 U24 风险段）：
+ * <p>三个必须算对的地方（算错了听感才暴露，见 PLAN §4.6 的音频约定）：
  * <ul>
  *   <li><b>pre_skip</b>——OpusHead 声明开头要丢多少个样本，那是编码器的预热，不是音乐。</li>
  *   <li><b>末页 granulepos</b>——它才是总样本数。解码器会把最后一包解满（往往多出几十毫秒的静音），

@@ -7,7 +7,7 @@ import java.util.List;
 /**
  * 播放模式。
  *
- * <p>简单界面**右上角有模式按钮**，点一下在 {@link #ACTIVE} 这两项之间切
+ * <p>简单界面的左栏有模式按钮，点一下在 {@link #ACTIVE} 这两项之间切
  * （顺序播放 ⇄ 单曲循环，`/es mode` 同样可设）。
  *
  * <p>只有这两个值。第三个值**不存在，也不用管**：任何认不出来的名字或越界的 ordinal
@@ -21,7 +21,7 @@ import java.util.List;
  * <p><b>存档用名字、网络用 ordinal，两套口径别再混为一谈</b>：NBT 里写 {@link #getId()} 的字符串
  * （旧存档按名字读，改名不会读错），但 {@code PacketSpeakerAction} / {@code PacketSpeakerState}
  * 传的是 {@code ordinal()} 的 byte。两端是同一个 jar、枚举顺序一致，所以可以这么传——
- * 代价是**调整枚举顺序等于改协议**，新增值只能往后追加（见 PLAN 3.4 字段表与决策 I）。
+ * 代价是**调整枚举顺序等于改协议**，新增值只能往后追加（见 PLAN §3.4 字段表）。
  */
 public enum PlayMode {
 

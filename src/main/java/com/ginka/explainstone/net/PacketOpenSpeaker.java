@@ -14,13 +14,14 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  * <p>为什么由服务端发起（PLAN 4.7）：能改的是服务端数据，打开动作必须先过服务端的
  * 距离与方块类型校验。客户端自己判定等于把"能不能改这块方块"的决定权交给客户端。
  *
- * <p>**界面是"简单界面"**：一页到底、只显示服务端目录（界面类在 client/gui/SpeakerScreen）。
+ * <p>**界面是"简单界面"**（现为两页：主界面看服务端目录、切播放/音量/范围/模式并进上传页；
+ * 上传页管本机 `music/` 与本地重扫；界面类在 client/gui/SpeakerScreen 与 UploadScreen）。
  * 完整界面（三模式、候选池、子页面）不做，界面改进（U13）未排期。
  *
  * <p>id 15；id 1 是旧界面的同名包，**已退役、未复用**。
  *
- * <p><b>{@code source} 是必需字段</b>：入口有两类（右键方块 / 手持物品）。读不到就整包拒收——
- * 兜底只会把畸形包读成 {@code BLOCK}。
+ * <p><b>{@code source} 是必需字段</b>：入口来源目前只有右键方块（{@code BLOCK}）；手持物品
+ * （{@code ITEM}）已随 U10 撤出，收到一律拒收。读不到就整包拒收——兜底只会把畸形包读成 {@code BLOCK}。
  * 服务端侧统一走 {@link #sendEntry}，拒收规则只写在那一处。
  */
 public class PacketOpenSpeaker implements IMessage {
@@ -55,9 +56,9 @@ public class PacketOpenSpeaker implements IMessage {
     /**
      * 服务端唯一允许发入口包的地方。**拒收规则只有这一份**（PLAN §4.8 的「操作入口」）。
      *
-     * <p>为什么要在发送前拦：{@code source} 决定界面之后要按哪套规则校验（方块看距离，
-     * 物品看主手）。物品本体（U10）已撤出计划，此时放一个 {@code ITEM} 的入口出去，客户端会开出
-     * 一个"看起来能用、其实后端起不到作用"的界面——宁可不开，并留一行日志。
+     * <p>为什么要在发送前拦：{@code source} 表达入口来源；手持物品（U10）已撤出计划，
+     * 此时放一个 {@code ITEM} 的入口出去，客户端会开出一个"看起来能用、其实后端起不到作用"的界面
+     * ——宁可不开，并留一行日志。
      *
      * @return 是否真的把包发了出去
      */

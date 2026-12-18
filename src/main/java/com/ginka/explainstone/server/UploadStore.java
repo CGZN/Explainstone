@@ -279,13 +279,21 @@ public final class UploadStore {
                 + " by=" + playerName);
             return;
         }
-        // 全局上限**先判**：服务端爆盘比"你的配额满了"更根本，先回它才不至于让人换个账号再试
+        // 全局上限**先判**：服务端爆盘比"你的配额满了"更根本，先回它才不至于让人换个账号再试。
+        // 除索引里已有的曲库占用外，还要算上**在途上传会话**（已受理、尚未落盘的字节）：
+        // 只算已登记的话，N 个人同时传就能超卖约 (N-1)×32 MiB。同一玩家重问时旧会话会被顶掉，
+        // 所以不计他自己的那一份。
         long storeLimit = ServerSettings.storeBytes();
         if (storeLimit > 0L) {
             long storeUsed = CatalogStore.storeBytes();
-            if (storeUsed + total > storeLimit) {
+            long pending = pendingUploadBytes();
+            Job running = JOBS.get(uuid);
+            if (running != null) {
+                pending = Math.max(0L, pending - running.session.totalBytes());
+            }
+            if (overStoreLimit(storeUsed, pending, total, storeLimit)) {
                 send(player, new PacketUploadReply(PacketUploadReply.STORE_FULL,
-                    storeUsed + total, storeLimit), token);
+                    storeUsed + pending + total, storeLimit), token);
                 return;
             }
         }
@@ -405,8 +413,26 @@ public final class UploadStore {
         File target = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
         // 落盘之前先看三处：任何一处已经有这份内容，这次就不是"新提交"，归属保留原样
         // （含"上次删除只删干净了两处"的残留——那份内容不是他带来的）
+        boolean alreadyStored = target.isFile() && target.length() == job.session.totalBytes();
         boolean fresh = SubmissionRule.isFresh(CatalogStore.containsId(id),
             target.isFile(), new File(CatalogStore.musicDir(), job.session.name()).isFile());
+        // 全局上限在落盘前**再复核一次**：受理（Query）到收尾（Done）之间别的会话可能已经落盘，
+        // 把剩余空间用掉了。已经存在同内容实体的（下面只扔残片）不占新空间，不拦。
+        if (!alreadyStored && !CatalogStore.containsId(id)) {
+            long storeLimit = ServerSettings.storeBytes();
+            if (storeLimit > 0L) {
+                long storeUsed = CatalogStore.storeBytes();
+                long pending = pendingUploadBytes();
+                if (overStoreLimit(storeUsed, pending, job.session.totalBytes(), storeLimit)) {
+                    job.session.part().delete();
+                    Log.warn("upload store full name=" + job.session.name()
+                        + " id=" + id.shortHex() + " by=" + job.playerName);
+                    send(player, new PacketUploadReply(PacketUploadReply.STORE_FULL,
+                        storeUsed + pending + job.session.totalBytes(), storeLimit), job.token);
+                    return;
+                }
+            }
+        }
         try {
             if (!CatalogStore.audioDir().isDirectory() && !CatalogStore.audioDir().mkdirs()) {
                 throw new IOException("cannot create store dir");
@@ -451,6 +477,27 @@ public final class UploadStore {
     }
 
     // ------------------------------------------------------------------ 工具
+
+    /** 所有在途上传会话还欠着的字节数（已受理、尚未落盘）。调用方在主线程且持有类锁。 */
+    private static long pendingUploadBytes() {
+        long total = 0L;
+        for (Job job : JOBS.values()) {
+            total += job.session.totalBytes();
+        }
+        return total;
+    }
+
+    /**
+     * 再收 {@code addBytes} 会不会把曲库顶过全局上限：已用 + 在途 + 本次 &gt; 上限。
+     *
+     * <p>"在途必须先占位"（否则并发上传超卖），{@code limit <= 0} 表示不限。纯算术，单独成方法给单测。
+     */
+    static boolean overStoreLimit(long storeUsed, long pendingInFlight, long addBytes, long limit) {
+        if (limit <= 0L) {
+            return false;
+        }
+        return storeUsed + pendingInFlight + addBytes > limit;
+    }
 
     private static void abort(EntityPlayerMP player, Job job, String reason) {
         JOBS.remove(job.uuid);

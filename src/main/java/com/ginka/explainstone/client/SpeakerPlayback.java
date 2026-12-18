@@ -251,7 +251,7 @@ public final class SpeakerPlayback {
             return -1L;
         }
         return group.track.equals(currentTrackOf(pos, (SpeakerTileEntity) tile))
-            ? group.audio.positionMs() : -1L;
+            ? group.enginePositionMs() : -1L;
     }
 
     public static int activeCount() {
@@ -510,7 +510,9 @@ public final class SpeakerPlayback {
             // applyPlan 之后这一块必然有组；没有就是 reconcile 与 applyPlan 对不上了
             SourceGroup group = GROUPS.get(item.pos);
             Pending numbers = pending.get(item.pos);
-            group.elapsedMs = numbers.elapsedMs;
+            // 对账判了 RESTART 之后、建源消费掉之前，以那次算出的目标为准（快照那份是旧的，
+            // 直接写 elapsedMs 会把刚判出的跳转目标冲掉）
+            group.elapsedMs = group.effectiveElapsedMs(numbers.elapsedMs, now);
             group.serverDurationMs = numbers.serverDurationMs;
             group.repeatOne = numbers.repeatOne;
             group.amplitude = numbers.amplitude;
@@ -656,8 +658,10 @@ public final class SpeakerPlayback {
             return;
         }
         group.dispose();
+        // 目标记在 group 上，等下一次建源消费（tickGroups 每 tick 从快照重算 elapsedMs，
+        // 只写 elapsedMs 会被下一 tick 冲掉）
+        group.requestSeek(target, now);
         group.elapsedMs = target;
-        group.pendingSkipMs = 0L;
     }
 
     private static void ensurePeak(SourceGroup group) {

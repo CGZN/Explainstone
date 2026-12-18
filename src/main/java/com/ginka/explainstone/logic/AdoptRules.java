@@ -39,7 +39,7 @@ public final class AdoptRules {
         /**
          * 正在写 / 正在传的中间文件：**别动**。
          *
-         * <p>`<sha1>.ogg.copy` 是实体复制的落点、`<sha1>.ogg.part` 是上传的落点——它们几秒后会
+         * <p>`<sha1>.ogg.ogg.copy`（实体名 + `.ogg.copy`）是实体复制的落点、`<sha1>.ogg.part` 是上传的落点——它们几秒后会
          * 被改名成正式实体并走正常登记，这时候删掉就是把一次正在进行的复制/上传打断。
          */
         SKIP_TEMP

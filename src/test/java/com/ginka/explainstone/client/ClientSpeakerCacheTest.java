@@ -3,12 +3,19 @@ package com.ginka.explainstone.client;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import net.minecraft.util.math.BlockPos;
+
 import org.junit.Test;
 
+import com.ginka.explainstone.net.PacketSpeakerList;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.speaker.PlayMode;
 
@@ -54,5 +61,62 @@ public class ClientSpeakerCacheTest {
         ClientSpeakerCache.Snapshot emptied = early.withTracks(Collections.<String>emptyList());
         assertEquals(0, emptied.current);
         assertNull(emptied.currentTrack());
+    }
+
+    /**
+     * 名单版本连续变化（例如有人反复改列表，状态快照带着新版本一个接一个到）时，
+     * 客户端不能每个版本各发一条 REQUEST_LIST：2 秒内只发一条，到点由 tick 补拉最新版。
+     */
+    @Test
+    public void rapidVersionChangesDoNotStormRequests() {
+        final List<BlockPos> sent = new ArrayList<BlockPos>();
+        ClientSpeakerCache.RequestSender previous = ClientSpeakerCache.SENDER;
+        ClientSpeakerCache.SENDER = new ClientSpeakerCache.RequestSender() {
+            @Override
+            public void sendRequest(BlockPos pos) {
+                sent.add(pos);
+            }
+        };
+        try {
+            ClientSpeakerCache.clear();
+            BlockPos pos = new BlockPos(1, 64, 2);
+            ClientSpeakerCache.requestListIfStale(pos, 1, 1000L);
+            assertEquals("第一个版本应立即请求一次", 1, sent.size());
+            for (int v = 2; v <= 8; v++) {
+                ClientSpeakerCache.requestListIfStale(pos, v, 1000L + (v - 1) * 10L);
+            }
+            assertEquals("2 秒节流窗口内版本连续变化不得再发请求", 1, sent.size());
+            ClientSpeakerCache.tick(2999L);
+            assertEquals("还没到间隔：tick 也不补发", 1, sent.size());
+            ClientSpeakerCache.tick(3000L);
+            assertEquals("间隔到点：tick 补发一条请求最新版", 2, sent.size());
+            assertEquals(pos, sent.get(1));
+
+            // 服务端按最新版回一份完整名单（1 首）：拼完后不再请求
+            ClientSpeakerCache.acceptList(listPacket(pos, 8, 0, 1, "a.ogg"));
+            ClientSpeakerCache.requestListIfStale(pos, 8, 9000L);
+            assertEquals("同一版本拼完整后不再请求", 2, sent.size());
+        } finally {
+            ClientSpeakerCache.SENDER = previous;
+            ClientSpeakerCache.clear();
+        }
+    }
+
+    private static PacketSpeakerList listPacket(BlockPos pos, int version, int offset, int total,
+                                                String... names) {
+        ByteBuf buffer = Unpooled.buffer();
+        buffer.writeLong(pos.toLong());
+        buffer.writeInt(version);
+        buffer.writeInt(total);
+        buffer.writeInt(offset);
+        buffer.writeInt(names.length);
+        for (String name : names) {
+            byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
+            buffer.writeInt(bytes.length);
+            buffer.writeBytes(bytes);
+        }
+        PacketSpeakerList packet = new PacketSpeakerList();
+        packet.fromBytes(buffer);
+        return packet;
     }
 }

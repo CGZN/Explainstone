@@ -16,6 +16,7 @@ import com.ginka.explainstone.audio.TrackAnalysis;
 import com.ginka.explainstone.client.SpeakerPlayback;
 import com.ginka.explainstone.logic.AdminAction;
 import com.ginka.explainstone.logic.LocalFile;
+import com.ginka.explainstone.logic.RejectGate;
 import com.ginka.explainstone.logic.ClientSubcommand;
 import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.logic.TrackRef;
@@ -87,8 +88,12 @@ public class CommandExplainstone implements ICommand {
     private static final double TARGET_RANGE = 8.0D;
 
     private final File musicDir;
-    /** 当前操作目标；null 表示还没选。跨命令保留，免得每次都要重选。 */
+    /** 当前操作目标；null 表示还没选。跨命令保留，免得每次都要重选。断线 / 换世界时清空。 */
     private static BlockPos target;
+    /** 等解码结果出来再补报一次时长的等待表（见 {@link #scheduleDeferredDuration}）。 */
+    private static final List<DeferredDuration> DEFERRED_DURATION = new ArrayList<DeferredDuration>();
+    /** 最多等多少 tick（120 tick = 6 秒，与原先 60 × 100ms 同一口径）。 */
+    private static final int DEFERRED_DURATION_TICKS = 120;
 
     public CommandExplainstone(File musicDir) {
         this.musicDir = musicDir;
@@ -360,7 +365,7 @@ public class CommandExplainstone implements ICommand {
         boolean changed = false;
         // 空列表 + 要删：**先说清"为什么删不掉"**，别回一句"没有变化"。
         // 玩家刚在界面里勾过，很容易把"勾选（草稿）"当成"已经提交到方块"——
-        // 这两件事是分开的（决策 AS：界面要点「提交」才写方块）。
+        // 这两件事是分开的（决策 X：编辑不发服务端，界面点「提交」才写方块）。
         if (!add && current.isEmpty()) {
             // 顺手要一份最新状态：快照滞后时这里读出来是空表，而服务端其实有列表
             ModNetwork.sendToServer(PacketSpeakerAction.requestState(pos));
@@ -646,7 +651,7 @@ public class CommandExplainstone implements ICommand {
             if (measured > 0L) {
                 duration = measured;
             } else {
-                scheduleDeferredDuration(player, pos, currentTrack);
+                scheduleDeferredDuration(pos, currentTrack);
             }
         }
 
@@ -729,41 +734,70 @@ public class CommandExplainstone implements ICommand {
     }
 
     /**
-     * 时长还没测出来时，后台等扫描完成再补报一次，让玩家**不用再查第二次**。
+     * 时长还没测出来时，记一条等待：扫描完成后由 {@link #tickDeferred()} 补报一次，
+     * 让玩家**不用再查第二次**。
      *
      * <p>扫描本身必须留在后台（一首 4 分钟的歌约 0.5–0.8 秒，阻塞客户端会掉帧）；
-     * 这里只做"等结果 → 回主线程补报 + 打一行提示"。
+     * 这里只登记"哪一块、哪一首、等了多久"，每 tick 在客户端主线程查一次结果——
+     * 不再每次命令另起一条线程睡 6 秒（既不感知断线 / 换服，连敲命令还会叠出一串线程）。
      */
-    private void scheduleDeferredDuration(final EntityPlayer player, final BlockPos pos,
-                                          final String track) {
-        if (track == null) {
+    private void scheduleDeferredDuration(final BlockPos pos, final String track) {
+        if (track == null || pos == null) {
             return;
         }
-        Thread waiter = new Thread(() -> {
-            for (int i = 0; i < 60; i++) {
-                try {
-                    Thread.sleep(100L);
-                } catch (InterruptedException e) {
-                    return;
-                }
-                final TrackAnalysis analysis = TrackAnalysisCache.get(track);
-                if (analysis == null) {
-                    continue;
-                }
-                Minecraft.getMinecraft().addScheduledTask(() -> {
-                    long ms = reportDuration(track, analysis, pos);
-                    EntityPlayer current = Minecraft.getMinecraft().player;
-                    if (current != null && ms > 0L && pos.equals(target)) {
-                        // 直接把完整状态再打一遍：玩家敲一次命令，等一秒就能看到总时长
-                        reply(current, "msg.explainstone.status.duration_measured", mmss(ms));
-                        printStatus(current);
-                    }
-                });
-                return;
+        for (DeferredDuration pending : DEFERRED_DURATION) {
+            if (pending.pos.equals(pos) && pending.track.equals(track)) {
+                return; // 同一块同一首已经在等：不重复排
             }
-        }, "explainstone-duration");
-        waiter.setDaemon(true);
-        waiter.start();
+        }
+        DEFERRED_DURATION.add(new DeferredDuration(pos, track));
+    }
+
+    /**
+     * 由 {@code ClientSetup} 每 tick 调一次：等到的解码结果就补报并重打一遍状态，
+     * 等满 {@link #DEFERRED_DURATION_TICKS} 还没结果就作废。断线 / 换世界由 {@link #reset()} 清空。
+     */
+    void tickDeferred() {
+        if (DEFERRED_DURATION.isEmpty()) {
+            return;
+        }
+        for (int i = DEFERRED_DURATION.size() - 1; i >= 0; i--) {
+            DeferredDuration pending = DEFERRED_DURATION.get(i);
+            pending.waitedTicks++;
+            TrackAnalysis analysis = TrackAnalysisCache.get(pending.track);
+            if (analysis != null) {
+                DEFERRED_DURATION.remove(i);
+                EntityPlayer current = Minecraft.getMinecraft().player;
+                long ms = reportDuration(pending.track, analysis, pending.pos);
+                if (current != null && ms > 0L && pending.pos.equals(target)) {
+                    // 直接把完整状态再打一遍：玩家敲一次命令，等一秒就能看到总时长
+                    reply(current, "msg.explainstone.status.duration_measured", mmss(ms));
+                    printStatus(current);
+                }
+                continue;
+            }
+            if (pending.waitedTicks >= DEFERRED_DURATION_TICKS) {
+                DEFERRED_DURATION.remove(i);
+            }
+        }
+    }
+
+    /** 断线 / 换世界：清掉选中的目标与还在等的时长查询（它们都属于上一个世界 / 连接）。 */
+    static void reset() {
+        target = null;
+        DEFERRED_DURATION.clear();
+    }
+
+    /** 一条"等时长"的等待：哪一块、哪一首、已等了多少 tick。 */
+    private static final class DeferredDuration {
+        final BlockPos pos;
+        final String track;
+        int waitedTicks;
+
+        DeferredDuration(BlockPos pos, String track) {
+            this.pos = pos;
+            this.track = track;
+        }
     }
 
     private String audibleName(EntityPlayer player, SpeakerTileEntity tile) {
@@ -800,6 +834,10 @@ public class CommandExplainstone implements ICommand {
     // ------------------------------------------------------------------ 工具
 
     private void send(EntityPlayer player, String label, IMessage message) {
+        // 命令行的操作目标就是当前 target：拒收回包靠它判断该不该影响界面状态行
+        if (target != null) {
+            RejectGate.noteActionSent(target.toLong());
+        }
         ModNetwork.sendToServer(message);
         // 立刻重扫：命令点完播放，本设备应在下一 tick 建源，而不是等扫描周期
         SpeakerPlayback.requestScan();

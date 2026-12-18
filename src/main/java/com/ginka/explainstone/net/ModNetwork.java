@@ -96,24 +96,4 @@ public final class ModNetwork {
         }
     }
 
-    /**
-     * 名单变了：推给"能看到这个方块"的玩家（同一半径口径，见 {@link #broadcastSpeakerState}）。
-     *
-     * <p>每个玩家单独分批——{@code PacketSpeakerList} 是按人发的包，不能复用同一个实例。
-     */
-    public static void broadcastSpeakerList(World world, BlockPos pos,
-                                            com.ginka.explainstone.tile.SpeakerTileEntity tile) {
-        if (world == null || world.isRemote || tile == null) {
-            return;
-        }
-        double limitSq = 64.0D * 64.0D;
-        for (EntityPlayer raw : new ArrayList<EntityPlayer>(world.playerEntities)) {
-            if (!(raw instanceof EntityPlayerMP)) {
-                continue;
-            }
-            if (raw.getDistanceSq(pos) <= limitSq) {
-                PacketSpeakerList.sendTo((EntityPlayerMP) raw, tile);
-            }
-        }
-    }
 }

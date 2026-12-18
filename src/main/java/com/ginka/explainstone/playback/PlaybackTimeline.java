@@ -1,7 +1,7 @@
 package com.ginka.explainstone.playback;
 
 /**
- * 播放时间轴：**把 {@link PlaybackState} + 锚点 + 已播基准换算成"现在播到哪"**（决策 Q / PLAN 5.5）。
+ * 播放时间轴：**把 {@link PlaybackState} + 锚点 + 已播基准换算成"现在播到哪"**（决策 Q / PLAN §4.5）。
  *
  * <p>整个模组只有这一个时间公式：
  * <pre>
@@ -53,7 +53,7 @@ public final class PlaybackTimeline {
     private int currentIndex;
     private long baseElapsedMs;
     private long anchorTick;
-    /** 0 = 还不知道（等上传方/上次解码补报）。 */
+    /** 0 = 还不知道（等服务端从 {@code store/<id>.ogg} 页头解析；解析不出时只有方块自己的时间轴可用客户端上报兜底，见 PLAN §3.4）。 */
     private long durationMs;
 
     /**

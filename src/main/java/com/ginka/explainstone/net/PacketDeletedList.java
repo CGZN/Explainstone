@@ -25,7 +25,7 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  *
  * <p>客户端只读它、不落盘：换服即作废（AR 的作用域：A 服删过不代表 B 服删过）。
  *
- * <p><b>推给在服的每个人</b>：不必"等客户端先要过才推"——门槛是 {@code [5.0.0,6.0.0)}，
+ * <p><b>推给在服的每个人</b>：不必"等客户端先要过才推"——门槛是 {@code [6.2.2,7.0.0)}，
  * 能连上的对端都认识 27，不会被 FML 以"不认识的判别器" {@code rejectHandshake} 掉
  * （见 {@code DeletedSync}）。
  */

@@ -9,8 +9,9 @@ package com.ginka.explainstone.playback;
  *
  * <table>
  *   <tr><th>情况</th><th>动作</th></tr>
- *   <tr><td>目标在当前位置**之前**</td><td>{@code RESTART_AND_SKIP}（只能重开文件从头跳过）</td></tr>
- *   <tr><td>目标在之后，但差距 ≤ 容差</td><td>{@code NONE}（只改界面数字）</td></tr>
+ *   <tr><td>目标在当前位置**之前**，且超前超过 {@code restartTolerance}（默认 2000ms）</td><td>{@code RESTART_AND_SKIP}（只能重开文件从头跳过）</td></tr>
+ *   <tr><td>目标在当前位置**之前**，但超前 ≤ {@code restartTolerance}</td><td>{@code NONE}（只改界面数字）</td></tr>
+ *   <tr><td>目标在之后，但差距 ≤ 容差（默认 750ms）</td><td>{@code NONE}（只改界面数字）</td></tr>
  *   <tr><td>目标在之后，差距 &gt; 容差</td><td>{@code SKIP_FORWARD}（解码丢弃）</td></tr>
  * </table>
  *
@@ -21,10 +22,10 @@ public final class SeekPlan {
     /** 默认容差 750ms：人耳能听出 100ms 级的不同步，但每隔几秒一次的 100ms 回归没人注意，而 seek 的代价是明显停顿。 */
     public static final long DEFAULT_TOLERANCE_MS = 750L;
 
-    /** 解码速度的规划用常量：JOrbis 在开发机上约 20 倍实时。
+    /** 解码速度的规划用常量（保守值，远低于实测）。
      *
      * <p>它只用来**估算**"跳 3 分钟要静音多久"（要量这个数），不参与播放决策。
-     * 实测若差太多，改这里并更新 PLAN 5.6。
+     * PLAN §4.6 实测整曲解码约 690 倍实时、E.5 S8 记 500–600 倍；这里保留 20 倍只是保守估。
      */
     public static final int DECODE_SPEED_FACTOR = 20;
 

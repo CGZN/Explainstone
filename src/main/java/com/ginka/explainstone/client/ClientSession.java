@@ -37,7 +37,7 @@ public final class ClientSession {
         Log.info("服务端握手 protocol=" + protocolVersion
             + " op=" + opLevel + " session="
             + sessionId);
-        // 不协商"服务端会不会 27/28"：门槛是 [5.0.0,6.0.0)，能连上的对端一定认识这两条包。
+        // 不协商"服务端会不会 27/28"：门槛是 [6.2.2,7.0.0)，能连上的对端一定认识这两条包。
         // 所以握手一成就要一份删除账本
         DeletedMirror.request(true);
     }

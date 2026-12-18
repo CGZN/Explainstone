@@ -4,6 +4,7 @@ import java.io.File;
 
 import com.ginka.explainstone.audio.AudioTrack;
 import com.ginka.explainstone.audio.TrackAnalysis;
+import com.ginka.explainstone.logic.RetryBackoff;
 
 import net.minecraft.util.math.BlockPos;
 
@@ -42,6 +43,27 @@ final class SourceGroup {
     /** 本组是否已经因为"放完却还在播"重来过一次（防死循环）。 */
     boolean restartedOnce;
 
+    /**
+     * 打开失败的冷却（见 {@link PlaybackDriver#drive}）：按**文件指纹**（路径 + 大小 + 修改时间）
+     * 记，文件被换掉就立刻重试；同一份文件则按 {@link RetryBackoff} 逐次拉长间隔。
+     *
+     * <p>没有这道冷却时，一份不可播的文件（多声道 Opus、被截断的缓存……）会让客户端每 tick
+     * 重读整个文件（≤32 MiB）并重新解头——每秒约 20 次。
+     */
+    private String openFailKey;
+    private int openFailures;
+    private long openRetryAtMs;
+
+    /**
+     * 对账判了 {@code RESTART_AND_SKIP} 之后记下的"该从哪起播"（毫秒）。
+     *
+     * <p>不能只写 {@link #elapsedMs}：{@link SpeakerPlayback#tickGroups} 每 tick 都用快照的时钟
+     * 重算 elapsed，会把刚写进去的目标冲掉。这里记到建源真正消费掉为止；期间按经过的 tick 往前补。
+     */
+    private boolean hasPendingSeek;
+    private long pendingSeekMs;
+    private long pendingSeekAtTick;
+
     TrackAnalysis analysis;
     AudioTrack audio;
 
@@ -65,6 +87,79 @@ final class SourceGroup {
     void restart() {
         dispose();
         elapsedMs = 0L;
+        hasPendingSeek = false;
+        pendingSeekMs = 0L;
+        pendingSeekAtTick = 0L;
+    }
+
+    // ------------------------------------------------------------------ 打开失败冷却
+
+    /** 现在是不是还在"打开失败"的冷却里（同一份文件、未到重试时刻）。 */
+    boolean openCoolingDown(long nowMs) {
+        if (openFailKey == null || !openFailKey.equals(fileKey())) {
+            return false;
+        }
+        return nowMs < openRetryAtMs;
+    }
+
+    /** 记一次打开失败：同一份文件连续失败就逐次拉长下次重试的间隔。 */
+    void noteOpenFailed(long nowMs) {
+        String key = fileKey();
+        if (!key.equals(openFailKey)) {
+            openFailKey = key;
+            openFailures = 0;
+        }
+        openFailures++;
+        openRetryAtMs = nowMs + RetryBackoff.delayTicks(openFailures) * 50L;
+    }
+
+    /** 打开成功：把冷却记录清掉。 */
+    void noteOpenSucceeded() {
+        openFailKey = null;
+        openFailures = 0;
+        openRetryAtMs = 0L;
+    }
+
+    /** 文件指纹：路径 + 大小 + 修改时间。文件被替换 / 补全后指纹变化，冷却随之失效。 */
+    private String fileKey() {
+        if (file == null) {
+            return "";
+        }
+        return file.getAbsolutePath() + "|" + file.length() + "|" + file.lastModified();
+    }
+
+    // ------------------------------------------------------------------ 对账 RESTART 的起播目标
+
+    /** 记下对账判出的起播目标（{@code nowTick} 为当时的世界 tick；之后每过一 tick 自动往前补）。 */
+    void requestSeek(long targetMs, long nowTick) {
+        hasPendingSeek = true;
+        pendingSeekMs = Math.max(0L, targetMs);
+        pendingSeekAtTick = nowTick;
+        pendingSkipMs = 0L;
+    }
+
+    /** 建源成功：这个目标已经被 {@link PlaybackDriver#open} 消费掉了。 */
+    void consumePendingSeek() {
+        hasPendingSeek = false;
+        pendingSeekMs = 0L;
+        pendingSeekAtTick = 0L;
+    }
+
+    /** 是否还有没被建源消费掉的对账起播目标（单测 / 诊断用）。 */
+    boolean hasPendingSeek() {
+        return hasPendingSeek;
+    }
+
+    /**
+     * 这一 tick 用来建源的"已播毫秒"：有未消费的对账目标就按它算（外加经过的 tick），
+     * 否则按快照时钟算出来的数。
+     */
+    long effectiveElapsedMs(long snapshotElapsedMs, long nowTick) {
+        if (!hasPendingSeek) {
+            return snapshotElapsedMs;
+        }
+        long drift = Math.max(0L, nowTick - pendingSeekAtTick) * 50L;
+        return pendingSeekMs + drift;
     }
 
     float peak() {

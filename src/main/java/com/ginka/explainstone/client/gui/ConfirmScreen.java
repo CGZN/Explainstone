@@ -40,27 +40,56 @@ public class ConfirmScreen extends GuiScreen {
     private final String title;
     private final String message;
     private final Answer answer;
+    /**
+     * 这张框是在问哪一条任务（{@code Uploader} 的任务号，从 1 起）。
+     *
+     * <p>回答时原样带回给 {@code Uploader}：队头可能已经换成下一首（超时 / 被摘 / 已答），
+     * 迟到的回答不能记到下一首头上。当前没有待答任务时 {@code Uploader.confirmToken()}
+     * 返回 -1，那个值不会拿来构造本框。
+     */
+    private final int token;
     private boolean answered;
 
     /**
      * @param parent  关掉之后回到哪一页；{@code null} = 回到游戏
      * @param title   标题（已本地化）
      * @param message 正文（已本地化，可含换行）
+     * @param token   关联的任务号，回答时原样交回
      * @param answer  回答的回调，只调一次
      */
-    public ConfirmScreen(GuiScreen parent, String title, String message, Answer answer) {
+    public ConfirmScreen(int token, GuiScreen parent, String title, String message, Answer answer) {
+        this.token = token;
         this.parent = parent;
         this.title = title;
         this.message = message;
         this.answer = answer;
     }
 
-    /** "服务端删过这首"的现成一张：文案与回调都在这里，调用方只给名字。 */
-    public static ConfirmScreen deletedContent(GuiScreen parent, String name, Answer answer) {
-        return new ConfirmScreen(parent,
+    /** "服务端删过这首"的现成一张：文案与回调都在这里，调用方只给名字、任务号与回答回调。 */
+    public static ConfirmScreen deletedContent(GuiScreen parent, String name, int token, Answer answer) {
+        return new ConfirmScreen(token, parent,
             GuiText.format("gui.explainstone.upload.confirm.title"),
             GuiText.format("gui.explainstone.upload.confirm.body", name),
             answer);
+    }
+
+    /** 这张框问的是哪一条任务（见 {@link #token}）。 */
+    public int token() {
+        return token;
+    }
+
+    /**
+     * 不回答地收起（任务已超时 / 被摘掉 / 已有别的框要弹）。
+     *
+     * <p>与 {@link #finish(boolean)} 的区别：**不调回调**——这一问已经没有对象了，答"否"
+     * 会把"取消"算到别的任务头上。
+     */
+    public void dismiss() {
+        if (answered) {
+            return;
+        }
+        answered = true;
+        mc.displayGuiScreen(parent);
     }
 
     @Override

@@ -8,6 +8,7 @@ import com.ginka.explainstone.client.ClientCatalog;
 import com.ginka.explainstone.client.ClientRefresh;
 import com.ginka.explainstone.client.ClientSpeakerCache;
 import com.ginka.explainstone.client.TrackLibrary;
+import com.ginka.explainstone.logic.RejectGate;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.speaker.PlayMode;
 import com.ginka.explainstone.net.ModNetwork;
@@ -310,17 +311,26 @@ public class SpeakerScreen extends GuiScreen {
      *
      * <p>聊天栏已经有一条同样的提示，这里再落到状态行是因为玩家的视线在界面上：
      * 只弹聊天的话，界面会停在"提交中…"直到超时，看起来像"服务端没反应"。
+     *
+     * <p>拒收回包不带坐标：只对"当前界面就是最近一次发出操作的目标方块"生效（{@link RejectGate}），
+     * 避免 A 方块的拒收把刚打开的 B 方块界面回滚。
      */
     public static void onRejected(String message) {
         SpeakerScreen screen = opened;
-        if (screen != null) {
-            screen.submitting = false;
-            screen.submitPlays = false;
-            // 被拒的若是「点掉缺失项」，那一行本地已经没了：按快照填回去（见 rollbackRemovedMissing）
-            screen.rollbackRemovedMissing();
-            // 拒收原因要读清楚：挂久一点（10 秒）
-            screen.setStatus(message, STATUS_LONG_TICKS);
+        if (screen == null) {
+            return;
         }
+        // 回包不带坐标：只有当前界面的方块正是最近一次发操作的目标时才认这条拒收，
+        // 避免把 A 方块的拒收套到刚打开的 B 方块界面（见 RejectGate）
+        if (!RejectGate.accepts(screen.pos.toLong())) {
+            return;
+        }
+        screen.submitting = false;
+        screen.submitPlays = false;
+        // 被拒的若是「点掉缺失项」，那一行本地已经没了：按快照填回去（见 rollbackRemovedMissing）
+        screen.rollbackRemovedMissing();
+        // 拒收原因要读清楚：挂久一点（10 秒）
+        screen.setStatus(message, STATUS_LONG_TICKS);
     }
 
     /**
@@ -578,10 +588,12 @@ public class SpeakerScreen extends GuiScreen {
     }
 
     private void send(net.minecraftforge.fml.common.network.simpleimpl.IMessage message) {
+        // 记下最近一次操作的目标：服务端拒收回包不带坐标，onRejected 靠它判断该不该动这个界面
+        RejectGate.noteActionSent(pos.toLong());
         com.ginka.explainstone.net.ModNetwork.sendToServer(message);
     }
 
-    /** 提交：没改动就不发（决策 AS 的第一条），否则发整份勾选并等回执。 */
+    /** 提交：没改动就不发（决策 X：编辑不发服务端），否则发整份勾选并等回执。 */
     private void submit() {
         if (submitting) {
             return;

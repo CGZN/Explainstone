@@ -116,7 +116,7 @@ public final class TrackCatalog {
         return AddResult.ADDED;
     }
 
-    /** 补报时长（上传方解完才知道）。曲目不存在时返回 false。 */
+    /** 更新时长（服务端从 Ogg 页头解析出权威值后回写；客户端上报不写这里）。曲目不存在时返回 false。 */
     public boolean updateDuration(TrackId id, long durationMs) {
         TrackEntry existing = byId.get(id);
         if (existing == null) {

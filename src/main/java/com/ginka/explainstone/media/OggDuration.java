@@ -15,7 +15,8 @@ import java.io.RandomAccessFile;
  *       Opus 是 48 kHz 样本总数（减去 pre-skip 才是可听样本）。</li>
  * </ul>
  * 这些都是容器页头，不需要 JOrbis / Concentus；前 8 KB + 末尾 256 KB 各读一次即可。
- * 读不出、页结构不成立或 granule 缺失时返回 0（由调用方退回"首报"兜底），不抛异常。
+ * 读不出、页结构不成立或 granule 缺失时返回 0（时长保持未知；客户端上报只在方块自己的
+ * 时间轴上兜底，不写全局索引），不抛异常。
  *
  * <p>为什么要它：`REPORT_DURATION` 来自客户端，任何站在 48 格内的玩家都能把任意曲目
  * 持久写成 30 分钟；服务端既然手上就有 `store/&lt;id&gt;.ogg`，时长就该由磁盘上的字节决定。
@@ -99,7 +100,7 @@ public final class OggDuration {
             }
             return 0L;
         } catch (IOException e) {
-            // 读不了就当未知：由调用方退回客户端首报；探测失败不该让上传/扫描失败
+            // 读不了就当未知（返回 0）：调用方不得把客户端上报写进全局索引；探测失败不该让上传/扫描失败
             return 0L;
         } finally {
             if (raf != null) {

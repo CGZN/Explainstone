@@ -22,16 +22,17 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  * 服务端时间轴：谁该换下一首，由这里说了算（决策 N）。
  *
  * <p>之前曲末是客户端判定的——每个客户端自己数组 tick，到点发 NEXT 给服务端。多人下两个
- * 玩家站在同一个音箱旁，就会各发一次，把列表推进两格。现在时间轴只有一份：
- * 方块实体存 {@code startTick} 与 {@code durationTicks}，服务端按时钟推进；
- * 客户端只负责把"这首多长"上报一次，然后纯粹渲染。
+ * 玩家站在同一个音箱旁，就会各发一次，把列表推进两格。现在时间轴只有一份：方块实体存
+ * 时间轴（状态机 + 锚点 + 已播基准 + 时长，见 PLAN §3.4 的 NBT 字段表），服务端按时钟推进；
+ * 客户端只负责渲染。
  *
  * <p>每 10 tick 检查一次（0.5 秒精度）：足够让所有人"同时"曲终，又不必每 tick 遍历方块实体。
  * 用 {@code getTotalWorldTime()} 而不是 {@code getWorldTime()}——后者会被 {@code /time set} 改。
  *
  * <p><b>时长从哪来</b>：服务端优先从 `store/&lt;id&gt;.ogg` 的 Ogg 页头/granule 算
- * （{@code OggDuration}，写进 **`index.ndjson` 的 `durationMs`**，重启不丢）；只有文件读不出
- * 时长时才回落到客户端首报（首个有效值，之后不再覆盖）。同曲多块时其余方块每拍按索引对齐。
+ * （{@code OggDuration}，写进 **`index.ndjson` 的 `durationMs`**，重启不丢）；文件读不出时
+ * 索引保持 0 / 旧值，客户端上报只给**当前方块**的时间轴兜底（{@code tile.reportDuration}，
+ * 首个有效值生效，不写全局索引）。同曲多块时，索引里有值时每拍按索引对齐。
  */
 @Mod.EventBusSubscriber(modid = Explainstone.MODID)
 public final class TimelineTicker {
@@ -125,26 +126,27 @@ public final class TimelineTicker {
                 continue;
             }
             if (tile.anchorTick() <= 0L) {
-                // 在播却没有锚点：同理，清掉 playing，别让它变成"响着但进度算不出来"的僵尸
+                // 在播却没有锚点：与上面两个收口分支一致，把 playing 清掉并走 stop() 收口
+                // （只清 blockstate 的话状态机还留在 PLAYING，广播出去的快照也是在播）
                 world.setBlockState(tile.getPos(),
                     state.withProperty(SpeakerBlock.PLAYING, Boolean.FALSE), 3);
-                tile.broadcastState();
+                tile.stop(now);
                 continue;
             }
             if (now < tile.anchorTick()) {
                 // 时钟被回拨：这一 tick 不做判定
                 continue;
             }
-            // 时长是曲目级属性：同曲多块时只有一块收到过上报、或本块还停在客户端首报的
-            // 兜底值上——每一拍都以索引为权威对齐一次（applyKnownDuration 相同就不写不广播）。
-            // 索引里的值来自服务端对文件页头的解析（OggDuration），读不出才是客户端首报。
+            // 索引里有时长（服务端从文件页头解析的权威值）就按它对齐：同曲多块时其余方块
+            // 不必各自等客户端上报（applyKnownDuration 相同就不写不广播）。
+            // 索引读不出（0）时不动——本方块可能已由客户端首报兜底，保留那个值继续推进。
             int catalogTicks = CatalogStore.durationTicksOf(playingName);
             if (catalogTicks > 0
                 && tile.durationMs() != catalogTicks * PlaybackTimeline.MILLIS_PER_TICK) {
                 tile.applyKnownDuration(catalogTicks);
             }
             if (tile.durationMs() <= 0L) {
-                // 索引里也还没有时长：这一拍不判曲末，等客户端上报（或下一次索引解析）
+                // 索引与本方块都还没有时长：这一拍不判曲末，等客户端给本方块上报（或下一次索引解析）
                 continue;
             }
             // 时间轴的唯一判据：已播 >= 时长（由 PlaybackTimeline 算，不手算 tick 差）

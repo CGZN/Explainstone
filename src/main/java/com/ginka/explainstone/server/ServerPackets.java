@@ -23,6 +23,12 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  * <p>与 {@code client.ClientPackets} 对称：{@code net} 只放线格式，{@link PacketRouter} 把消息
  * 连同发包的玩家一起送到这里，送到时已经在服务端主线程上（可以直接读目录、写盘、发聊天）。
  *
+ * <p><b>每个落点都先扣额度</b>（见 {@link ChunkBudget}）：入口总闸在 {@code PacketRouter}
+ * （每玩家每 tick 最多 256 个包进主线程队列），这里再按包的种类分开计——分片/上传/操作包有
+ * 自己的大额度，目录、账本、对账请求与握手走元数据窗口（{@link ChunkBudget#allowMeta}），
+ * 管理动作单独一条。**畸形包也扣同一格额度**：它虽然什么都不改，但会写一行 WARN；不扣额度
+ * 就等于留了一条刷日志的路。超额**静默丢弃**——回包只会让改过的客户端立刻重发。
+ *
  * <p>三处畸形包处理得不一样，是刻意的：
  * <ul>
  *   <li>询问 / 请求类（目录、上传询问）→ 丢掉 + WARN。它只是"再问一次"的成本；</li>
@@ -41,18 +47,25 @@ public final class ServerPackets {
         PacketRouter.bindServer(PacketSpeakerAction.class, new PacketRouter.ServerSink() {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
+                // 操作包整包限速（含畸形包）在 PacketSpeakerAction.handle 开头扣，与动作分支无关
                 PacketSpeakerAction.apply(player, (PacketSpeakerAction) message);
             }
         });
         PacketRouter.bindServer(PacketClientHello.class, new PacketRouter.ServerSink() {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
+                if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                    return;
+                }
                 PacketClientHello.apply(player, (PacketClientHello) message);
             }
         });
         PacketRouter.bindServer(PacketCatalogRequest.class, new PacketRouter.ServerSink() {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
+                if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                    return;
+                }
                 PacketCatalogRequest request = (PacketCatalogRequest) message;
                 if (request.malformed() != null) {
                     Log.warn("丢弃一条畸形的目录请求 player=" + player.getName()
@@ -67,6 +80,10 @@ public final class ServerPackets {
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketUploadQuery query = (PacketUploadQuery) message;
                 if (query.malformed() != null) {
+                    // 畸形分支不走 UploadStore.onQuery，额度要在这里扣（否则畸形包可以无限刷 WARN）
+                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                        return;
+                    }
                     Log.warn("丢弃一条畸形的上传询问 player=" + player.getName()
                         + " reason=" + query.malformed());
                     return;
@@ -79,6 +96,9 @@ public final class ServerPackets {
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketUploadChunk chunk = (PacketUploadChunk) message;
                 if (chunk.malformed() != null) {
+                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                        return;
+                    }
                     Log.warn("丢弃一条畸形的上传分片 player=" + player.getName()
                         + " reason=" + chunk.malformed());
                     return;
@@ -91,6 +111,9 @@ public final class ServerPackets {
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketUploadDone done = (PacketUploadDone) message;
                 if (done.malformed() != null) {
+                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                        return;
+                    }
                     Log.warn("丢弃一条畸形的上传收尾 player=" + player.getName()
                         + " reason=" + done.malformed());
                     return;
@@ -103,6 +126,9 @@ public final class ServerPackets {
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketFileRequest request = (PacketFileRequest) message;
                 if (request.malformed() != null) {
+                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                        return;
+                    }
                     // 不回"没有"：那会把这首记成 60 秒内不存在，畸形的空包不该有这个后果
                     Log.warn("丢弃一条畸形的取文件请求 player=" + player.getName()
                         + " reason=" + request.malformed());
@@ -114,6 +140,9 @@ public final class ServerPackets {
         PacketRouter.bindServer(PacketSyncRequest.class, new PacketRouter.ServerSink() {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
+                if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                    return;
+                }
                 PacketSyncRequest request = (PacketSyncRequest) message;
                 if (request.malformed() != null) {
                     // 下一拍（5 秒）客户端自己会再问一次，这里丢掉就行
@@ -127,6 +156,9 @@ public final class ServerPackets {
         PacketRouter.bindServer(PacketAdminAction.class, new PacketRouter.ServerSink() {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
+                if (!ChunkBudget.allowAdmin(player.getUniqueID())) {
+                    return;
+                }
                 PacketAdminAction action = (PacketAdminAction) message;
                 String target = action.target();
                 AdminService.run(player, action.actionId(),
@@ -136,6 +168,9 @@ public final class ServerPackets {
         PacketRouter.bindServer(PacketDeletedRequest.class, new PacketRouter.ServerSink() {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
+                if (!ChunkBudget.allowMeta(player.getUniqueID())) {
+                    return;
+                }
                 DeletedSync.answer(player);
             }
         });

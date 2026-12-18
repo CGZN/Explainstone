@@ -419,7 +419,12 @@ public class WriteQueueTest {
         assertTrue(WriteQueue.baselineLost(WriteQueue.Kind.INDEX));
 
         WriteQueue.append(WriteQueue.Kind.INDEX, bytes("{\"late\":1}\n"), true);
-        WriteQueue.flushAndWait(5000L);
+        long startedAt = System.currentTimeMillis();
+        // 给足 8 秒的等待上限：如果 flush 循环又把"必须整份重写"的槽拉回现在，这里会空转到超时
+        WriteQueue.flushAndWait(8000L);
+        long elapsed = System.currentTimeMillis() - startedAt;
+        assertTrue("基线丢了就该立刻放弃冲洗这个槽，不能热循环到超时（实际 " + elapsed + "ms）",
+            elapsed < 3000L);
         assertFalse("基线丢了就不能写碎文件：盘上不该冒出只有后几行的 index.ndjson",
             WriteQueue.file(WriteQueue.Kind.INDEX).isFile());
         assertTrue("写线程发现了基线丢失，要报给调用方", WriteQueue.rebuildNeeded(WriteQueue.Kind.INDEX));

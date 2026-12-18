@@ -24,9 +24,9 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  *
  * <p>重扫间隔按两端默认分档：**单人（集成服务端）1 秒、专用服 2 秒**；服主可在
  * `config/explainstone/settings.json` 的 `scanIntervalSeconds` 覆盖（0 / 缺项 = 上述默认，
- * 1–300 秒）。`scanIntervalSeconds` 只管扫描本身；**目录变化的补发广播与索引落盘仍按固定
- * 1 秒 / 2 秒的看家节拍走**，不跟着扫描间隔一起变慢，否则调大扫描间隔会把"改完多久落盘 / 多久
- * 通知客户端"也一起拖长。
+ * 1–300 秒）。`scanIntervalSeconds` 只管扫描本身；**目录变化的广播与索引落盘不跟着它变慢**：
+ * 索引落盘按固定 1 秒 / 2 秒的看家节拍走，广播在哈希队列跑空时当拍就喊、有文件还在登记时退回
+ * 看家节拍（见 {@link #onServerTick}），否则调大扫描间隔会把"改完多久落盘 / 多久通知客户端"一起拖长。
  *
  * <p>**广播与重扫解耦**：登记一旦完成（哈希队列跑空）当拍就喊，不等重扫节拍；只有在一批文件还在
  * 陆续登记时才退回按节拍喊（否则客户端会被拉着反复拉整份列表）。见 {@link #onServerTick}。
@@ -94,6 +94,8 @@ public final class CatalogTicker {
         // 真正的读文件发生在后台线程；每 tick 的投出量由 threadLimit 决定（专用服 1 路、集成服可多路），
         // 不是固定一个文件。主线程这边只有几次 isFile()
         CatalogStore.pumpHashQueue(!server.isDedicatedServer());
+        // 后台补拷贝交回的结果（时长改正 / 已下架曲目的孤儿实体清理）：不碰 IO，只改内存与入队写盘
+        CatalogStore.applyRestoredEntities();
         // 上传会话的过期清理也走每 tick——它只判断"多久没片了"，不做 IO
         UploadStore.tick();
         // 删除账本的下发：内部只在第 200 拍（10 秒）比一次版本，变了才推

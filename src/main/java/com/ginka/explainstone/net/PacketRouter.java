@@ -3,6 +3,7 @@ package com.ginka.explainstone.net;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.ginka.explainstone.server.ChunkBudget;
 import com.ginka.explainstone.util.Log;
 
 import net.minecraft.client.Minecraft;
@@ -28,6 +29,10 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
  * 抛出去等于让玩家断线，而"服务端发了、客户端不认识"在协议号一致的版本里本来就不该发生，
  * 真发生了也是"少一条提示"而不是"掉线"。这条兜底正是 {@link Protocol#PROTOCOL_VERSION} 的门槛
  * 从"逐字段兼容"改成"整代不兼容"之后仍然需要它的理由：门槛管得住握手，管不住手滑。
+ *
+ * <p><b>C→S 有两道闸</b>：本类的 {@code SERVER_HANDLER} 先在 Netty 线程上按玩家扣
+ * {@link ChunkBudget#allowInbound}（排进主线程队列的总包数），各条包的落点再扣自己那类额度
+ * （见 {@code server.ServerPackets}）。
  */
 public final class PacketRouter {
 
@@ -79,6 +84,12 @@ public final class PacketRouter {
                 final EntityPlayerMP player = context.getServerHandler().player;
                 if (player == null) {
                     Log.warn("发包的玩家已经不在 type=" + message.getClass().getSimpleName());
+                    return null;
+                }
+                // 入口总闸：在 Netty 线程上、排进主线程调度队列之前先按玩家扣额度。
+                // 没有这道闸，改过的客户端按网络速率刷包，主线程调度队列就跟着无限长。
+                // 超额静默丢弃（正常客户端最坏突发也只有卡顿后补发的几十片分片）。
+                if (!ChunkBudget.allowInbound(player.getUniqueID())) {
                     return null;
                 }
                 player.getServerWorld().addScheduledTask(new Runnable() {

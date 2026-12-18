@@ -18,7 +18,8 @@ import com.ginka.explainstone.util.Log;
  * **"怎么让这一组出声"全在这里**。
  *
  * <p>它是**无状态**的：音频后端与"是否挂起"都从参数进来，不读任何静态字段。所以它不持有
- * 播放调度的状态，也不需要单例——这也是能整块搬走的前提。
+ * 播放调度的状态，也不需要单例——这也是能整块搬走的前提。打开失败的冷却（按文件指纹 +
+ * {@code RetryBackoff} 退避）记在 {@link SourceGroup} 上，本类不另存静态表。
  *
  * <p>线程：只在客户端主线程调用（{@code SpeakerPlayback.tick} 里）。
  */
@@ -37,6 +38,15 @@ final class PlaybackDriver {
 
     /** 让这个方块的那一路流在音频层里跑起来，并跟上当前增益与位置。 */
     static void drive(AudioBackend backend, SourceGroup group, float gain, boolean suspended) {
+        drive(backend, group, gain, suspended, System.nanoTime() / 1000000L);
+    }
+
+    /**
+     * 同 {@link #drive(AudioBackend, SourceGroup, float, boolean)}，但由调用方给出现在时刻
+     * （单调时钟毫秒）——打开失败的冷却要靠它判断，单测因此能喂假时钟。
+     */
+    static void drive(AudioBackend backend, SourceGroup group, float gain, boolean suspended,
+                      long nowMs) {
         reportDurationIfNeeded(group);
         group.gain = gain;
 
@@ -62,9 +72,17 @@ final class PlaybackDriver {
                 blocked(group, "增益为 0（方块音量或唱片机分类音量为 0）");
                 return;
             }
-            if (!open(backend, group)) {
+            if (group.openCoolingDown(nowMs)) {
+                // 同一份文件刚打开失败过：冷却期内别再每 tick 重读整文件 + 解头。
+                // 文件被换掉（指纹变了）冷却立即失效。
+                blocked(group, "上次打不开这份音频文件，冷却后再试");
                 return;
             }
+            if (!open(backend, group)) {
+                group.noteOpenFailed(nowMs);
+                return;
+            }
+            group.noteOpenSucceeded();
         }
 
         group.audio.pump();
@@ -113,6 +131,8 @@ final class PlaybackDriver {
         try {
             group.audio = backend.openTrack(group.file, startMs);
             group.audio.pump();
+            // 起播点已被这一路流消费（对账判的 RESTART 目标、或"曲末附近改从头播"的修正）
+            group.consumePendingSeek();
             Log.debug("建源 曲目「" + group.track + "」from=" + startMs
                 + "ms pos=" + group.pos);
             return true;

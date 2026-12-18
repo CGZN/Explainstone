@@ -1,25 +1,32 @@
 package com.ginka.explainstone.net;
 
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.List;
+import java.util.Random;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import net.minecraft.util.math.BlockPos;
+import net.minecraftforge.fml.common.network.ByteBufUtils;
+import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 
 import org.junit.Test;
 
 import com.ginka.explainstone.media.TrackId;
 
-import net.minecraft.util.math.BlockPos;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-
 /**
- * 截断的包必须在解析阶段被判畸形，**不能在 Netty 线程上抛**。
+ * 截断 / 畸形 / 垃圾字节必须在解析阶段被判畸形（或安全降级），**不能在 Netty 线程上抛**。
  *
  * <p>为什么值得单测：{@code fromBytes} 抛出去的异常会被 Netty 当成"这条连接坏了"直接断开，
- * 玩家看到的是掉线而不是"这一包不算"。C→S 这一侧原来有四个包（对账请求、上传分片、上传收尾、
- * 取文件请求）和 S→C 的文件分片没有守卫，镜像方向（状态快照/列表/目录批次）早就有了。
+ * 玩家看到的是掉线而不是"这一包不算"。
  *
- * <p>做法是把正常编码出来的字节切短一段再解析：只要守卫在，就只会得到 {@code malformed}。
+ * <p>三层覆盖：① 每个注册包的真实样本做**全部前缀截断**（0…长度-1），带 {@code malformed}
+ * 字段的包必须每一刀都判畸形；② 每个包喂确定性的随机垃圾与极端长度；③ 具体的漏网分支
+ * （回执缺长度前缀、文件分片长度越界）。
  */
 public class PacketTruncationTest {
 
@@ -36,6 +43,44 @@ public class PacketTruncationTest {
         ByteBuf full = encoded(message);
         return full.copy(0, Math.min(keepBytes, full.writerIndex()));
     }
+
+    /** 包自己有 {@code malformed} 字段就取出来；没有这个字段的包（设计上允许缺尾）返回 null。 */
+    private static String malformedOf(IMessage parsed) {
+        try {
+            Field field = parsed.getClass().getDeclaredField("malformed");
+            if (Modifier.isStatic(field.getModifiers())) {
+                return null;
+            }
+            field.setAccessible(true);
+            Object value = field.get(parsed);
+            return value == null ? null : String.valueOf(value);
+        } catch (NoSuchFieldException e) {
+            return null;
+        } catch (IllegalAccessException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static boolean hasMalformedField(Class<?> type) {
+        try {
+            Field field = type.getDeclaredField("malformed");
+            return !Modifier.isStatic(field.getModifiers());
+        } catch (NoSuchFieldException e) {
+            return false;
+        }
+    }
+
+    private static IMessage parse(Class<? extends IMessage> type, ByteBuf bytes) {
+        try {
+            IMessage parsed = type.getConstructor().newInstance();
+            parsed.fromBytes(bytes);
+            return parsed;
+        } catch (Throwable t) {
+            throw new AssertionError(type.getSimpleName() + ".fromBytes 不该抛：" + t, t);
+        }
+    }
+
+    // ------------------------------------------------------------------ 具体漏网分支
 
     @Test
     public void truncatedSyncRequestIsMalformed() {
@@ -75,5 +120,126 @@ public class PacketTruncationTest {
         PacketFileChunk parsed = new PacketFileChunk();
         parsed.fromBytes(cut(packet, encoded(packet).writerIndex() - 5));
         assertNotNull("分片数据不足就该判畸形", parsed.malformed());
+    }
+
+    /** 回执声称有 1 条，但后面连 4 字节长度前缀都没有：必须判畸形，不能当"合法空列表"。 */
+    @Test
+    public void playlistCommittedMissingLengthPrefixIsMalformed() {
+        ByteBuf buffer = Unpooled.buffer();
+        buffer.writeLong(new BlockPos(1, 64, 2).toLong());
+        buffer.writeInt(1);
+        PacketPlaylistCommitted parsed = new PacketPlaylistCommitted();
+        parsed.fromBytes(buffer);
+        assertNotNull("截断的回执不能伪装成合法空列表", parsed.malformed());
+        assertTrue(parsed.tracks().isEmpty());
+    }
+
+    @Test
+    public void playlistCommittedExtremeCountIsMalformed() {
+        for (int count : new int[] {-1, Integer.MAX_VALUE, 513}) {
+            ByteBuf buffer = Unpooled.buffer();
+            buffer.writeLong(0L);
+            buffer.writeInt(count);
+            PacketPlaylistCommitted parsed = new PacketPlaylistCommitted();
+            parsed.fromBytes(buffer);
+            assertNotNull("条数 " + count + " 越界就该判畸形", parsed.malformed());
+        }
+    }
+
+    /** 文件分片的长度越界（负数 / 超过单片上限）同样是畸形，不能当成空片接受。 */
+    @Test
+    public void fileChunkOutOfRangeLengthIsMalformed() {
+        for (int length : new int[] {-1, ChunkPlan.CHUNK_BYTES + 1, Integer.MAX_VALUE}) {
+            ByteBuf buffer = Unpooled.buffer();
+            ByteBufUtils.writeUTF8String(buffer, ID.hex());
+            buffer.writeLong(4096L);
+            buffer.writeInt(0);
+            buffer.writeInt(length);
+            PacketFileChunk parsed = new PacketFileChunk();
+            parsed.fromBytes(buffer);
+            assertNotNull("片长度 " + length + " 越界就该判畸形", parsed.malformed());
+            assertTrue(parsed.data().length == 0);
+        }
+    }
+
+    // ------------------------------------------------------------------ 属性型：全部注册包
+
+    /**
+     * 每个包样本从 0 开始逐字节截断：不许抛；带 {@code malformed} 字段的包必须每一刀都判畸形。
+     *
+     * <p>为什么用属性型而不是再手写几条：包有 21 个、字段几十个，漏一个守卫平时看不出来，
+     * 只会在线上变成"某个客户端一按就掉线"。
+     */
+    @Test
+    public void everyPacketSurvivesEveryPrefixCut() {
+        List<IMessage> samples = PacketWireTest.samples();
+        assertTrue("样本不足以覆盖全部包", samples.size() >= PacketIds.ENTRIES.length);
+        for (IMessage sample : samples) {
+            String name = sample.getClass().getSimpleName();
+            ByteBuf full = encoded(sample);
+            try {
+                int length = full.writerIndex();
+                byte[] bytes = new byte[length];
+                full.getBytes(0, bytes);
+                boolean checksMalformed = hasMalformedField(sample.getClass());
+                for (int keep = 0; keep < length; keep++) {
+                    IMessage parsed = parse(sample.getClass().asSubclass(IMessage.class),
+                        Unpooled.wrappedBuffer(bytes, 0, keep));
+                    if (checksMalformed) {
+                        String why = malformedOf(parsed);
+                        assertNotNull(name + " 截到 " + keep + "/" + length + " 字节仍未判畸形", why);
+                    }
+                }
+                // 完整包当然不该判畸形
+                if (checksMalformed) {
+                    IMessage whole = parse(sample.getClass().asSubclass(IMessage.class),
+                        Unpooled.wrappedBuffer(bytes));
+                    assertTrue(name + " 完整包被判畸形：" + malformedOf(whole),
+                        malformedOf(whole) == null);
+                }
+            } finally {
+                full.release();
+            }
+        }
+    }
+
+    /** 随机垃圾与极端长度：不抛异常即算过关（能不能读成合法值是另一回事）。 */
+    @Test
+    public void everyPacketSurvivesRandomGarbage() {
+        Random random = new Random(20261217L);
+        int[] lengths = {0, 1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 20, 24, 40, 64, 128};
+        for (PacketIds.Entry entry : PacketIds.ENTRIES) {
+            for (int length : lengths) {
+                for (int round = 0; round < 3; round++) {
+                    byte[] junk = new byte[length];
+                    random.nextBytes(junk);
+                    parse(entry.type.asSubclass(IMessage.class), Unpooled.wrappedBuffer(junk));
+                }
+            }
+            // 极端长度前缀：全 FF / 全 7F / 全 0
+            for (int pattern : new int[] {0xFF, 0x7F, 0x00}) {
+                byte[] junk = new byte[64];
+                java.util.Arrays.fill(junk, (byte) pattern);
+                parse(entry.type.asSubclass(IMessage.class), Unpooled.wrappedBuffer(junk));
+            }
+            // 也测一下空包
+            parse(entry.type.asSubclass(IMessage.class), Unpooled.EMPTY_BUFFER);
+        }
+    }
+
+    /** 保证 {@code PacketWireTest.samples()} 覆盖了注册表里的每个包（属性测试不会悄悄漏包）。 */
+    @Test
+    public void everyRegisteredPacketHasASample() {
+        List<IMessage> samples = PacketWireTest.samples();
+        for (PacketIds.Entry entry : PacketIds.ENTRIES) {
+            boolean found = false;
+            for (IMessage sample : samples) {
+                if (sample.getClass() == entry.type) {
+                    found = true;
+                    break;
+                }
+            }
+            assertTrue("缺少样本：" + entry.name(), found);
+        }
     }
 }

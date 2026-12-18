@@ -26,8 +26,8 @@ import com.ginka.explainstone.logic.TrackNames;
 public final class CatalogScan {
 
     /**
-     * 一条扫描结果。`mtimeMs` 只参与指纹、不发客户端；`durationMs` 只走网络（目前恒为 0，
-     * 之后由上传方补报），**不参与指纹**——时长来自 `index.ndjson` 而不是目录本身。
+     * 一条扫描结果。`mtimeMs` 只参与指纹、不发客户端；`durationMs` 只是扫描时的占位（恒为 0，
+     * 时长以 `index.ndjson` 与 `OggDuration` 解析为准），**不参与指纹**——时长来自 `index.ndjson` 而不是目录本身。
      */
     public static final class Entry {
         public final String name;

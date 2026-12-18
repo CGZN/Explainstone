@@ -116,6 +116,13 @@ public final class Uploader {
         int phase = PHASE_CHECKING;
         long lastTick;
         /**
+         * 这一首的确认框**真的上过屏**没有（{@link #markConfirmShown} 置真）。
+         *
+         * <p>超时只对已上屏的队头生效：玩家开着背包 / 聊天时 {@code ClientSetup} 不弹框，
+         * 那段时间不能算进 60 秒——否则他还没见过框，任务就被静默取消了。
+         */
+        boolean confirmShown;
+        /**
          * "开始发片"这条日志打过了没有。
          *
          * <p>**聊天栏一条都不打**：进度由上传页的顶部行显示，聊天栏只留失败与排队这种"人必须知道"的事。
@@ -278,33 +285,59 @@ public final class Uploader {
      * 确认框**真的弹出来了**（{@code ClientSetup} 在 {@code displayGuiScreen} 之前调）。
      *
      * <p>超时要从"上屏"那一刻算：队头可能已经等了一会儿（玩家开着背包 / 聊天，界面没弹），
-     * 那段时间不该算进 60 秒——否则框还没出现就先被判超时了。
+     * 那段时间不该算进 60 秒——否则框还没出现就先被判超时了。因此同时把
+     * {@link Job#confirmShown} 置真；在它置真之前 {@link #tick()} 不判超时。
      */
     public static void markConfirmShown() {
         Job pending = confirmQueue.peekFirst();
         if (pending != null) {
+            pending.confirmShown = true;
             pending.lastTick = tick;
+        }
+    }
+
+    /**
+     * 当前待答队头的任务号（没有就返回 -1）。
+     *
+     * <p>界面把它带进 {@code ConfirmScreen}，回答时原样交回 {@link #answerConfirm(int, boolean)}：
+     * 这样可以认出"迟到的回答"——框还挂着，但队头已经换人或空了。
+     */
+    public static int confirmToken() {
+        Job pending = confirmQueue.peekFirst();
+        return pending == null ? -1 : pending.token;
+    }
+
+    /** 把下一首（如果有）作为新的队头：它还没上屏，超时从现在起不生效，等弹框时重新计。 */
+    private static void armConfirmHead() {
+        Job next = confirmQueue.peekFirst();
+        if (next != null) {
+            next.confirmShown = false;
+            next.lastTick = tick;
         }
     }
 
     /**
      * 回答确认框。{@code yes=false} 与超时走同一条路：**不传，队列继续**。
      *
+     * <p>{@code token} 必须等于当前队头的任务号：超时 / 被摘 / 已答之后才到的回答
+     * **静默丢弃**，不能记到下一首头上（旧实现按"队头现在是谁"来套，玩家晚点一下"否"
+     * 就把下一首取消了）。
+     *
      * <p>回答"传"的那一刻就**乐观抹掉账本那一条**（由 {@link #requestAccept} 做）：服务端收下之后
      * 必定抹掉它，而等下一份推送（最多 10 秒）才更新的话，这段时间里再点同一首还会被问一遍。
      *
      * <p>只有客户端主线程调（对话框按钮 / ESC）。
      */
-    public static void answerConfirm(boolean yes) {
-        Job pending = confirmQueue.pollFirst();
-        if (pending == null || !isLive(pending)) {
+    public static void answerConfirm(int token, boolean yes) {
+        Job pending = confirmQueue.peekFirst();
+        if (pending == null || pending.token != token) {
             return;
         }
-        // 下一条从现在起才"上屏"：它的超时也要从现在算，否则排队等了一会儿的第二条
-        // 会在第一条答完的那一瞬就被判超时（玩家根本没见过那个框）
-        Job next = confirmQueue.peekFirst();
-        if (next != null) {
-            next.lastTick = tick;
+        confirmQueue.pollFirst();
+        pending.confirmShown = false;
+        armConfirmHead();
+        if (!isLive(pending)) {
+            return;
         }
         if (yes) {
             pending.confirmed = true;
@@ -617,6 +650,7 @@ public final class Uploader {
         // 界面通道：等玩家在确认框里回答（ClientSetup 每 tick 看 confirmName()）。
         // **队里的那首也进这张表**：问的是"你刚点的这首"，与它有没有轮到发片无关
         fresh.phase = PHASE_WAIT_CONFIRM;
+        fresh.confirmShown = false;
         fresh.lastTick = tick;
         confirmQueue.addLast(fresh);
         Log.info("upload needs confirm name=" + fresh.name
@@ -683,6 +717,11 @@ public final class Uploader {
     private static UploadQuota.Verdict admit(long size) {
         long heldBytes = sessionBytes;
         int heldTracks = sessionTracks;
+        // 正在占通道的那一首也要算：只算"传成功的 + 队里的"会漏掉它
+        if (job != null) {
+            heldBytes += job.size;
+            heldTracks++;
+        }
         for (Job next : queue) {
             heldBytes += next.size;
             heldTracks++;
@@ -731,7 +770,14 @@ public final class Uploader {
         for (int i = 0; i < all.length; i++) {
             sizes[i] = all[i].size;
         }
-        int[] keepIndex = UploadQuota.keepable(sizes, sessionBytes, sessionTracks);
+        long heldBytes = sessionBytes;
+        int heldTracks = sessionTracks;
+        // 与 admit 同一口径：正在通道里的那一首也占着配额（见 UploadQuota.keepable 的 held 参数）
+        if (job != null) {
+            heldBytes += job.size;
+            heldTracks++;
+        }
+        int[] keepIndex = UploadQuota.keepable(sizes, heldBytes, heldTracks);
         if (keepIndex.length == all.length) {
             return 0;
         }
@@ -742,6 +788,9 @@ public final class Uploader {
                 keep.add(all[i]);
                 cursor++;
             } else {
+                // 被摘掉的任务如果还在等确认，必须同步从 confirmQueue 里摘掉：
+                // 否则确认框会对着一个已经不在队里的任务弹出来（回答也只会静默落空）
+                detach(all[i]);
                 Log.info("upload queue dropped name=" + all[i].name + " size=" + all[i].size
                     + " reason=quota");
             }
@@ -762,18 +811,31 @@ public final class Uploader {
         }
     }
 
+    /**
+     * 队头的确认超时了吗：只看**已上屏**的队头；超时就把它摘下、让下一首重新计时，并把它返回。
+     *
+     * <p>摘下来与报文案分开（返回给 {@link #tick()} 去取消），这样"什么时候算超时"可以脱离
+     * 界面文案单测——判据只有 {@link Job#confirmShown} 与 {@code tick - lastTick}。
+     */
+    static Job takeTimedOutConfirm() {
+        Job waiting = confirmQueue.peekFirst();
+        if (waiting == null || !waiting.confirmShown || tick - waiting.lastTick <= CONFIRM_TICKS) {
+            return null;
+        }
+        confirmQueue.pollFirst();
+        waiting.confirmShown = false;
+        armConfirmHead();
+        return waiting;
+    }
+
     /** 客户端每 tick 调一次（挂在 {@link SpeakerPlayback#tick()} 之后）。 */
     public static void tick() {
         tick++;
         // 待答的可能是**队里**那一首（点击即检查）：它不占通道，所以超时得在这里判，
-        // 不能只挂在当前任务上——不然一个没人回答的确认框会让整条队列永远等下去
-        Job waiting = confirmQueue.peekFirst();
-        if (waiting != null && tick - waiting.lastTick > CONFIRM_TICKS) {
-            confirmQueue.pollFirst();
-            Job next = confirmQueue.peekFirst();
-            if (next != null) {
-                next.lastTick = tick;
-            }
+        // 不能只挂在当前任务上——不然一个没人回答的确认框会让整条队列永远等下去。
+        // 只对**已上屏**的队头计时：还没弹过框（玩家开着背包/聊天）时不计时。
+        Job waiting = takeTimedOutConfirm();
+        if (waiting != null) {
             cancel(waiting, GuiText.format("msg.explainstone.upload.deleted_canceled",
                 waiting.name));
         }
@@ -1097,7 +1159,11 @@ public final class Uploader {
             job = null;
         }
         queue.remove(target);
-        confirmQueue.remove(target);
+        if (confirmQueue.remove(target)) {
+            target.confirmShown = false;
+            // 被摘掉的就是队头：队头换人了，新队头还没上屏（超时从弹框那一刻重算）
+            armConfirmHead();
+        }
     }
 
     private static void closeQuietly(Job current) {

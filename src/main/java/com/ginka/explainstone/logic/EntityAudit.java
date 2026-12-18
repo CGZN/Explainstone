@@ -14,7 +14,7 @@ import com.ginka.explainstone.media.TrackId;
  * 真索引；而"缺了一份该怎么办"本身只有三个输入：条目表、`store/` 当前的名字集合、原件还在不在。
  * 抽出来之后，下面这几条最容易写错的分支都能拿临时数据断言：
  * <ol>
- *   <li>**正在落地的不算缺**：{@code CatalogStore.copy} 先写 {@code <id>.ogg.copy} 再原子改名，
+ *   <li>**正在落地的不算缺**：{@code CatalogStore.copy} 先写 {@code <id>.ogg.ogg.copy} 再原子改名，
  *       中间那一瞬间 `store/` 里只有 `.copy`。把它当成"缺了"就会一边复制一边下架它自己；</li>
  *   <li>**原件在就绝不下架**：这才是"store/ 被当垃圾清了"时能自愈的那条路；</li>
  *   <li>**原件不在就立刻下架，且不受"每轮补几个"的名额限制**：下架只是改内存 + 落一次索引，

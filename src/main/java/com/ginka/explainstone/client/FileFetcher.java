@@ -211,11 +211,6 @@ public final class FileFetcher {
         sendNext(job);
     }
 
-    /** 有取回任务在进行吗（「全部缓存」靠它做到一次只推一首，不然会自己跟自己抢唯一的下载槽）。 */
-    public static boolean isBusy() {
-        return !JOBS.isEmpty();
-    }
-
     /** 这首已经在队列里了吗。 */
     public static boolean isActive(String track) {
         return track != null && JOBS.containsKey(track);

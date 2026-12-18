@@ -17,7 +17,7 @@ import net.minecraftforge.fml.common.FMLCommonHandler;
  * 这里每 200 tick 比一次版本号（{@link CatalogStore#deletedVersion()}），变了就把整份简表
  * 推给**在服的每个人**；没变就一个字节都不发。稳态下这条通道是安静的。
  *
- * <p><b>不需要"推送白名单"</b>：门槛是 {@code [5.0.0,6.0.0)}，能连上的对端都认识 27/28
+ * <p><b>不需要"推送白名单"</b>：门槛是 {@code [6.2.2,7.0.0)}，能连上的对端都认识 27/28
  * （判别器表里没有 27 的对端会被 FML 直接 {@code rejectHandshake}，那种版本连不上）。
  * 于是推送对象就是
  * "当前在服的每个人"，登录时也不必再等客户端先问一句。

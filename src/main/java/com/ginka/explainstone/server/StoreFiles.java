@@ -52,7 +52,7 @@ public final class StoreFiles {
     }
 
     /**
-     * 拷贝实体的中间文件后缀：`<id>.ogg.copy`。
+     * 拷贝实体的中间文件后缀 `.ogg.copy`：挂在完整实体名后，实际文件是 `<id>.ogg.ogg.copy`。
      *
      * <p>不以 `.ogg` 结尾，所以目录扫描看不见它；崩溃残留由 {@link #sweep} 挪进 `rejected/`
      * （启动 / 玩家进出时跑）。

@@ -88,7 +88,8 @@ public class PacketFileChunk implements IMessage {
         index = buffer.readInt();
         int length = buffer.readInt();
         if (length < 0 || length > ChunkPlan.CHUNK_BYTES) {
-            // 越界长度当空片：宁可让上层判失败，也不在这里分配可疑大小的数组
+            // 越界长度按畸形丢弃：既不分配可疑大小的数组，也不让上层把空片当合法数据
+            malformed = "片长度 " + length;
             data = new byte[0];
             return;
         }

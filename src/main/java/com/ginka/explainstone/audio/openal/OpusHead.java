@@ -7,7 +7,7 @@ import com.ginka.explainstone.audio.AudioException;
  *
  * <p>只解析"播放要用到的四样"：版本、声道数、{@code pre_skip}、{@code mapping family}。
  * **不解码、也不碰容器**，所以能脱离 Ogg 与 Concentus 直接单测——这两个字段一旦算错，
- * 表现是"开头短一截 / 结尾多一声"，比崩游戏难查得多（见 PLAN 的 U24 风险段）。
+ * 表现是"开头短一截 / 结尾多一声"，比崩游戏难查得多（见 PLAN §4.6 的音频约定）。
  *
  * <pre>
  *  0                   1                   2                   3

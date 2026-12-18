@@ -46,6 +46,31 @@ public class SpeakerTileEntityNbtTest {
             new ResourceLocation("explainstone", "speaker_nbt_test"));
     }
 
+    /**
+     * 同值 setter 不是配置变化：不置 {@code Configured}、也不广播（旧实现每次都 sync）。
+     * 用 NBT 里的 {@code Configured} 位当观察口；{@code setLastOperator} 只改字段（world 为 null 时
+     * sync 不会真广播），操作者同步由它自己负责——同值 setter 提前返回，不能指望它们补发。
+     */
+    @Test
+    public void sameValueSettersDoNotMarkConfiguredOrSync() {
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(new BlockPos(0, 64, 0));
+        tile.setVolume(SpeakerTileEntity.VOLUME_DEFAULT);
+        tile.setAudibleRange(SpeakerTileEntity.RANGE_DEFAULT);
+        tile.setMode(PlayMode.SEQUENCE);
+        assertFalse("传默认值不算改动配置",
+            tile.writeToNBT(new NBTTagCompound()).getBoolean("Configured"));
+
+        tile.setVolume(SpeakerTileEntity.VOLUME_DEFAULT - 1);
+        assertTrue("真的改了值才置 Configured",
+            tile.writeToNBT(new NBTTagCompound()).getBoolean("Configured"));
+
+        tile.setLastOperator("Alex");
+        assertEquals("Alex", tile.writeToNBT(new NBTTagCompound()).getString("LastOperator"));
+        tile.setLastOperator("Alex");
+        assertEquals("Alex", tile.writeToNBT(new NBTTagCompound()).getString("LastOperator"));
+    }
+
     @Test
     public void roundTripKeepsEveryField() {
         SpeakerTileEntity source = new SpeakerTileEntity();
@@ -180,5 +205,41 @@ public class SpeakerTileEntityNbtTest {
         restored.readFromNBT(tag);
 
         assertTrue(restored.tracks().isEmpty());
+    }
+
+    /**
+     * 提交同一份列表不该抬 {@code listVersion}（否则客户端会被白拉一遍名单）；
+     * 内容真的变了才 +1。
+     */
+    @Test
+    public void sameTracksDoNotBumpListVersion() {
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(new BlockPos(0, 64, 0));
+        tile.setTracks(Arrays.asList("a.ogg", "b.ogg"));
+        int afterFirst = tile.listVersion();
+        tile.setTracks(Arrays.asList("a.ogg", "b.ogg"));
+        assertEquals("同名同序的重复提交不涨版本", afterFirst, tile.listVersion());
+        tile.setTracks(Arrays.asList("b.ogg", "a.ogg"));
+        assertEquals("顺序变了算内容变化", afterFirst + 1, tile.listVersion());
+    }
+
+    /**
+     * 服务端读不出文件时的兜底只作用在方块时间轴：同一个方块只认第一个有效值，
+     * 越界值（0 / 超上限）忽略；不再写全局索引（那头由 CatalogStore 的权威路径负责）。
+     */
+    @Test
+    public void fallbackDurationKeepsFirstValidReport() {
+        SpeakerTileEntity tile = new SpeakerTileEntity();
+        tile.setPos(new BlockPos(0, 64, 0));
+        tile.setTracks(Arrays.asList("unknown.ogg"));
+        assertEquals(0L, tile.durationMs());
+        tile.reportDuration(0);
+        assertEquals("0 tick 不是有效值", 0L, tile.durationMs());
+        tile.reportDuration(240); // 12 秒
+        assertEquals(12_000L, tile.durationMs());
+        tile.reportDuration(36_000); // 30 分钟：不得覆盖首个有效值
+        assertEquals(12_000L, tile.durationMs());
+        tile.reportDuration(40); // 2 秒：也不得覆盖
+        assertEquals(12_000L, tile.durationMs());
     }
 }

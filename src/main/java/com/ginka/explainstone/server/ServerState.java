@@ -1,5 +1,6 @@
 package com.ginka.explainstone.server;
 
+import com.ginka.explainstone.net.PacketSpeakerAction;
 import com.ginka.explainstone.util.Log;
 
 /**
@@ -79,6 +80,13 @@ public final class ServerState {
             @Override
             public void run() {
                 DeletedSync.reset();
+            }
+        });
+        resetQuietly("heavy action throttle", new Runnable() {
+            @Override
+            public void run() {
+                // 上一个世界点过重扫 / 认领的 10 秒冷却，不该拦新存档里的同一操作
+                PacketSpeakerAction.resetHeavyActionThrottle();
             }
         });
         Log.info("server state reset (stopping)");

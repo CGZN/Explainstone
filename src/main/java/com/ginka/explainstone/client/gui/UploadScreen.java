@@ -419,13 +419,16 @@ public class UploadScreen extends GuiScreen {
         if (!fits()) {
             return;
         }
-        // 上一次传完（不论成败）就把名字记进"失败过"，下次再传显示「重传中」
-        String uploading = Uploader.uploadingName();
-        if (wasBusy && uploading == null && lastUploading != null) {
+        // 上一次传完（不论成败）就把名字记进"失败过"，下次再传显示「重传中」。
+        // 这里看的是 currentName（通道里占着位置的那首，**从算哈希起**就有名字）而不是
+        // uploadingName：后者只在发片阶段非空，服务端在受理前就拒掉（重名 / 配额 / 超限）
+        // 的失败永远到不了那里，会被漏记。
+        String active = Uploader.currentName();
+        if (wasBusy && active == null && lastUploading != null) {
             failed.add(lastUploading);
         }
-        wasBusy = uploading != null;
-        lastUploading = uploading;
+        wasBusy = active != null;
+        lastUploading = active;
 
         long now = mc.world == null ? 0L : mc.world.getTotalWorldTime();
         if (now >= nextRefresh) {

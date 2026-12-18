@@ -61,15 +61,15 @@ public class PacketSpeakerAction implements IMessage {
     /** 停止：位置归零。 */
     public static final byte STOP = 7;
     /**
-     * 客户端上报当前曲目的总 tick 数（**只是兜底**）。
+     * 客户端上报当前曲目的总 tick 数（**只兜底，且只作用于这个方块**）。
      *
      * <p>时长优先由服务端从 `store/&lt;id&gt;.ogg` 的 Ogg 页头/granule 算（{@code OggDuration}）：
-     * 服务端读文件就能知道，不再依赖客户端声明；只有文件读不出时长时，才把这条上报的首个有效值
-     * 写进 {@code index.ndjson}（{@code durationMs}，重启不丢）。**只认第一个有效值**，
-     * 后来者无论更大更小都不能覆盖——否则任何 48 格内的玩家都能把任意曲目钉到 30 分钟上限。
+     * 服务端读文件就能知道，客户端报什么都不作数（索引里的旧值也会按文件值改正）。
      *
-     * <p>收到后由 {@code TimelineTicker} 把权威时长分发给同一首曲目的每个方块——只写上报的
-     * 那一个方块是不够的，其余方块永远不换歌。
+     * <p><b>服务端读不出文件时，这个上报不写全局索引</b>：只交给当前方块自己的时间轴
+     * （{@code tile.reportDuration}，同一方块只认第一个有效值）。48 格内任何玩家都能伪造
+     * 这个数，不能让它变成全服的持久事实（写进 {@code index.ndjson} 会让所有引用这首曲目的
+     * 方块一起用上伪造时长）。
      */
     public static final byte REPORT_DURATION = 8;
     /**
@@ -445,7 +445,7 @@ public class PacketSpeakerAction implements IMessage {
                 }
                 // 界面不做乐观更新（PLAN 4.7）：只认这条回执才把草稿转正。
                 // 回**清洗过**的结果（去重、限长、非法名已丢），客户端直接采信。
-                ModNetwork.sendTo(player, new PacketPlaylistCommitted(pos, tile.tracks()));
+                sendPlaylistCommitted(player, pos, tile.tracks());
                 break;
             }
             case SET_VOLUME:
@@ -483,7 +483,7 @@ public class PacketSpeakerAction implements IMessage {
                         + pos + " by=" + player.getName() + " n=" + incoming.size());
                     startPlayback(player, world, pos, state, tile, incoming);
                     // 仍然回执：界面在等它把"提交中…"结束掉（单点 PLAY 不发回执，因为它不等）
-                    ModNetwork.sendTo(player, new PacketPlaylistCommitted(pos, tile.tracks()));
+                    sendPlaylistCommitted(player, pos, tile.tracks());
                     break;
                 }
                 long now = world.getTotalWorldTime();
@@ -499,7 +499,7 @@ public class PacketSpeakerAction implements IMessage {
                     + " by=" + player.getName() + " 现 " + tile.tracks().size() + " 首，从第一首「"
                     + tile.currentTrack() + "」开头");
                 setPlaying(world, pos, state, true, player.getName());
-                ModNetwork.sendTo(player, new PacketPlaylistCommitted(pos, tile.tracks()));
+                sendPlaylistCommitted(player, pos, tile.tracks());
                 break;
             }
             case PAUSE:
@@ -558,16 +558,15 @@ public class PacketSpeakerAction implements IMessage {
                     break;
                 }
                 // 先让索引决定权威值：服务端能从 store/<id>.ogg 页头算出时长时，客户端报的数
-                // 一概不作数（索引里旧值被写坏也会被改正）；只有读不出文件时才用首个有效上报。
-                CatalogStore.reportDuration(reporting,
-                    (long) value * PlaybackTimeline.MILLIS_PER_TICK);
+                // 一概不作数（索引里旧值被写坏也会被改正）；服务端读不出文件时 syncDurationFromFile
+                // 不写全局索引，这里只把上报值交给当前方块的时间轴（每方块只认首个有效值）。
+                CatalogStore.syncDurationFromFile(reporting);
                 int authoritativeTicks = CatalogStore.durationTicksOf(reporting);
                 if (authoritativeTicks > 0) {
                     // 本方块以索引里的权威值为准（含向下修正旧版本只增不减写坏的值）
                     tile.applyKnownDuration(authoritativeTicks);
                 } else {
-                    // 列表外的名字（服务端没有这个文件/无法解析）：时长只留在本方块时间轴，
-                    // 且同样只认第一个有效上报（reportDuration 不再朝更长覆盖）
+                    // 列表外的名字，或文件读不出时长：只在当前方块时间轴上兜底（不落索引）
                     tile.reportDuration(value);
                 }
                 break;
@@ -754,6 +753,16 @@ public class PacketSpeakerAction implements IMessage {
     }
 
     /**
+     * 服务端关停 / 换存档：清掉重活节流的时间戳。
+     *
+     * <p>它是 {@code static}，不清的话上一个世界刚点过重扫，新存档 10 秒内的重扫 / 认领会被
+     * 当成"冷却中"静默丢掉（与其它跨世界不带状态的规矩一致，见 {@code ServerState}）。
+     */
+    public static void resetHeavyActionThrottle() {
+        heavyActionNextAtMs = 0L;
+    }
+
+    /**
      * 动作号是不是我们认识的。
      *
      * <p>0/1/2/3/5/6/7/8/9/10/14/15/16/17 有效；4（`CYCLE_MODE`）已退役，11/12/13 留给 U18/U19。
@@ -805,6 +814,22 @@ public class PacketSpeakerAction implements IMessage {
         Log.warn("拒收动作包 player=" + player.getName() + " pos=" + pos
             + " action=" + action + " code=" + code + " detail=" + detail);
         ModNetwork.sendTo(player, new PacketRejected(code, detail));
+    }
+
+    /**
+     * 发回执（{@code PacketPlaylistCommitted}）。回执带整份清洗后的列表，满编时约 98 KB；
+     * 与名单推送共用每玩家每 tick 的响应额度（{@link ChunkBudget#allowListResponse}），
+     * 超额时静默丢弃——正常一次提交远在额度内，只有刷包才会被挡（客户端按 5 秒超时收场）。
+     */
+    private static void sendPlaylistCommitted(EntityPlayerMP player, BlockPos pos,
+                                              List<String> tracks) {
+        int bytes = PacketPlaylistCommitted.wireBytes(tracks);
+        if (!ChunkBudget.allowListResponse(player.getUniqueID(), bytes)) {
+            Log.debug("playlist committed throttled player=" + player.getName()
+                + " pos=" + pos + " bytes=" + bytes);
+            return;
+        }
+        ModNetwork.sendTo(player, new PacketPlaylistCommitted(pos, tracks));
     }
 
     /** {@code playing} 只由服务端写（决策 B），客户端通过包请求，不能直接改 blockstate。 */

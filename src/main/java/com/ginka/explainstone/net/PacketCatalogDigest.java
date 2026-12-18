@@ -10,6 +10,7 @@ import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.server.CatalogStore;
+import com.ginka.explainstone.server.ChunkBudget;
 import com.ginka.explainstone.util.Log;
 
 import io.netty.buffer.ByteBuf;
@@ -103,6 +104,9 @@ public class PacketCatalogDigest implements IMessage {
      * <p>过滤在这里、不在客户端：读不懂 {@code codec} 的客户端，发下去只会得到"看得到点不开"。
      * 规则本身在 {@link CatalogFilter}（纯逻辑 + 单测），这里只负责"藏了几首"落一行日志。
      *
+     * <p>每个玩家每 tick 能发几条请求由 {@code ChunkBudget.allowMeta} 限；同一目录版本
+     * 最短 1 秒才重发一次整份列表（{@link ChunkBudget#allowCatalogFull}）。
+     *
      * @param knownVersion 客户端手上的版本；不知道时传 {@code Integer.MIN_VALUE}
      * @param capabilities 客户端能力位（{@link Capability}）；老客户端的请求读不到 → 0 → 藏起 Opus
      */
@@ -123,6 +127,15 @@ public class PacketCatalogDigest implements IMessage {
         int version = CatalogStore.version();
         if (version == knownVersion) {
             ModNetwork.sendTo(player, new PacketCatalogDigest(version, UNCHANGED, 0, null));
+            return;
+        }
+        // 同版本的整份列表退避：正常客户端拿到这一版就会把 knownVersion 更新过来；
+        // 同版本还在 1 秒内反复要全量（伪造旧 knownVersion）的，回什么都不划算——静默丢弃，
+        // 2 秒一轮的正常兜底轮询会在冷却之后自然放行。目录真的变了（version 不同）立即放行。
+        if (!ChunkBudget.allowCatalogFull(player.getUniqueID(), version,
+            System.currentTimeMillis())) {
+            Log.debug("catalog full throttled player=" + player.getName()
+                + " version=" + version);
             return;
         }
         List<TrackEntry> catalog = CatalogStore.entries();
@@ -213,7 +226,8 @@ public class PacketCatalogDigest implements IMessage {
                 id = TrackId.parseOrNull(ByteBufUtils.readUTF8String(buffer));
                 name = ByteBufUtils.readUTF8String(buffer);
                 size = buffer.readLong();
-                // 时长：服务端不解码，上传方补报之前恒为 0（之后会把它写进索引）
+                // 时长：服务端从 Ogg 页头解析后写进索引；解析不出时保持 0（客户端上报只在方块
+                // 自己的时间轴上兜底，不再写回全局索引，见 CatalogStore.syncDurationFromFile）
                 durationMs = buffer.readLong();
                 // 这个字节是必需的：读不到就是畸形包
                 if (!buffer.isReadable(1)) {

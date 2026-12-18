@@ -7,8 +7,8 @@ package com.ginka.explainstone.media;
  * 同步时不需要两套模型。
  *
  * <p><b>时长从哪来</b>：服务端不解码音频，但能从 {@code store/<id>.ogg} 的 Ogg 页头/granule
- * 算出时长（{@link OggDuration}，不需要 JOrbis）。只有文件读不出时才回落到客户端首报
- * （{@link #MIN_DURATION_MS}..{@link #MAX_DURATION_MS} 区间校验后只认第一个有效值）。
+ * 算出时长（{@link OggDuration}，不需要 JOrbis）。读不出时索引保持未知或旧值——客户端上报
+ * 只作用于方块自己的时间轴，不再写进这里（6.2.10 起）。
  * 时长只用于"曲末推进"和进度条总长。
  *
  * <p>不可变对象：索引发生变化时换一个新实例，旧实例继续被正在播的会话安全引用。
@@ -17,7 +17,7 @@ public final class TrackEntry {
 
     /** 1 秒。比这更短的曲子当作"时长未知/异常"，避免服务端每几 tick 就推进一次。 */
     public static final long MIN_DURATION_MS = 1000L;
-    /** 30 分钟。超过就当上传方算错了（同时兜住 NBT / 包的数值范围）。 */
+    /** 30 分钟。超过就当异常时长丢弃（同时兜住 NBT / 包的数值范围）。 */
     public static final long MAX_DURATION_MS = 30L * 60L * 1000L;
 
     private final TrackId id;
@@ -94,7 +94,7 @@ public final class TrackEntry {
         return codec == Codec.OPUS;
     }
 
-    /** 同一 id 换时长（上传方后来补报了时长）。名字、体积、编码不变。 */
+    /** 同一 id 换时长（服务端重新解析页头得到权威值后回写）。名字、体积、编码不变。 */
     public TrackEntry withDuration(long newDurationMs) {
         return new TrackEntry(id, name, sizeBytes, newDurationMs, codec);
     }

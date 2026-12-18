@@ -191,7 +191,7 @@ public class PacketWireTest {
      *
      * <p>填满是有意的：默认值（0 / 空串 / 空表）往返也"相等"，但它们证明不了"这个字段真的上线了"。
      */
-    private static List<IMessage> samples() {
+    static List<IMessage> samples() {
         List<IMessage> samples = new ArrayList<IMessage>();
         BlockPos pos = new BlockPos(12, 64, -7);
         TrackId id = id();

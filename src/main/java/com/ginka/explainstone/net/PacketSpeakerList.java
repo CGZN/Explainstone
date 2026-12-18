@@ -6,7 +6,9 @@ import java.util.Collections;
 import java.util.List;
 
 import com.ginka.explainstone.media.CatalogBatch;
+import com.ginka.explainstone.server.ChunkBudget;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
+import com.ginka.explainstone.util.Log;
 
 import io.netty.buffer.ByteBuf;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -24,6 +26,11 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  * <p><b>版本语义</b>：{@code listVersion} 由方块实体在列表变化时递增，服务端重启后从 1 重新开始。
  * 客户端收到快照发现版本与自己手上的不同，就发一条 {@code REQUEST_LIST} 来要；
  * 拿到的每一批按 {@code offset == 已收条数} 拼接，收满 {@code total} 才算完整。
+ *
+ * <p><b>只按需发给请求者</b>：名单变化不再由服务端主动推给 64 格内的每个玩家（那会把一条
+ * 改名单的包放大成 N 份 ~98 KB），客户端看快照里的版本决定要不要拉；拉取本身受每玩家
+ * 每 tick 的响应额度限制（{@link ChunkBudget#allowListResponse}：最多 2 条、128 KB）。
+ * 超额的请求静默丢弃，客户端按版本在 2 秒后重试（见 {@code ClientSpeakerCache}）。
  *
  * <p><b>单个名字的长度前缀用 int</b>，不是 {@code writeUTF8String} 的 2 字节 varint：
  * 那边 16383 字节封顶、超了抛异常（见 {@link PacketSpeakerAction} 的同一条说明）。
@@ -102,12 +109,25 @@ public class PacketSpeakerList implements IMessage {
         List<String> all = tile.tracks();
         int version = tile.listVersion();
         if (all.isEmpty()) {
+            if (!ChunkBudget.allowListResponse(player.getUniqueID(), 24)) {
+                Log.debug("speaker list throttled player=" + player.getName() + " pos=" + at);
+                return;
+            }
             ModNetwork.sendTo(player, new PacketSpeakerList(at, version, 0, 0, null));
             return;
         }
         long[] costs = new long[all.size()];
+        long totalCost = 24L;
         for (int i = 0; i < all.size(); i++) {
             costs[i] = costOf(all.get(i));
+            totalCost += costs[i];
+        }
+        // 先扣响应额度再分批构造：超额时连包都不造（每个玩家每 tick 的名单类出站有上界）
+        int wire = (int) Math.min(Integer.MAX_VALUE, totalCost);
+        if (!ChunkBudget.allowListResponse(player.getUniqueID(), wire)) {
+            Log.debug("speaker list throttled player=" + player.getName()
+                + " pos=" + at + " bytes=" + wire);
+            return;
         }
         for (int[] batch : CatalogBatch.plan(costs, MAX_PAYLOAD, MAX_NAMES_PER_PACKET)) {
             // **必须拷一份**：{@code all} 是方块实体那张活表（{@code unmodifiableList} 只挡写、不挡变），

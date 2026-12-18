@@ -1,6 +1,7 @@
 package com.ginka.explainstone.server;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
@@ -17,10 +18,11 @@ import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.testutil.ConfigDirRule;
 
 /**
- * 时长上报的信任边界：
+ * 时长的信任边界：
  * <ul>
- *   <li>服务端能从 {@code store/<id>.ogg} 页头算时长时，客户端报什么都不作数（也不能把已有值顶大）；</li>
- *   <li>服务端读不出时长时，只认第一个有效上报，后来的更大/更小值都不能覆盖。</li>
+ *   <li>服务端能从 {@code store/&lt;id&gt;.ogg} 页头算时长时，以文件为权威值，同步入口可校正索引；</li>
+ *   <li>服务端读不出时长时，客户端上报**不写全局索引**（只由 {@code REPORT_DURATION} 分支
+ *       交给当前方块自己的时间轴兜底），索引保持 0 或旧值，反复上报也不会被写成 30 分钟。</li>
  * </ul>
  */
 public class DurationReportTest {
@@ -121,15 +123,15 @@ public class DurationReportTest {
         TrackEntry entry = entryOf("five.ogg");
         assertEquals("文件页头算出的 5 秒应直接进索引", 5_000L, entry.durationMs());
 
-        // 任意玩家上报 30 分钟上限 / 更短值：都不能改动服务端算出的权威时长
-        assertTrue(CatalogStore.reportDuration("five.ogg", 1_800_000L));
+        // 上报到达触发"按文件同步"：文件解析出的权威值保持 5 秒，不受任何客户端值影响
+        assertTrue(CatalogStore.syncDurationFromFile("five.ogg"));
         assertEquals(5_000L, entryOf("five.ogg").durationMs());
-        assertTrue(CatalogStore.reportDuration("five.ogg", 1_000L));
+        assertTrue(CatalogStore.syncDurationFromFile("five.ogg"));
         assertEquals(5_000L, entryOf("five.ogg").durationMs());
     }
 
     @Test
-    public void firstClientReportWinsWhenServerCannotParseDuration() throws Exception {
+    public void clientReportNeverPersistsWhenServerCannotParseDuration() throws Exception {
         TrackId id = TrackId.parseOrNull(HEX_B);
         byte[] bytes = vorbisPage(0, 0L); // 页结构认得出 Vorbis，但采样率 0 => 解析不出时长
         writeStore(HEX_B, bytes);
@@ -137,13 +139,10 @@ public class DurationReportTest {
             "uuid-b", 1L, true);
         assertEquals(0L, entryOf("unknown.ogg").durationMs());
 
-        assertTrue(CatalogStore.reportDuration("unknown.ogg", 12_000L));
-        assertEquals(12_000L, entryOf("unknown.ogg").durationMs());
-
-        // 旧实现"只朝更长修正"：第二条 30 分钟会把值永久顶到上限。现在只认第一个。
-        assertTrue(CatalogStore.reportDuration("unknown.ogg", 1_800_000L));
-        assertEquals(12_000L, entryOf("unknown.ogg").durationMs());
-        assertTrue(CatalogStore.reportDuration("unknown.ogg", 3_000L));
-        assertEquals(12_000L, entryOf("unknown.ogg").durationMs());
+        // 解析不出：同步入口返回 false，索引保持 0，不再写"首个客户端上报值"
+        assertFalse(CatalogStore.syncDurationFromFile("unknown.ogg"));
+        assertEquals("客户端上报不得持久成全局索引时长", 0L, entryOf("unknown.ogg").durationMs());
+        assertFalse(CatalogStore.syncDurationFromFile("unknown.ogg"));
+        assertEquals(0L, entryOf("unknown.ogg").durationMs());
     }
 }

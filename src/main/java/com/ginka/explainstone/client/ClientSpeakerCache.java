@@ -207,6 +207,8 @@ public final class ClientSpeakerCache {
         List<String> lastComplete = Collections.<String>emptyList();
         /** 已经为哪个版本发过请求；{@code -1} = 没发过。 */
         int requestedVersion = -1;
+        /** 服务端快照里最新看到的版本（想拉到这一版；0 = 还没有人说要）。 */
+        int wantedVersion;
         long requestedAtMs;
 
         boolean complete() {
@@ -219,8 +221,25 @@ public final class ClientSpeakerCache {
         }
     }
 
-    /** 同版本请求的最小间隔：丢包/畸形批次之后靠它重试，又不至于每收到一份快照就发一条。 */
-    private static final long LIST_RETRY_MS = 2000L;
+    /**
+     * 同一个方块两次 {@code REQUEST_LIST} 的最小间隔（毫秒）：丢包 / 畸形批次之后靠它重试，
+     * 又保证**版本连续变化时也不会每个版本各发一条**——正常改一次名单 2 秒内就能拉到，
+     * 有人狂改时这里最多每 2 秒问一次最新的那一版（由 {@link #tick()} 补发）。
+     */
+    static final long LIST_REQUEST_INTERVAL_MS = 2000L;
+
+    /** 发一条名单请求的出口；单测可以换成记录器（不经过 {@code ModNetwork}）。 */
+    interface RequestSender {
+        void sendRequest(BlockPos pos);
+    }
+
+    /** 生产环境的出口：往服务端发 {@code REQUEST_LIST}。 */
+    static RequestSender SENDER = new RequestSender() {
+        @Override
+        public void sendRequest(BlockPos pos) {
+            ModNetwork.sendToServer(PacketSpeakerAction.requestList(pos));
+        }
+    };
 
     /** 上限：一个存档玩久了会路过大几百个方块，不封顶就是慢性泄漏（每条几百字节，但只增不减）。 */
     private static final int MAX_ENTRIES = 512;
@@ -295,6 +314,8 @@ public final class ClientSpeakerCache {
             list.names.clear();
             list.total = Math.max(0, message.total());
             list.requestedVersion = -1;
+            list.wantedVersion = list.version;
+            list.requestedAtMs = 0L;
             requestListIfStale(key, list.version);
             return;
         }
@@ -304,6 +325,7 @@ public final class ClientSpeakerCache {
             // 拼完整了才成为"可以对外用的那一份"：半份名单会把 current 夹到错误的序号上，
             // 于是界面显示错名字、引擎以为换歌而重建声源
             list.lastComplete = Collections.unmodifiableList(new ArrayList<String>(list.names));
+            list.wantedVersion = message.version();
             Snapshot current = CACHE.get(key);
             if (current != null) {
                 CACHE.put(key, current.withTracks(list.lastComplete));
@@ -326,25 +348,63 @@ public final class ClientSpeakerCache {
         return list == null ? Collections.<String>emptyList() : list.usable();
     }
 
-    /** 版本不对就发一条 {@code REQUEST_LIST}；同一版本 2 秒内不重复发。 */
-    private static void requestListIfStale(BlockPos pos, int version) {
+    /**
+     * 收到快照：版本对不上就记下"想拉到这一版"，并按间隔节流发 {@code REQUEST_LIST}。
+     * 同一版本 2 秒内不重复发；版本连续变化也只会在间隔到点后要最新的一版（见 {@link #tick()}）。
+     */
+    static void requestListIfStale(BlockPos pos, int version) {
+        requestListIfStale(pos, version, System.currentTimeMillis());
+    }
+
+    /** 同上，但由调用方给出现在时刻（毫秒），单测可喂假时钟。 */
+    static void requestListIfStale(BlockPos pos, int version, long nowMs) {
         if (version <= 0) {
             return;
         }
         TrackList list = LISTS.get(pos);
-        if (list != null && list.version == version && list.complete()) {
+        if (list == null) {
+            list = new TrackList();
+            LISTS.put(pos, list);
+        }
+        list.wantedVersion = version;
+        maybeRequestList(pos, list, nowMs);
+    }
+
+    /**
+     * 每个客户端 tick 调一次：对"想要的版本还没拼完整、且距上次请求已满间隔"的方块补发一次请求。
+     * 没有这一拍，节流期间到的最后一个版本可能不再有快照来触发请求，名单就会一直缺着。
+     */
+    public static void tick() {
+        tick(System.currentTimeMillis());
+    }
+
+    /** 同上，单测可喂假时钟。 */
+    static void tick(long nowMs) {
+        for (Map.Entry<BlockPos, TrackList> entry : LISTS.entrySet()) {
+            TrackList list = entry.getValue();
+            if (list != null) {
+                maybeRequestList(entry.getKey(), list, nowMs);
+            }
+        }
+    }
+
+    private static void maybeRequestList(BlockPos pos, TrackList list, long nowMs) {
+        int wanted = list.wantedVersion;
+        if (wanted <= 0) {
             return;
         }
-        long nowMs = System.currentTimeMillis();
-        if (list != null && list.requestedVersion == version
-            && nowMs - list.requestedAtMs < LIST_RETRY_MS) {
+        if (list.version == wanted && list.complete()) {
             return;
         }
-        TrackList target = list == null ? new TrackList() : list;
-        target.requestedVersion = version;
-        target.requestedAtMs = nowMs;
-        LISTS.put(pos, target);
-        ModNetwork.sendToServer(PacketSpeakerAction.requestList(pos));
+        if (list.requestedAtMs > 0L
+            && nowMs - list.requestedAtMs < LIST_REQUEST_INTERVAL_MS) {
+            // 节流窗口内：不发新请求；想要的版本已记在 wantedVersion，等 tick 到点后拉最新
+            return;
+        }
+        list.requestedVersion = wanted;
+        list.requestedAtMs = nowMs;
+        LISTS.put(pos, list);
+        SENDER.sendRequest(pos);
     }
 
     public static Snapshot get(BlockPos pos) {

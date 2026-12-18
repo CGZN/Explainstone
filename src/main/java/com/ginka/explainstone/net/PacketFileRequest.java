@@ -82,17 +82,17 @@ public class PacketFileRequest implements IMessage {
      *
      * <p>读文件是阻塞 IO，而且**每一片都要读一次**（不是"只在该玩家第一次需要这首时"）。
      * 正常客户端一片一回、一台设备一个在途请求；改过的客户端可以按网络速度刷包，所以这里按玩家
-     * 每 tick 限个数（见 {@link ChunkBudget}）。超额**静默丢弃**：回一句"没有"会让客户端把这首
-     * 记成 60 秒内不存在，那是误伤。
+     * 每 tick 限个数（见 {@link ChunkBudget}）。**畸形 id 也先扣下载额度**：否则可以靠非法 id
+     * 白刷回包。超额**静默丢弃**：回一句"没有"会让客户端把这首记成 60 秒内不存在，那是误伤。
      */
     public static void apply(EntityPlayerMP player, PacketFileRequest message) {
+        if (!ChunkBudget.allowDownload(player.getUniqueID())) {
+            return;
+        }
         TrackId id = message.trackId();
         if (id == null) {
             // 畸形 id：明确回一句"没有"，别让客户端干等满 5 秒超时
             ModNetwork.sendTo(player, PacketFileChunk.missing(message.rawId()));
-            return;
-        }
-        if (!ChunkBudget.allowDownload(player.getUniqueID())) {
             return;
         }
         AudioStore.send(player, id, message.index());

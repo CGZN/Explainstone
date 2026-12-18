@@ -19,6 +19,9 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  *
  * <p>{@link #code} 是机器判定的部分，{@link #detail} 只用来填提示语的参数（数字或原始名字），
  * **语言中立**——文案在 lang 里，别把中文写进协议。判定逻辑不许读 detail。
+ *
+ * <p>**不带坐标**：客户端把"最近一次发出的操作目标"记在 {@code logic/RejectGate}，界面只认
+ * 目标与当前方块一致的拒收（不为此改线格式、不动协议号）。
  */
 public class PacketRejected implements IMessage {
 

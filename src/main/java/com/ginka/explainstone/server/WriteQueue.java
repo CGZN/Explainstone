@@ -151,6 +151,13 @@ public final class WriteQueue {
     /** 这个槽的基线丢了、全量重写还没提交（见 {@link #rebuildNeeded}）。 */
     private static final boolean[] REBUILD = new boolean[SLOTS];
     /**
+     * 这个槽因为"盘上文件比基线小"被退回（追加写不进去），正在等整份重写。
+     *
+     * <p>与 {@link #REBUILD} 区分：编码失败也会置 REBUILD（让看门狗拍全量），但那种槽后续的
+     * 追加仍然写得出去，停服冲洗不能跳过它。只有基线丢失退回的槽才该跳过（否则热循环）。
+     */
+    private static final boolean[] BASELINE_STUCK = new boolean[SLOTS];
+    /**
      * 迁移完成后要删掉的旧格式文件。
      *
      * <p>**不能提交完就删**：迁移时 ndjson 还一个字节都没有，压缩任务只是排进队里。这时候删
@@ -306,6 +313,7 @@ public final class WriteQueue {
             // 快照本身就是全量，写出去之后基线自然重建（大小在写成功时更新）；
             // 这里先清标记，避免 flushDeferred 每个看家节拍都再提交一份同样的快照
             REBUILD[slot] = false;
+            BASELINE_STUCK[slot] = false;
             if (urgent) {
                 WHEN[slot].touchNow(now);
             } else {
@@ -352,6 +360,7 @@ public final class WriteQueue {
         int slot = kind.ordinal();
         synchronized (LOCK) {
             REBUILD[slot] = false;
+            BASELINE_STUCK[slot] = false;
             if (COMPACT[slot] != null || COMPACTING[slot] || APPEND[slot].size() > 0) {
                 // 这一份正有内容在排队：现在读到的大小**不是**写完之后的大小（压缩会把它改小、
                 // 追加会把它改大）。让写线程在写成功那一刻记——它记的才是准的。
@@ -443,6 +452,11 @@ public final class WriteQueue {
                 // 关服不等它，但也不该为了它多等 5 秒（重试一次还是失败就会放弃，见 loop）
                 long now = System.currentTimeMillis();
                 for (int i = 0; i < SLOTS; i++) {
+                    if (waitingForRewrite(i)) {
+                        // 这个槽已判"追加不能写、必须整份重写"：flush 再把它拉回现在只会把退回来的
+                        // 追加反复重试（热循环刷日志到超时）。交快照是调用方的事，这里不等它。
+                        continue;
+                    }
                     if (WHEN[i].isPending()) {
                         WHEN[i].touchNow(now);
                         continue;
@@ -459,7 +473,7 @@ public final class WriteQueue {
                         }
                     }
                 }
-                if (inFlight == 0 && !anyPending() && !hasUnwritten(gaveUp)) {
+                if (inFlight == 0 && !anyPending(true) && !hasUnwritten(gaveUp, true)) {
                     return;
                 }
                 LOCK.notifyAll();
@@ -499,12 +513,20 @@ public final class WriteQueue {
     /**
      * "有东西没写出去"：累积器里还有字节，或槽里压着一份压缩失败的全量。
      *
-     * <p>{@code gaveUp} 为 {@code null} 表示不排除任何槽；否则跳过已经放弃的那些。
-     * 调用方必须持有 {@link #LOCK}。
+     * <p>{@code gaveUp} 为 {@code null} 表示不排除任何槽；{@code skipRewrite} 为真时跳过
+     * {@link #waitingForRewrite(int)} 的槽（停服冲洗不等"必须整份重写"的槽）。调用方必须持有
+     * {@link #LOCK}。
      */
     private static boolean hasUnwritten(boolean[] gaveUp) {
+        return hasUnwritten(gaveUp, false);
+    }
+
+    private static boolean hasUnwritten(boolean[] gaveUp, boolean skipRewrite) {
         for (int i = 0; i < SLOTS; i++) {
             if (gaveUp != null && gaveUp[i]) {
+                continue;
+            }
+            if (skipRewrite && waitingForRewrite(i)) {
                 continue;
             }
             if (APPEND[i].size() > 0 || COMPACT[i] != null) {
@@ -512,6 +534,16 @@ public final class WriteQueue {
             }
         }
         return false;
+    }
+
+    /**
+     * 这个槽是不是"追加已被判不能写、正在等调用方交整份重写"（调用方必须持有 {@link #LOCK}）。
+     *
+     * <p>{@link #REBUILD} 置位后调用方会很快通过 {@link #compact} 交快照（那里会清掉标记）；
+     * 在这之前对它再调 {@code touchNow} 只会让写线程立刻取走、立刻退回，形成热循环。
+     */
+    private static boolean waitingForRewrite(int slot) {
+        return BASELINE_STUCK[slot] && COMPACT[slot] == null && !COMPACTING[slot];
     }
 
     /** 一个待写任务：压缩（全量）或追加（增量）。 */
@@ -536,7 +568,18 @@ public final class WriteQueue {
 
     /** 调用方必须持有 {@link #LOCK}。 */
     private static boolean anyPending() {
+        return anyPending(false);
+    }
+
+    /**
+     * 调用方必须持有 {@link #LOCK}。{@code skipRewrite} 为真时忽略等整份重写的槽
+     * （它们的重试由 5 秒后那一次兜底，停服冲洗不追着它转）。
+     */
+    private static boolean anyPending(boolean skipRewrite) {
         for (int i = 0; i < SLOTS; i++) {
+            if (skipRewrite && waitingForRewrite(i)) {
+                continue;
+            }
             if (WHEN[i].isPending()) {
                 return true;
             }
@@ -702,6 +745,7 @@ public final class WriteQueue {
                             + " actual=" + Ndjson.sizeOf(file(task.kind))
                             + " -> full rewrite requested");
                     }
+                    BASELINE_STUCK[slot] = true;
                     // 兜底排一次：调用方的看门狗（每个看家节拍）万一看不到这个标记，
                     // 5 秒后自己再撞一次也不会写坏任何东西（仍然是退回来）
                     WHEN[slot].retry(System.currentTimeMillis(), RETRY_MS);
@@ -740,6 +784,7 @@ public final class WriteQueue {
                     }
                 } else {
                     RETRIED[slot] = false;
+                    BASELINE_STUCK[slot] = false;
                     if (task.compact) {
                         COMPACT_BYTES[slot] = written;
                         // 只减掉"取走那一刻"的统计：压缩期间新提交的增量要留着，那才是下一次压缩的判据
@@ -827,8 +872,7 @@ public final class WriteQueue {
                 base = BASE[slot];
             }
             if (base > 0L && size < base) {
-                Log.warn("write baseline shrunk file=" + task.kind.fileName
-                    + " expected=" + base + " actual=" + size);
+                // 说明只在 loop() 首次置 REBUILD 时打一行 warn；重试再走到这里不再重复刷日志
                 return REBUILD_NEEDED;
             }
             try {

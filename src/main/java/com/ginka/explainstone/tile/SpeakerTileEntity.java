@@ -50,12 +50,12 @@ public class SpeakerTileEntity extends TileEntity {
     /** 勾选曲目数上限，同时兜住 NBT / 网络包的大小。 */
     public static final int MAX_TRACKS = 256;
     /**
-     * 上报时长的合法区间。
+     * 上报时长的合法区间（tick）。
      *
-     * <p>下限是 **1 tick**，不是 20：客户端按 {@code Math.round(秒 × 20)} 上报，一首 0.9 秒的
-     * 试听片段算出来是 18 tick，按 20 的下限会被直接丢掉，于是这首歌的 {@code durationMs} 永远是 0，
-     * 服务端时间轴（{@code durationMs <= 0} 就 continue）永远不会切歌，方块定格在 PLAYING。
-     * 空转不会发生——服务端每 tick 都按真实时长算曲末，1 tick 的曲子下一秒就换。
+     * <p>下限取 **1 tick**，只拦 0 / 负数：客户端按 {@code Math.round(秒 × 20)} 上报，短试听
+     * （如 0.9 秒 → 18 tick）不该被直接丢掉。目录内曲名最终以索引里的时长（{@code TrackEntry}
+     * 最小 1000ms，即 20 tick）为准，{@code TimelineTicker} 每拍按索引值对齐；1 tick 只会短暂
+     * 出现在列表外名字 / 服务端读不出文件时的首报兜底上，Ticker 下一拍就按该值判曲末，不会空转。
      */
     public static final int DURATION_MIN_TICKS = 1;
     public static final int DURATION_MAX_TICKS = 20 * 60 * 30;
@@ -69,13 +69,6 @@ public class SpeakerTileEntity extends TileEntity {
      * 而显示旧名单的情况。
      */
     private int listVersion = 1;
-    /**
-     * 名单自上次同步后变过：{@link #sync()} 除了推状态，还要把名单主动推一遍。
-     *
-     * <p>只在内容变化时置位（见 {@link #applyTracks}）——名单不是每 tick 都变的，
-     * 而"改了列表的人在旁边"是最常见的路径，主动推一次省掉一个"客户端发现版本不对再来要"的来回。
-     */
-    private transient boolean listDirty;
     private int volume = VOLUME_DEFAULT;
     private int audibleRange = RANGE_DEFAULT;
     private PlayMode mode = PlayMode.SEQUENCE;
@@ -121,6 +114,9 @@ public class SpeakerTileEntity extends TileEntity {
             safe = safe.substring(0, 32);
         }
         if (!safe.equals(lastOperator)) {
+            // 只改字段，随后由 sync 广播：同值 setter 与提前 return 的分支不会自己 sync
+            // （例如同值 SET_VOLUME 改了「由 X」却不改音量），所以操作者变化必须在这里收口。
+            // 普通改值动作会因此多一次很小的状态快照，换来的是任何分支都不会漏推操作者。
             lastOperator = safe;
             sync();
         }
@@ -216,9 +212,10 @@ public class SpeakerTileEntity extends TileEntity {
         }
         // 内容真变了才换版本：PLAY 每次都自带列表、SET_TRACKS 也可能提交同一份，
         // 无条件递增会让客户端白拉一遍几百首的名字。
+        // 名单不再在 sync 里主动推给附近所有玩家（那会把一条改名单的包放大成 N 份 ~98 KB）；
+        // 客户端收到随后的状态快照发现版本不同，会按版本自己发 REQUEST_LIST 拉取。
         if (!tracks.equals(before)) {
             listVersion++;
-            listDirty = true;
         }
     }
 
@@ -246,7 +243,6 @@ public class SpeakerTileEntity extends TileEntity {
      *
      * <p>把"推进"与"起新时间轴"合成一次写：分成两次的话，每次 {@code sync()} 都要序列化整份
      * NBT（最多 256 个曲目名）并广播给周围玩家，换一首歌能连发三四次。
-     * 换一首歌能连发三四次。
      *
      * @return true 表示还要继续播（已换到下一首）；false 表示列表放完了，由调用方收尾
      */
@@ -295,7 +291,12 @@ public class SpeakerTileEntity extends TileEntity {
     }
 
     public void setVolume(int value) {
-        this.volume = clamp(value, VOLUME_MIN, VOLUME_MAX);
+        int next = clamp(value, VOLUME_MIN, VOLUME_MAX);
+        if (next == this.volume) {
+            // 值没变就不算配置变化，也不广播（客户端重发同值不该换来一次状态快照）
+            return;
+        }
+        this.volume = next;
         configured = true;
         sync();
     }
@@ -305,7 +306,11 @@ public class SpeakerTileEntity extends TileEntity {
     }
 
     public void setAudibleRange(int value) {
-        this.audibleRange = clamp(value, RANGE_MIN, RANGE_MAX);
+        int next = clamp(value, RANGE_MIN, RANGE_MAX);
+        if (next == this.audibleRange) {
+            return;
+        }
+        this.audibleRange = next;
         configured = true;
         sync();
     }
@@ -316,7 +321,11 @@ public class SpeakerTileEntity extends TileEntity {
 
     public void setMode(PlayMode mode) {
         // 只有两个值，进来的必然是其中之一；null 兜底成顺序播放
-        this.mode = mode == null ? PlayMode.SEQUENCE : mode;
+        PlayMode next = mode == null ? PlayMode.SEQUENCE : mode;
+        if (next == this.mode) {
+            return;
+        }
+        this.mode = next;
         configured = true;
         sync();
     }
@@ -396,7 +405,8 @@ public class SpeakerTileEntity extends TileEntity {
      * 客户端时长上报的方块层兜底：**只认第一个有效值**，之后不再覆盖（不朝长改、也不朝短改）。
      *
      * <p>服务端能从 `store/&lt;id&gt;.ogg` 页头算时长时走 {@link #applyKnownDuration(int)}，
-     * 那条路的值来自磁盘（可信）；本方法只给服务端读不出文件时的首报兜底用。
+     * 那条路的值来自磁盘（可信）；本方法只给列表外名字 / 服务端读不出文件时的方块级兜底用
+     * （值不写全局索引，见 {@code CatalogStore.syncDurationFromFile}）。
      * 值域兜底：上报来自客户端，坏客户端能把时长写成 1 tick（每 0.5 秒换歌）或天文数字。
      *
      * <p>为什么不能"只朝更长修正"：那等于把时长永久交给第一个伪造者——任何站在 48 格内的玩家
@@ -446,18 +456,17 @@ public class SpeakerTileEntity extends TileEntity {
     /**
      * 写入后调用：标记脏（存档用）+ 通知附近客户端（界面与客户端音量用）。
      * 只在服务端发通知，客户端调 {@code notifyBlockUpdate} 没有意义。
+     *
+     * <p><b>名单不在这里推</b>：快照只带 {@code listVersion}，客户端发现版本比手上的新，
+     * 会自己发一条 {@code REQUEST_LIST} 按 24 KB 分批拉取（每玩家还有响应额度）。
+     * 在这里主动推的话，一个人改一次名单就会给 64 格内每个玩家各推一份完整名单——
+     * 一条 ~98 KB 的包变成 N 份，反复改就是每 tick 数 MB 的出站放大。
      */
     protected void sync() {
         markDirty();
         if (world != null && !world.isRemote) {
             IBlockState state = world.getBlockState(pos);
             world.notifyBlockUpdate(pos, state, state, 3);
-            // 名单变了就先主动推一遍（按 24 KB 分批，见 PacketSpeakerList）：
-            // 客户端收到随后的状态快照时版本已经对得上，不必再发一次请求
-            if (listDirty) {
-                listDirty = false;
-                ModNetwork.broadcastSpeakerList(world, pos, this);
-            }
             // 方块实体的 NBT 同步在这台机器上出现过"整份状态被重置"（见 D.21），
             // 所以状态另走一条自己的通道推给客户端：播不播、播哪首、播到哪，都以它为准。
             broadcastState();
@@ -572,8 +581,8 @@ public class SpeakerTileEntity extends TileEntity {
             long anchorTick = compound.getLong("Anchor");
             if (state == PlaybackState.PLAYING && tracks.isEmpty()) {
                 // 在播却没有可播曲目（名单为空，或被读端过滤光——例如旧存档里只有 6.2.4 起拒收的
-                // Windows 保留设备名）：按坏数据降级成 STOPPED，blockstate playing 留给 Ticker 收口。
-                // 否则 Ticker 的 currentTrack() 为 null，解引用直接崩掉服务端 tick 循环。
+                // Windows 保留设备名）：按坏数据降级成 STOPPED，blockstate playing 留给 Ticker 收口
+                // （Ticker 遇到空列表同样会先 stop 再清 playing，读取路径不依赖 currentTrack() 非空）。
                 state = PlaybackState.STOPPED;
                 baseMs = 0L;
                 anchorTick = PlaybackTimeline.NO_ANCHOR;
@@ -610,8 +619,7 @@ public class SpeakerTileEntity extends TileEntity {
         tracks.clear();
         tracks.addAll(other.tracks);
         listVersion = Math.max(listVersion, other.listVersion);
-        // 换了实例：把名单也主动推一遍（客户端那份不一定对得上新实例的内部状态）
-        listDirty = true;
+        // 换了实例：listVersion 取较大值后 sync 广播状态，客户端按版本自己拉名单
         volume = other.volume;
         audibleRange = other.audibleRange;
         mode = other.mode;
