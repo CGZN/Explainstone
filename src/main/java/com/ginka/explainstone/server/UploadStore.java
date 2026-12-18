@@ -139,6 +139,26 @@ public final class UploadStore {
         playerFinder = finder == null ? DEFAULT_PLAYER_FINDER : finder;
     }
 
+    /** 回执发送口子（单测可注入捕获器，检查回执码与文案，不依赖在线玩家与 Forge 网络）。 */
+    interface ReplySink {
+        void send(EntityPlayerMP player, PacketUploadReply reply, int token);
+    }
+
+    private static final ReplySink DEFAULT_REPLY_SINK = new ReplySink() {
+        @Override
+        public void send(EntityPlayerMP player, PacketUploadReply reply, int token) {
+            if (player != null) {
+                ModNetwork.sendTo(player, reply.token(token));
+            }
+        }
+    };
+
+    private static volatile ReplySink replySink = DEFAULT_REPLY_SINK;
+
+    static void setReplySinkForTest(ReplySink sink) {
+        replySink = sink == null ? DEFAULT_REPLY_SINK : sink;
+    }
+
     static final int FINALIZE_OK = 0;
     static final int FINALIZE_NOT_OGG = 1;
     static final int FINALIZE_IO_ERROR = 2;
@@ -668,6 +688,21 @@ public final class UploadStore {
                     job.token);
                 continue;
             }
+            if (added == TrackCatalog.AddResult.ALREADY_PRESENT) {
+                // 同一份内容已经在索引里（扫描先登记 / 并发上传竞态）。不能回 DONE：目录里
+                // 没有本次请求的名字映射，客户端会以为成功，之后引用该名字就会缺失（G9-S5）。
+                // 已有实体正被引用，不能删；按既有命名回 DUPLICATE / DUPLICATE_OTHER_NAME。
+                TrackEntry existing = CatalogStore.entryOf(job.id);
+                if (existing != null && existing.name().equals(job.name)) {
+                    send(player, new PacketUploadReply(PacketUploadReply.DUPLICATE, existing.name()),
+                        job.token);
+                } else {
+                    String existingName = existing != null ? existing.name() : job.name;
+                    send(player, new PacketUploadReply(
+                        PacketUploadReply.DUPLICATE_OTHER_NAME, existingName), job.token);
+                }
+                continue;
+            }
             send(player, new PacketUploadReply(PacketUploadReply.DONE, job.name,
                 job.totalBytes, 0L), job.token);
         }
@@ -733,9 +768,7 @@ public final class UploadStore {
      * 显式传的话，这个调用点想跑也跑不掉（编译器会拦）。
      */
     private static void send(EntityPlayerMP player, PacketUploadReply reply, int token) {
-        if (player != null) {
-            ModNetwork.sendTo(player, reply.token(token));
-        }
+        replySink.send(player, reply, token);
     }
 
     /**

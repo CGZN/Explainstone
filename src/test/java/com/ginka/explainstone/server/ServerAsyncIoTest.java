@@ -11,7 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -92,12 +94,16 @@ public class ServerAsyncIoTest {
         CatalogStore.setTaskQueueForTest(null);
         CatalogStore.setCodecProbeForTest(null);
         DropStore.setTaskQueueForTest(null);
+        DropStore.setPurgeHookForTest(null);
+        StoreFiles.setSweepProbeForTest(null);
         CatalogStore.reset();
         DropStore.reset();
     }
 
     @AfterClass
     public static void tearDownClass() {
+        StoreFiles.setSweepProbeForTest(null);
+        DropStore.setPurgeHookForTest(null);
         CatalogStore.reset();
         DropStore.reset();
     }
@@ -193,7 +199,7 @@ public class ServerAsyncIoTest {
     }
 
     @Test
-    public void purgeAsyncResultFromOldEpochIsDropped() throws Exception {
+    public void purgeAsyncRequestFromOldEpochGetsFailureCallbackAndKeepsFiles() throws Exception {
         clean();
         File musicFile = write(new File(CatalogStore.musicDir(), "a.ogg"), "aaa".getBytes(StandardCharsets.UTF_8));
         ManualDropQueue queue = new ManualDropQueue();
@@ -212,8 +218,74 @@ public class ServerAsyncIoTest {
 
         queue.runNext();
         DropStore.applyPurgeResults();
-        assertNull("reset 前提交的清空结果不能再回调", result.get());
+        assertNotNull("reset 必须给被丢弃的清空请求确定的失败回调", result.get());
+        assertTrue("失败回话要落到 purge_failed（不能假装清空成功）",
+            result.get().clearedNothing());
         assertTrue("旧代次任务不应再删文件", musicFile.exists());
+    }
+
+    /**
+     * G9-S2：后台清空已经开始后 reset，再放行——不能在 reset 之后继续删投放口 / 拒收区里的
+     * 新世界文件；发起者仍会收到确定失败回调。
+     */
+    @Test
+    public void purgeAsyncResetDuringBackgroundAbortsDeletesAndKeepsNewFile() throws Exception {
+        clean();
+        File oldFile = write(new File(CatalogStore.musicDir(), "old.ogg"),
+            "aaa".getBytes(StandardCharsets.UTF_8));
+        final ManualDropQueue queue = new ManualDropQueue();
+        DropStore.setTaskQueueForTest(queue);
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        DropStore.setPurgeHookForTest(new DropStore.PurgeHook() {
+            @Override
+            public void checkpoint(File target) {
+                if (target != null && target.equals(CatalogStore.musicDir())) {
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        });
+
+        final AtomicReference<DropStore.PurgeResult> result =
+            new AtomicReference<DropStore.PurgeResult>();
+        DropStore.purgeAsync(new java.util.function.Consumer<DropStore.PurgeResult>() {
+            @Override
+            public void accept(DropStore.PurgeResult value) {
+                result.set(value);
+            }
+        });
+        assertEquals(1, queue.size());
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    queue.runNext();
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+            }
+        }, "purge-test-worker");
+        worker.start();
+        assertTrue("后台清空应已开始并停在投放口检查点", entered.await(5, TimeUnit.SECONDS));
+
+        DropStore.reset();
+        File newFile = write(new File(CatalogStore.musicDir(), "new.ogg"),
+            "bbb".getBytes(StandardCharsets.UTF_8));
+        release.countDown();
+        worker.join(5000L);
+        assertNull("后台任务不应抛异常", failure.get());
+
+        DropStore.applyPurgeResults();
+        assertNotNull("被 reset 丢弃的清空请求必须收到确定失败回调", result.get());
+        assertTrue(result.get().clearedNothing());
+        assertTrue("reset 后旧后台清空不能删新世界投放口文件", newFile.exists());
+        assertTrue("reset 后旧后台清空不能继续删旧世界文件", oldFile.exists());
     }
 
     // ------------------------------------------------------------------ B5：异步孤儿清扫
@@ -261,6 +333,73 @@ public class ServerAsyncIoTest {
         assertEquals(1, queue.size());
         queue.runNext();
         assertFalse("新代次的清扫正常执行", orphan.exists());
+    }
+
+    /**
+     * G9-S3：旧世界清扫已列完目录、卡在移动前时 reset 并出现新世界实体（同名替换 + 新增），
+     * 放行后旧任务必须中止，不能把新世界实体挪进 rejected/。
+     */
+    @Test
+    public void sweepOrphansAsyncStopsAfterResetDuringTraversalAndKeepsNewEntities() throws Exception {
+        clean();
+        write(new File(configDir(), "index.ndjson"),
+            ("{\"op\":\"v\",\"v\":1}\n").getBytes(StandardCharsets.UTF_8));
+        long old = System.currentTimeMillis() - 60_000L;
+        File replaced = write(new File(new File(configDir(), "store"), HEX_B + ".ogg"), vorbisPage5s());
+        replaced.setLastModified(old);
+        CatalogStore.reset();
+        ManualCatalogQueue queue = new ManualCatalogQueue();
+        CatalogStore.setTaskQueueForTest(queue);
+
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger probes = new AtomicInteger();
+        StoreFiles.setSweepProbeForTest(new Runnable() {
+            @Override
+            public void run() {
+                // 第 1 次在列出目录前；第 2 次在第一个候选真正移动前（遍历中段）
+                if (probes.incrementAndGet() == 2) {
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        });
+        CatalogStore.sweepOrphansAsync("old");
+        assertEquals(1, queue.size());
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    queue.runNext();
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+            }
+        }, "sweep-test-worker");
+        worker.start();
+        assertTrue("旧清扫应已列目录并停在移动前", entered.await(5, TimeUnit.SECONDS));
+
+        CatalogStore.reset();
+        File newWorldAtOldName = write(new File(new File(configDir(), "store"), HEX_B + ".ogg"),
+            "new-world".getBytes(StandardCharsets.UTF_8));
+        newWorldAtOldName.setLastModified(old);
+        File newEntity = write(new File(new File(configDir(), "store"), HEX_A + ".ogg"), vorbisPage5s());
+        newEntity.setLastModified(old);
+        release.countDown();
+        worker.join(5000L);
+        assertNull("后台清扫不应抛异常", failure.get());
+
+        assertTrue("旧清扫不能挪走新世界同名实体", newWorldAtOldName.isFile());
+        assertEquals("new-world", new String(Files.readAllBytes(newWorldAtOldName.toPath()),
+            StandardCharsets.UTF_8));
+        assertTrue("旧清扫不能挪走新世界新增实体", newEntity.isFile());
+        assertFalse("被拒收区不该出现这两个实体",
+            new File(DropStore.rejectDir(), HEX_B + ".ogg").isFile());
     }
 
     // ------------------------------------------------------------------ B5：codec 后台回填
@@ -370,6 +509,8 @@ public class ServerAsyncIoTest {
         CatalogStore.setTaskQueueForTest(null);
         CatalogStore.setCodecProbeForTest(null);
         DropStore.setTaskQueueForTest(null);
+        DropStore.setPurgeHookForTest(null);
+        StoreFiles.setSweepProbeForTest(null);
         CatalogStore.reset();
         DropStore.reset();
         ServerSettings.reset();

@@ -61,6 +61,7 @@ public class WriteQueueTest {
      */
     @Before
     public void isolate() throws Exception {
+        WriteQueue.setAppendHookForTest(null);
         WriteQueue.resetEpoch();
         for (WriteQueue.Kind kind : WriteQueue.Kind.values()) {
             Files.deleteIfExists(WriteQueue.file(kind).toPath());
@@ -588,6 +589,79 @@ public class WriteQueueTest {
             read(WriteQueue.Kind.HISTORY));
         assertFalse("旧世界的临时文件必须清掉",
             new File(WriteQueue.file(WriteQueue.Kind.HISTORY).getPath() + ".tmp").isFile());
+        assertTrue(WriteQueue.isIdle());
+    }
+
+    /**
+     * G9-S4：追加任务在 checkEpoch 之后被卡住，期间换世界再放行——旧世界的行不能落进新世界的
+     * 共享 ndjson；写完后发现代次不符要回滚到写前状态，新世界自己的追加照常落盘。
+     */
+    @Test
+    public void resetEpochDuringBlockedAppendRollsBackOldLines() throws Exception {
+        clear(WriteQueue.Kind.HISTORY);
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger calls = new AtomicInteger();
+        WriteQueue.setAppendHookForTest(new WriteQueue.AppendHook() {
+            @Override
+            public void beforeAppend(WriteQueue.Kind kind, byte[] lines) {
+                if (calls.getAndIncrement() == 0) {
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        });
+        WriteQueue.append(WriteQueue.Kind.HISTORY, bytes("old-world\n"), true);
+        assertTrue("写线程应停在 checkEpoch 之后", entered.await(5, TimeUnit.SECONDS));
+
+        WriteQueue.resetEpoch();
+        WriteQueue.append(WriteQueue.Kind.HISTORY, bytes("new-world\n"), true);
+        release.countDown();
+        WriteQueue.flushAndWait(5000L);
+
+        assertEquals("旧世界的追加必须回滚，不能污染新世界文件", "new-world\n",
+            read(WriteQueue.Kind.HISTORY));
+        assertTrue(WriteQueue.isIdle());
+    }
+
+    /**
+     * G9-S8：追加写失败时若槽里已经有新的压缩快照，快照已包含这批内存变更，
+     * 不能再把旧追加行放回累积器与快照叠加写出（否则 history 的 ev 重复）。
+     */
+    @Test
+    public void newSnapshotDropsFailedAppendReplay() throws Exception {
+        clear(WriteQueue.Kind.HISTORY);
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger calls = new AtomicInteger();
+        WriteQueue.setAppendHookForTest(new WriteQueue.AppendHook() {
+            @Override
+            public void beforeAppend(WriteQueue.Kind kind, byte[] lines) throws IOException {
+                if (calls.getAndIncrement() == 0) {
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    throw new IOException("disk full");
+                }
+            }
+        });
+        WriteQueue.append(WriteQueue.Kind.HISTORY, bytes("ev1\n"), true);
+        assertTrue("写线程应停在追加写入口", entered.await(5, TimeUnit.SECONDS));
+
+        // 新快照拍的是当前内存状态：已经包含 ev1
+        WriteQueue.compact(WriteQueue.Kind.HISTORY, new Fixed(bytes("ev1\nbase\n")), true);
+        release.countDown();
+        WriteQueue.flushAndWait(5000L);
+
+        assertEquals("失败追加不能与快照叠加重复写 ev", "ev1\nbase\n",
+            read(WriteQueue.Kind.HISTORY));
         assertTrue(WriteQueue.isIdle());
     }
 

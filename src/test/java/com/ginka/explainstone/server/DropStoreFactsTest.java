@@ -99,6 +99,62 @@ public class DropStoreFactsTest {
     }
 
     /**
+     * G9-S6：扫描列出属性之后同名文件被替换，拒收治理必须重读当前属性并跳过，
+     * 不能拿旧 Listing 的大小 / mtime 去挪当前这份新文件。
+     */
+    @Test
+    public void rejectInvalidSkipsSameNameReplacedAfterListing() throws Exception {
+        clean();
+        long old = System.currentTimeMillis() - OLD_MS;
+        File original = writeFile(new File(musicDir(), "song.mp3"), 8);
+        assertTrue(original.setLastModified(old));
+        List<CatalogScan.FileInfo> facts = CatalogScan.listFiles(musicDir());
+        assertEquals(1, facts.size());
+
+        File replacement = new File(musicDir(), "song.mp3");
+        Files.write(replacement.toPath(), new byte[16]);
+        assertTrue(replacement.setLastModified(old));
+
+        int moved = DropStore.rejectInvalid(facts,
+            DropCapacity.singleFileLimit(ServerSettings.bytes()), ServerSettings.formats());
+
+        assertEquals("旧属性不能用来挪走替换后的同名文件", 0, moved);
+        assertTrue(replacement.isFile());
+        assertEquals(16L, replacement.length());
+    }
+
+    /**
+     * G9-S6：超限淘汰同样要在删除前重读当前属性；列举后被替换的文件即使仍在旧
+     * 淘汰名单里也必须跳过。
+     */
+    @Test
+    public void enforceLimitSkipsFileReplacedAfterListing() throws Exception {
+        clean();
+        long old = System.currentTimeMillis() - OLD_MS;
+        File a = writeSparse(new File(musicDir(), "a.ogg"), 600L * 1024L);
+        File b = writeSparse(new File(musicDir(), "b.ogg"), 600L * 1024L);
+        assertTrue(a.setLastModified(old));
+        assertTrue(b.setLastModified(old));
+        List<CatalogScan.FileInfo> facts = CatalogScan.listFiles(musicDir());
+        assertEquals(2, facts.size());
+
+        RandomAccessFile raf = new RandomAccessFile(a, "rw");
+        try {
+            raf.setLength(1024L);
+        } finally {
+            raf.close();
+        }
+        assertTrue(a.setLastModified(old));
+
+        DropStore.Eviction eviction = DropStore.enforceLimit(facts, DropCapacity.MIN_BYTES);
+
+        assertEquals("当前文件与列举快照不一致时不能淘汰", 0, eviction.files);
+        assertTrue(a.isFile());
+        assertTrue(b.isFile());
+        assertEquals(1024L, a.length());
+    }
+
+    /**
      * 占用统计按目录指纹 + 5 秒 TTL 缓存；本类动过目录内容（这里走 purge）之后必须**显式**作废，
      * 否则目录 mtime 被还原时会把旧占用值继续报出来（TTL 还没过）。
      */

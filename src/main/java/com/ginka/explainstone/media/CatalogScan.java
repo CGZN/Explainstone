@@ -96,11 +96,14 @@ public final class CatalogScan {
         public final String name;
         public final long sizeBytes;
         public final long mtimeMs;
+        /** 文件标识（inode / NTFS file index 的字符串形式；文件系统不支持时为 null），用于识别同名替换。 */
+        public final String fileKey;
 
-        FileInfo(String name, long sizeBytes, long mtimeMs) {
+        FileInfo(String name, long sizeBytes, long mtimeMs, String fileKey) {
             this.name = name;
             this.sizeBytes = sizeBytes;
             this.mtimeMs = mtimeMs;
+            this.fileKey = fileKey;
         }
     }
 
@@ -285,8 +288,10 @@ public final class CatalogScan {
                     Path fileName = path.getFileName();
                     String name = fileName == null ? path.toString() : fileName.toString();
                     if (attrs.isRegularFile()) {
+                        Object fileKey = attrs.fileKey();
                         files.add(new FileInfo(name, attrs.size(),
-                            attrs.lastModifiedTime().toMillis()));
+                            attrs.lastModifiedTime().toMillis(),
+                            fileKey == null ? null : fileKey.toString()));
                     } else if (attrs.isDirectory()) {
                         directories.add(name);
                     }

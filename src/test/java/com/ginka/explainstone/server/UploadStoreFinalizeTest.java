@@ -11,6 +11,8 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.After;
 import org.junit.AfterClass;
@@ -24,6 +26,7 @@ import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.testutil.ConfigDirRule;
 import com.ginka.explainstone.media.TrackCatalog;
+import com.ginka.explainstone.net.PacketUploadReply;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 
@@ -60,12 +63,14 @@ public class UploadStoreFinalizeTest {
     @After
     public void afterEach() {
         UploadStore.setPlayerFinderForTest(null);
+        UploadStore.setReplySinkForTest(null);
         UploadStore.reset();
     }
 
     @AfterClass
     public static void tearDown() {
         UploadStore.setPlayerFinderForTest(null);
+        UploadStore.setReplySinkForTest(null);
         UploadStore.reset();
         CatalogStore.reset();
     }
@@ -335,7 +340,8 @@ public class UploadStoreFinalizeTest {
     }
 
     @Test
-    public void applyFinalizedAlreadyPresentKeepsReferencedEntity() throws Exception {
+    public void applyFinalizedAlreadyPresentKeepsReferencedEntityAndRepliesDuplicateOtherName()
+        throws Exception {
         clean();
         UploadStore.setPlayerFinderForTest(OFFLINE_PLAYER_FINDER);
         UploadStore.reset();
@@ -353,6 +359,17 @@ public class UploadStoreFinalizeTest {
         enqueueFinalized(epoch, existing, "another-name.ogg", page.length, "alice",
             UUID.randomUUID(), 2L, true, 7, new File(CatalogStore.audioDir(), "dup.part"),
             target, UploadStore.FINALIZE_OK, 5000L);
+        final AtomicInteger code = new AtomicInteger(-1);
+        final AtomicReference<String> text = new AtomicReference<String>();
+        final AtomicInteger token = new AtomicInteger(-1);
+        UploadStore.setReplySinkForTest(new UploadStore.ReplySink() {
+            @Override
+            public void send(EntityPlayerMP player, PacketUploadReply reply, int value) {
+                code.set(reply.code());
+                text.set(reply.text());
+                token.set(value);
+            }
+        });
 
         UploadStore.tick();
 
@@ -360,6 +377,49 @@ public class UploadStoreFinalizeTest {
             target.isFile());
         org.junit.Assert.assertNotNull(entryOf("orig.ogg"));
         org.junit.Assert.assertNull("同内容换名不登记新名字", entryOf("another-name.ogg"));
+        org.junit.Assert.assertEquals("不能回 DONE 造成假成功",
+            PacketUploadReply.DUPLICATE_OTHER_NAME, code.get());
+        org.junit.Assert.assertEquals("回执文案要告诉客户端已有名字", "orig.ogg", text.get());
+        org.junit.Assert.assertEquals(7, token.get());
+        org.junit.Assert.assertEquals(0L, finalizingBytes());
+        WriteQueue.flushAndWait(5000L);
+    }
+
+    @Test
+    public void applyFinalizedAlreadyPresentSameNameRepliesDuplicate() throws Exception {
+        clean();
+        UploadStore.setPlayerFinderForTest(OFFLINE_PLAYER_FINDER);
+        UploadStore.reset();
+        int epoch = uploadEpoch();
+
+        TrackId existing = TrackId.of("8888888888888888888888888888888888888888");
+        org.junit.Assert.assertEquals(TrackCatalog.AddResult.ADDED,
+            CatalogStore.registerUploadedKnown(existing, "same.ogg", 58L, "bob", "uuid-b", 1L,
+                true, Codec.VORBIS, 5000L));
+        byte[] page = vorbisPage5s();
+        File target = new File(CatalogStore.audioDir(), existing.hex() + ".ogg");
+        target.getParentFile().mkdirs();
+        Files.write(target.toPath(), page);
+        setFinalizingBytes(page.length);
+        enqueueFinalized(epoch, existing, "same.ogg", page.length, "alice",
+            UUID.randomUUID(), 2L, true, 8, new File(CatalogStore.audioDir(), "dup2.part"),
+            target, UploadStore.FINALIZE_OK, 5000L);
+        final AtomicInteger code = new AtomicInteger(-1);
+        final AtomicReference<String> text = new AtomicReference<String>();
+        UploadStore.setReplySinkForTest(new UploadStore.ReplySink() {
+            @Override
+            public void send(EntityPlayerMP player, PacketUploadReply reply, int value) {
+                code.set(reply.code());
+                text.set(reply.text());
+            }
+        });
+
+        UploadStore.tick();
+
+        org.junit.Assert.assertEquals(PacketUploadReply.DUPLICATE, code.get());
+        org.junit.Assert.assertEquals("same.ogg", text.get());
+        org.junit.Assert.assertNotNull(entryOf("same.ogg"));
+        org.junit.Assert.assertTrue("被引用实体保留", target.isFile());
         org.junit.Assert.assertEquals(0L, finalizingBytes());
         WriteQueue.flushAndWait(5000L);
     }

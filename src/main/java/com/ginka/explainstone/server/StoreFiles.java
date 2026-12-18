@@ -35,6 +35,32 @@ public final class StoreFiles {
         boolean contains(TrackId id);
     }
 
+    /**
+     * 清扫取消检查（G9-S3）：{@code CatalogStore} 的异步清扫传入"代次是否仍当前"，
+     * 换世界 / 关停后旧任务在列目录前与每次移动前中止，不再把新世界实体判成孤儿。
+     */
+    public interface Cancel {
+        boolean cancelled();
+    }
+
+    /** 单测检查点：列目录前与每次移动前各调一次（生产为 null）。 */
+    private static volatile Runnable sweepProbe;
+
+    static void setSweepProbeForTest(Runnable probe) {
+        sweepProbe = probe;
+    }
+
+    private static void runSweepProbe() {
+        Runnable probe = sweepProbe;
+        if (probe != null) {
+            probe.run();
+        }
+    }
+
+    private static boolean sweepCancelled(Cancel cancel) {
+        return cancel != null && cancel.cancelled();
+    }
+
     /** 一次孤儿清扫的三个数。 */
     public static final class Sweep {
         /** 挪进 `rejected/` 的文件数。 */
@@ -325,6 +351,24 @@ public final class StoreFiles {
      * @param reference    判"这条内容还有人要么"
      */
     public static Sweep sweep(String trigger, boolean judgeEntities, Reference reference) {
+        return sweep(trigger, judgeEntities, reference, null);
+    }
+
+    /**
+     * 同 {@link #sweep(String, boolean, Reference)}，但带取消检查（异步清扫用，G9-S3）。
+     *
+     * <p>取消检查在列目录前、每个文件分类前与真正移动前各复核一次：换世界后旧任务不会再
+     * 用旧引用快照把新世界实体挪走；已挪走的部分照常记名册变化，但不再触发拒收区收口。
+     */
+    public static Sweep sweep(String trigger, boolean judgeEntities, Reference reference,
+                              Cancel cancel) {
+        if (sweepCancelled(cancel)) {
+            return new Sweep(0, 0, 0);
+        }
+        runSweepProbe();
+        if (sweepCancelled(cancel)) {
+            return new Sweep(0, 0, 0);
+        }
         File store = dir();
         // **只列名字，不逐文件 stat**：`store/` 里绝大多数是索引引用着的实体，只看名字就留下了；
         // 旧实现先对每个文件调 isFile()（Windows 上一次 stat），几千首时每次登录 / 下线都白跑几千次。
@@ -336,7 +380,12 @@ public final class StoreFiles {
         int moved = 0;
         int kept = 0;
         int failed = 0;
+        boolean aborted = false;
         for (String name : names) {
+            if (sweepCancelled(cancel)) {
+                aborted = true;
+                break;
+            }
             TrackId id = AdoptRules.idOf(name);
             if (id != null && (!judgeEntities || reference.contains(id))) {
                 // 索引引用的实体，或索引不可信状态下的一切实体
@@ -354,6 +403,11 @@ public final class StoreFiles {
                 kept++;
                 continue;
             }
+            runSweepProbe();
+            if (sweepCancelled(cancel)) {
+                aborted = true;
+                break;
+            }
             if (DropStore.moveToReject(file, "store-orphan")) {
                 moved++;
             } else {
@@ -362,13 +416,15 @@ public final class StoreFiles {
         }
         if (moved > 0) {
             noteRosterChanged();
-            // 一次可能挪进几十 MB，当场收口，别等 5 分钟那一拍
-            DropStore.enforceRejectLimit();
+            if (!aborted) {
+                // 一次可能挪进几十 MB，当场收口，别等 5 分钟那一拍
+                DropStore.enforceRejectLimit();
+            }
         }
-        if (moved > 0 || failed > 0) {
+        if (moved > 0 || failed > 0 || aborted) {
             // 字段名 ASCII：中文控制台 grep 不到（附录 C.34）
             Log.info("catalog sweep trigger=" + trigger + " moved=" + moved + " kept=" + kept
-                + " failed=" + failed + " entities=" + judgeEntities
+                + " failed=" + failed + " aborted=" + aborted + " entities=" + judgeEntities
                 + " store=" + store.getAbsolutePath());
         } else {
             Log.debug("catalog sweep trigger=" + trigger + " moved=0 kept=" + kept);

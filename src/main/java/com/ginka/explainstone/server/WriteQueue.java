@@ -204,6 +204,20 @@ public final class WriteQueue {
      */
     private static int epoch;
 
+    /**
+     * 单测注入的追加写入口子（传 {@code null} 恢复真实写盘）：只用于确定地停在
+     * {@code checkEpoch} 之后、{@code Ndjson.append} 之前，覆盖"代次判定与写入之间的窗口"。
+     */
+    interface AppendHook {
+        void beforeAppend(Kind kind, byte[] lines) throws IOException;
+    }
+
+    private static volatile AppendHook appendHook;
+
+    static void setAppendHookForTest(AppendHook hook) {
+        appendHook = hook;
+    }
+
     private WriteQueue() {
     }
 
@@ -837,7 +851,16 @@ public final class WriteQueue {
                     LOCK.notifyAll();
                     continue;
                 }
+                // 新的压缩快照是在本任务取走之后提交的（take 已清过 COMPACT）：它拍的是当前内存状态，
+                // 已经包含这批追加行。失败后若仍把这批行放回累积器，take 会把"快照 + 累积器"拼着写出，
+                // history 的 ev 就会重复计数（G9-S8）。所以只要槽里已有快照，就丢弃这次重放。
+                boolean coveredBySnapshot = COMPACT[slot] != null;
                 if (written == REBUILD_NEEDED) {
+                    if (coveredBySnapshot) {
+                        Log.debug("write stale dropped (baseline) file=" + name);
+                        LOCK.notifyAll();
+                        continue;
+                    }
                     // 文件比已知基线小：**这一批绝不能写出去**（写出去就是"只有后几行"的碎文件，
                     // 重启读得出来却少一大半条目）。字节放回累积器，报给调用方拍全量。
                     // 不置 RETRIED：这不是写失败，盘是好的，只是那份文件不是我们的了
@@ -854,14 +877,16 @@ public final class WriteQueue {
                     // 5 秒后自己再撞一次也不会写坏任何东西（仍然是退回来）
                     WHEN[slot].retry(System.currentTimeMillis(), RETRY_MS);
                 } else if (written < 0L) {
-                    // 两种失败都要把字节放回队首：压缩失败时那是"被它清掉的增量"，
+                    if (coveredBySnapshot) {
+                        // 这一份是旧快照或已被新快照覆盖的追加：不重放、不重试，等新快照落地
+                        Log.debug("write stale dropped file=" + name + " reason=snapshot-covers");
+                        LOCK.notifyAll();
+                        continue;
+                    }
+                    // 未被新快照覆盖的失败都要把字节放回队首：压缩失败时那是"被它清掉的增量"，
                     // 追加失败时那是"还没写出去的那批"——不放回去，这批变更就只存在于内存里
                     prepend(slot, task.lines);
-                    boolean newer = COMPACT[slot] != null && task.compact;
-                    if (newer) {
-                        // 已经有更新的全量在等着：它一定包含这一份的状态，旧的直接作废
-                        Log.debug("write stale dropped file=" + name);
-                    } else if (written == ENCODE_FAILED && RETRIED[slot]) {
+                    if (written == ENCODE_FAILED && RETRIED[slot]) {
                         // 编码失败重试过两次：丢掉这一份，**不放回槽里**（放回去等于每次提交都再撞
                         // 一次同一份坏内容）。但**必须让上层知道盘上已经缺了这批**：置 REBUILD，
                         // 下一次看门狗会用当前内存状态整份重编一遍。不置的话索引会永久缺这些条目，
@@ -918,6 +943,26 @@ public final class WriteQueue {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
+        }
+    }
+
+    /**
+     * 把一次已经落盘的追加回滚到写前状态（调用方持有 {@link #LOCK}）：
+     * 原来不存在的文件删掉；原来存在就截回写前大小。失败只记一行，不回滚也不改基线。
+     */
+    private static void rollbackAppend(File target, boolean existedBefore, long sizeBefore) {
+        try {
+            if (!existedBefore) {
+                if (target.exists() && !target.delete()) {
+                    Ndjson.truncate(target, 0L);
+                }
+            } else {
+                Ndjson.truncate(target, sizeBefore);
+            }
+            Log.warn("write rollback file=" + target.getName() + " bytes=" + sizeBefore
+                + " reason=epoch-changed");
+        } catch (IOException e) {
+            Log.error("write rollback failed file=" + target.getName(), e);
         }
     }
 
@@ -1001,8 +1046,17 @@ public final class WriteQueue {
                 // 说明只在 loop() 首次置 REBUILD 时打一行 warn；重试再走到这里不再重复刷日志
                 return REBUILD_NEEDED;
             }
+            boolean existedBefore;
+            long beforeAppend;
             try {
                 checkEpoch(task.epoch);
+                AppendHook hook = appendHook;
+                if (hook != null) {
+                    hook.beforeAppend(task.kind, task.lines);
+                }
+                // 记下写前盘面：若写入期间换了世界，要按这个状态回滚（G9-S4）
+                existedBefore = target.isFile();
+                beforeAppend = Ndjson.sizeOf(target);
                 Ndjson.append(target, task.lines);
             } catch (Abandoned e) {
                 return ABANDONED;
@@ -1013,10 +1067,14 @@ public final class WriteQueue {
             }
             written = task.lines.length;
             synchronized (LOCK) {
-                // 写成功之后盘上就是这么大了：下次比的是新的基线
-                if (isCurrent(task.epoch)) {
-                    BASE[slot] = size + written;
+                if (!isCurrent(task.epoch)) {
+                    // 判定与写入之间换了世界：旧世界的行已经落进共享 ndjson，必须回滚到写前状态。
+                    // 写线程是单线程，新世界的任务还没开始写，此时回滚不会碰到新内容。
+                    rollbackAppend(target, existedBefore, beforeAppend);
+                    return ABANDONED;
                 }
+                // 写成功之后盘上就是这么大了：下次比的是新的基线
+                BASE[slot] = beforeAppend + written;
             }
         }
         long tookMs = System.currentTimeMillis() - startedAt;

@@ -153,11 +153,11 @@ public final class CatalogStore {
     /** 孤儿清扫的后台线程（B5：登录 / 下线只提交任务，不在 tick 线程列目录）。 */
     private static final ExecutorService SWEEP_EXECUTOR = Threads.singleLow("explainstone-sweep");
 
-    /** 是否有一次孤儿清扫在途（同一时间最多一个）。 */
-    private static boolean orphanSweepRunning;
+    /** 是否有一次孤儿清扫在途（同一时间最多一个；代次校验都在类锁内）。 */
+    private static volatile boolean orphanSweepRunning;
 
-    /** 孤儿清扫代次：{@link #reset()} 递增，旧世界的在途任务据此放弃。 */
-    private static int sweepEpoch;
+    /** 孤儿清扫代次：{@link #reset()} 递增，旧世界的在途任务据此放弃（后台逐文件复核）。 */
+    private static volatile int sweepEpoch;
 
     /** 是否有一次后台扫描在途（同一时间最多一个，避免扫描节拍比扫描本身还密时堆积）。 */
     private static boolean scanInFlight;
@@ -1554,6 +1554,11 @@ public final class CatalogStore {
                             @Override
                             public boolean contains(TrackId id) {
                                 return id != null && referenced.contains(id.hex());
+                            }
+                        }, new StoreFiles.Cancel() {
+                            @Override
+                            public boolean cancelled() {
+                                return epoch != sweepEpoch;
                             }
                         });
                     } catch (Throwable t) {
@@ -3541,8 +3546,8 @@ public final class CatalogStore {
         CODEC_DONE.clear();
     }
 
-    /** 重置孤儿清扫状态机：推进代次并清在途标志。 */
-    private static void resetSweepState() {
+    /** 重置孤儿清扫状态机：推进代次并清在途标志（与后台清扫的代次复核同锁）。 */
+    private static synchronized void resetSweepState() {
         sweepEpoch++;
         orphanSweepRunning = false;
     }

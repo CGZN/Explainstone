@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -76,8 +77,38 @@ public final class DropStore {
     /** 后台清空的结果（后台放、主线程取，见 {@link #applyPurgeResults()}）。 */
     private static final Queue<PurgeDone> PURGE_DONE = new ConcurrentLinkedQueue<PurgeDone>();
 
-    /** 清空代次：{@link #reset()} 递增，旧世界的在途结果丢弃。 */
-    private static int purgeEpoch;
+    /**
+     * 清空代次：{@link #reset()} 递增，旧世界的在途任务据此中止（逐目录 / 逐文件复核）。
+     * volatile 让后台线程不必拿类锁也能看到新代次。
+     */
+    private static volatile int purgeEpoch;
+
+    /** 已提交但还没有交付回调的清空请求（含后台在途与结果未 apply 的），由类锁保护。 */
+    private static final List<PurgeRequest> PURGE_PENDING = new ArrayList<PurgeRequest>();
+
+    /** 清空时的确定失败结果（排空 reset 时交付给被丢弃请求的回调）。 */
+    private static final PurgeResult PURGE_FAILED = new PurgeResult(0, 0L, 0, 0L, 1, 0);
+
+    private static final class PurgeRequest {
+        final int epoch;
+        final Consumer<PurgeResult> callback;
+
+        PurgeRequest(int epoch, Consumer<PurgeResult> callback) {
+            this.epoch = epoch;
+            this.callback = callback;
+        }
+    }
+
+    /** 单测注入的清空检查点子（传 {@code null} 恢复）：卡在后台删除开始前，模拟"reset 后放行"。 */
+    interface PurgeHook {
+        void checkpoint(File target);
+    }
+
+    private static volatile PurgeHook purgeHook;
+
+    static void setPurgeHookForTest(PurgeHook hook) {
+        purgeHook = hook;
+    }
 
     /**
      * 后台任务的调度口子（单测注入）：把 `ExecutorService.execute` 换成测试自己的队列 / 同步执行，
@@ -304,10 +335,31 @@ public final class DropStore {
         enforceRejectLimit();
     }
 
-    /** 服务端关停：把节拍与 WARN 去重状态归零（下一个世界从头数，行为固定）。 */
-    public static void reset() {
+    /**
+     * 服务端关停：把节拍与 WARN 去重状态归零（下一个世界从头数，行为固定）。
+     *
+     * <p>未交付的清空回调**不能静默丢弃**：在途请求与已经完成但还没被主线程取走的结果，
+     * 一律换成确定失败结果排进 {@link #PURGE_DONE}（标记为新代次，下一次 apply 交付），
+     * 让发起者能收到"没有清掉"的明确回话（G9-S2）。
+     */
+    public static synchronized void reset() {
         purgeEpoch++;
-        PURGE_DONE.clear();
+        List<Consumer<PurgeResult>> lost = new ArrayList<Consumer<PurgeResult>>();
+        PurgeDone old;
+        while ((old = PURGE_DONE.poll()) != null) {
+            if (old.callback != null) {
+                lost.add(old.callback);
+            }
+        }
+        for (PurgeRequest request : PURGE_PENDING) {
+            if (request.callback != null) {
+                lost.add(request.callback);
+            }
+        }
+        PURGE_PENDING.clear();
+        for (Consumer<PurgeResult> callback : lost) {
+            PURGE_DONE.add(new PurgeDone(purgeEpoch, callback, PURGE_FAILED));
+        }
         rejectAuditCount = 0;
         lastNoEvictableKey = null;
         lastNoEvictableAtMs = 0L;
@@ -431,8 +483,8 @@ public final class DropStore {
                 continue;
             }
             File file = new File(CatalogStore.musicDir(), name);
-            if (!file.isFile()) {
-                // 列举之后已经被删 / 改名 / 换成目录：按当前盘面重来，别对旧现象做动作
+            if (!matchesListed(info, file)) {
+                // 列举之后已经被删 / 改名 / 替换成另一份文件：不能用旧属性判当前这份，跳过等下一轮
                 continue;
             }
             // 字段名 ASCII、内容可读：这一行是管理员唯一能对上"我刚拷的那首去哪了"的线索
@@ -527,6 +579,10 @@ public final class DropStore {
                 continue;
             }
             File file = new File(CatalogStore.musicDir(), name);
+            if (!matchesListed(info, file)) {
+                // 列举之后文件被替换 / 修改 / 删除：旧快照的 size 与 mtime 已不代表当前这一份，不能删
+                continue;
+            }
             long size = info.sizeBytes;
             if (file.delete()) {
                 removed++;
@@ -542,6 +598,37 @@ public final class DropStore {
             invalidateUsageCache();
         }
         return new Eviction(removed, freed);
+    }
+
+    /**
+     * 当前磁盘上的文件还是列举时那一份吗（G9-S6）：重读属性比对大小 / mtime / fileKey。
+     * 任一项对不上就返回 false，调用方跳过动作等下一轮扫描。
+     */
+    private static boolean matchesListed(CatalogScan.FileInfo info, File file) {
+        if (info == null || file == null) {
+            return false;
+        }
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+            if (!attrs.isRegularFile()) {
+                return false;
+            }
+            if (attrs.size() != info.sizeBytes) {
+                return false;
+            }
+            if (attrs.lastModifiedTime().toMillis() != info.mtimeMs) {
+                return false;
+            }
+            if (info.fileKey != null) {
+                Object key = attrs.fileKey();
+                if (key == null || !info.fileKey.equals(key.toString())) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** 一次清空的结果：两处分开记账，回话与审计都说得出"各删了几份"。 */
@@ -591,53 +678,104 @@ public final class DropStore {
      * @return 两处各删掉多少；删不掉的各自留一行 WARN——"清空了"与"删了一半"必须能从返回值和日志里分开
      */
     public static synchronized PurgeResult purge() {
-        PurgeResult result = purgeBody();
+        PurgeResult result = purgeBody(-1);
         if (result.files > 0 || result.rejectFiles > 0) {
             invalidateUsageCache();
         }
         return result;
     }
 
+    /** 代次已变（或 reset）就中止后台清空：返回 true 时调用方必须立刻停止继续删。 */
+    private static boolean purgeAborted(int epoch) {
+        return epoch >= 0 && epoch != purgeEpoch;
+    }
+
+    /** 单测检查点；生产为 null。 */
+    private static void runPurgeHook(File target) {
+        PurgeHook hook = purgeHook;
+        if (hook != null) {
+            hook.checkpoint(target);
+        }
+    }
+
     /**
      * 清空本体（不加类锁、不动占用缓存）：列两处目录并删文件，供同步 {@link #purge()}
      * 与后台 {@link #purgeAsync(Consumer)} 共用。
+     *
+     * <p>后台调用传入发起时的代次（{@code epoch >= 0}）：列目录前与每次删除前都复核代次，
+     * 删除动作在类锁内完成，reset 后放行也不会继续删新世界投放口 / 拒收区里的文件（G9-S2）。
+     * 中止时返回 {@code null}（reset 已经为发起者排在 PURGE_DONE 里的失败回调负责兜底）。
      */
-    private static PurgeResult purgeBody() {
+    private static PurgeResult purgeBody(int epoch) {
+        if (purgeAborted(epoch)) {
+            return null;
+        }
         int files = 0;
         long bytes = 0L;
         int sawFiles = 0;
-        File[] drop = CatalogStore.musicDir().listFiles();
+        File music = CatalogStore.musicDir();
+        runPurgeHook(music);
+        if (purgeAborted(epoch)) {
+            return null;
+        }
+        File[] drop = music.listFiles();
         if (drop != null) {
             for (File file : drop) {
                 if (!file.isFile() || !isManaged(file.getName())) {
                     continue;
                 }
-                sawFiles++;
-                long size = file.length();
-                if (file.delete()) {
-                    files++;
-                    bytes += size;
-                } else {
-                    Log.warn("drop purge failed name=" + file.getName() + " size=" + size);
+                if (purgeAborted(epoch)) {
+                    return null;
+                }
+                runPurgeHook(file);
+                synchronized (DropStore.class) {
+                    if (purgeAborted(epoch)) {
+                        return null;
+                    }
+                    sawFiles++;
+                    long size = file.length();
+                    if (file.delete()) {
+                        files++;
+                        bytes += size;
+                    } else {
+                        Log.warn("drop purge failed name=" + file.getName() + " size=" + size);
+                    }
                 }
             }
         }
         int rejectFiles = 0;
         long rejectBytes = 0L;
         int sawRejectFiles = 0;
-        File[] rejects = rejectDir().listFiles();
+        File reject = rejectDir();
+        if (purgeAborted(epoch)) {
+            return null;
+        }
+        runPurgeHook(reject);
+        if (purgeAborted(epoch)) {
+            return null;
+        }
+        File[] rejects = reject.listFiles();
         if (rejects != null) {
             for (File file : rejects) {
                 if (!file.isFile()) {
                     continue;
                 }
-                sawRejectFiles++;
-                long size = file.length();
-                if (file.delete()) {
-                    rejectFiles++;
-                    rejectBytes += size;
-                } else {
-                    Log.warn("reject purge failed name=" + file.getName() + " size=" + size);
+                if (purgeAborted(epoch)) {
+                    return null;
+                }
+                runPurgeHook(file);
+                synchronized (DropStore.class) {
+                    if (purgeAborted(epoch)) {
+                        return null;
+                    }
+                    sawRejectFiles++;
+                    long size = file.length();
+                    if (file.delete()) {
+                        rejectFiles++;
+                        rejectBytes += size;
+                    } else {
+                        Log.warn("reject purge failed name=" + file.getName() + " size=" + size);
+                    }
                 }
             }
         }
@@ -658,31 +796,59 @@ public final class DropStore {
         if (callback == null) {
             return;
         }
-        final int epoch;
+        final PurgeRequest request;
         synchronized (DropStore.class) {
-            epoch = purgeEpoch;
+            request = new PurgeRequest(purgeEpoch, callback);
+            PURGE_PENDING.add(request);
         }
         try {
             dispatch(PURGE_EXECUTOR, new Runnable() {
                 @Override
                 public void run() {
-                    if (epoch != purgeEpoch) {
+                    if (request.epoch != purgeEpoch) {
                         return;
                     }
                     PurgeResult result;
                     try {
-                        result = purgeBody();
+                        result = purgeBody(request.epoch);
                     } catch (Throwable t) {
                         Log.warn("drop purge failed", t);
                         // 失败回话要落到 purge_failed，而不是"本来就是空的"
                         result = new PurgeResult(0, 0L, 0, 0L, 1, 0);
                     }
-                    PURGE_DONE.add(new PurgeDone(epoch, callback, result));
+                    if (result == null) {
+                        // 代次已变被中止：reset 已经为该请求排在 PURGE_DONE 里的失败回调负责交付
+                        return;
+                    }
+                    completePurge(request, result);
                 }
             });
         } catch (RuntimeException e) {
             Log.warn("drop purge schedule failed", e);
-            callback.accept(new PurgeResult(0, 0L, 0, 0L, 1, 0));
+            if (cancelPurge(request)) {
+                callback.accept(PURGE_FAILED);
+            }
+        }
+    }
+
+    /** 后台完成：请求仍在途（没被 reset 结算）才排进结果队列（调用方不持类锁）。 */
+    private static void completePurge(PurgeRequest request, PurgeResult result) {
+        synchronized (DropStore.class) {
+            if (!PURGE_PENDING.remove(request)) {
+                return;
+            }
+            if (request.epoch != purgeEpoch) {
+                PURGE_DONE.add(new PurgeDone(purgeEpoch, request.callback, PURGE_FAILED));
+                return;
+            }
+            PURGE_DONE.add(new PurgeDone(request.epoch, request.callback, result));
+        }
+    }
+
+    /** 调度失败时撤销在途登记；已被 reset 结算返回 false（不能再回调第二次）。 */
+    private static boolean cancelPurge(PurgeRequest request) {
+        synchronized (DropStore.class) {
+            return PURGE_PENDING.remove(request);
         }
     }
 
@@ -693,6 +859,10 @@ public final class DropStore {
         PurgeDone done;
         while ((done = PURGE_DONE.poll()) != null) {
             if (done.epoch != purgeEpoch) {
+                // 迟到结果不能静默丢回调：换成确定失败结果交付
+                if (done.callback != null) {
+                    applied.add(new PurgeDone(purgeEpoch, done.callback, PURGE_FAILED));
+                }
                 continue;
             }
             applied.add(done);
@@ -705,7 +875,9 @@ public final class DropStore {
         }
         for (PurgeDone item : applied) {
             try {
-                item.callback.accept(item.result);
+                if (item.callback != null) {
+                    item.callback.accept(item.result);
+                }
             } catch (RuntimeException e) {
                 Log.warn("drop purge callback failed", e);
             }

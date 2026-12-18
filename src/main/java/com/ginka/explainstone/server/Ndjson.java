@@ -230,6 +230,23 @@ final class Ndjson {
     }
 
     /**
+     * 把文件截到指定大小（追加写跨世界回滚用，G9-S4）。
+     *
+     * <p>调用方在写线程锁内调用，且没有其它写者；文件不存在时什么都不做。
+     */
+    static void truncate(File file, long size) throws IOException {
+        if (file == null || !file.isFile()) {
+            return;
+        }
+        RandomAccessFile raf = new RandomAccessFile(file, "rw");
+        try {
+            raf.setLength(Math.max(0L, size));
+        } finally {
+            raf.close();
+        }
+    }
+
+    /**
      * 末尾是不是换行。
      *
      * <p>空文件与不存在都算"是"——空文件直接从第一行开始写，前面不需要空行。
