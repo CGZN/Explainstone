@@ -2,6 +2,7 @@ package com.ginka.explainstone.client;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
@@ -89,6 +90,30 @@ public class SourceGroupTest {
 
             group.noteOpenSucceeded();
             assertFalse("成功一次就清掉冷却记录", group.openCoolingDown(t0));
+        } finally {
+            file.delete();
+        }
+    }
+
+    /**
+     * 打不开的原因要留在组上。
+     *
+     * <p>界面上的"正在播放"说的是**服务端**在不在播；本设备为什么不出声是另一回事。
+     * 原因丢了，这次失败就只剩日志里的一行 WARN，玩家在界面上看不出任何异样。
+     */
+    @Test
+    public void failedOpenRecordsTheReasonAndSuccessClearsIt() throws Exception {
+        File file = File.createTempFile("explainstone-open-reason", ".ogg");
+        try {
+            SourceGroup group = new SourceGroup(pos(), "bad.ogg");
+            group.file = file;
+            assertNull("没失败过不该有原因", group.openFailureReason);
+
+            PlaybackDriver.drive(new FailingBackend(), group, 1.0f, false, 1000L);
+            assertEquals("失败原因要留在组上", "no", group.openFailureReason);
+
+            group.noteOpenSucceeded();
+            assertNull("打开成功后原因不再成立", group.openFailureReason);
         } finally {
             file.delete();
         }

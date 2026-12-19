@@ -1749,6 +1749,19 @@ public final class CatalogStore {
             IndexLedger.MTIME.remove(done.name);
             return;
         }
+        if (done.notAudio) {
+            // 内容**确定**不是可播音频（页头里没有 Vorbis / Opus）：不登记，也不留实体。
+            // 判据与上传、认领同一条（{@code OggProbe}）：三处口径一致，坏内容才不会从
+            // 投放口溜进共享曲库，让每个客户端都白等一次。
+            //
+            // **原件留在投放口里**：服务端不替人删文件；要挪走或删掉由管理员自己决定。
+            // 也不写 MTIME：文件没变的话下一轮扫描的指纹不变，不会再排一遍队。
+            discardUnregisteredEntity(done.id);
+            Log.warn("catalog reject name=" + done.name + " id=" + done.id.shortHex()
+                + " why=not-ogg bytes=" + done.lengthBytes
+                + "（内容不是可播的 Ogg 音频；投放口原件保留，请自行处理）");
+            return;
+        }
         register(done.name, new File(musicDir(), done.name), done.id,
             done.lengthBytes, done.mtimeMs, done.codec, done.durationMs);
     }

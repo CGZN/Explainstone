@@ -24,6 +24,7 @@ import org.junit.Test;
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.Hasher;
+import com.ginka.explainstone.media.OggCodec;
 import com.ginka.explainstone.media.TestOggPages;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
@@ -161,7 +162,7 @@ public class CatalogAsyncSeamTest {
         HashPipeline.setTaskQueueForTest(hashes);
         HashPipeline.setEntityProbeForTest(new HashPipeline.EntityProbe() {
             @Override
-            public Codec codecOf(File entity) {
+            public OggCodec.Head headOf(File entity) {
                 throw new IllegalStateException("probe boom");
             }
 

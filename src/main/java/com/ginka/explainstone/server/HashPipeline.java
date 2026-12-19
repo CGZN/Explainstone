@@ -15,6 +15,7 @@ import java.util.concurrent.ThreadFactory;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.OggCodec;
+import com.ginka.explainstone.media.OggProbe;
 import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.util.Log;
@@ -62,12 +63,19 @@ public final class HashPipeline {
         public final IOException error;
         /** 实体页头认出的编码 / 解析出的时长（后台已从落好的 `store/<id>.ogg` 读完，主线程不再碰盘）。 */
         public final Codec codec;
+        /**
+         * 这份内容**确定**不是可播音频（页头里没有 Vorbis / Opus），不是"探针没探出来"。
+         *
+         * <p>两者必须分开：探针自己抛异常只说明"这一次没探明白"（磁盘抖动、文件被锁），
+         * 那时不能下结论；而"读到了、确实认不出"就是**确定不合格**，登记这一侧要拒收。
+         */
+        public final boolean notAudio;
         public final long durationMs;
         /** 投出时的代次；只有与当前代次相同才认。 */
         final int epoch;
 
         Result(String name, TrackId id, long lengthBytes, long mtimeMs, boolean sourceChanged,
-               IOException error, int epoch, Codec codec, long durationMs) {
+               IOException error, int epoch, Codec codec, long durationMs, boolean notAudio) {
             this.name = name;
             this.id = id;
             this.lengthBytes = lengthBytes;
@@ -77,6 +85,7 @@ public final class HashPipeline {
             this.epoch = epoch;
             this.codec = codec;
             this.durationMs = durationMs;
+            this.notAudio = notAudio;
         }
     }
 
@@ -140,17 +149,23 @@ public final class HashPipeline {
         taskQueue = queue;
     }
 
-    /** 实体页头解析口子（编码 / 时长）：单测可替换成抛异常的桩，验证解析失败只回落、不判死整条结果。 */
+    /**
+     * 实体页头解析口子（编码 / 是不是"确定不是音频" / 时长）：单测可替换成抛异常的桩，
+     * 验证解析失败只回落、不判死整条结果。
+     *
+     * <p>一次读盘拿全三样（{@link OggCodec#probe(File)}）：探针已经要把文件头读进内存，
+     * 分成两次读只是多一次系统调用，却会让"编码"与"是不是音频"两条结论来自两次不同的读取。
+     */
     interface EntityProbe {
-        Codec codecOf(File entity);
+        OggCodec.Head headOf(File entity);
 
         long durationMsOf(File entity);
     }
 
     private static final EntityProbe REAL_PROBE = new EntityProbe() {
         @Override
-        public Codec codecOf(File entity) {
-            return OggCodec.detect(entity);
+        public OggCodec.Head headOf(File entity) {
+            return OggCodec.probe(entity);
         }
 
         @Override
@@ -293,6 +308,7 @@ public final class HashPipeline {
             IOException error = null;
             File tmp = null;
             Codec codec = Codec.UNKNOWN;
+            boolean notAudio = false;
             long durationMs = 0L;
             try {
                 // 读前拍快照：长度与 mtime 一起作为"读到的是哪一份"的凭据，随结果带回主线程复核
@@ -316,11 +332,16 @@ public final class HashPipeline {
                     File entity = new File(StoreFiles.dir(), id.hex() + ".ogg");
                     try {
                         EntityProbe probe = entityProbe;
-                        codec = probe.codecOf(entity);
+                        OggCodec.Head head = probe.headOf(entity);
+                        codec = head == null ? Codec.UNKNOWN : head.codec;
+                        // "读到了、确实认不出" = 确定不是可播音频；"读不到" = 判不了，不下结论
+                        notAudio = OggProbe.notPlayable(head);
                         durationMs = probe.durationMsOf(entity);
                     } catch (Throwable t) {
                         Log.warn("hash entity probe failed id=" + id.shortHex(), t);
                         codec = Codec.UNKNOWN;
+                        // **探针自己坏了 ≠ 文件不合格**（G.8 A2）：解析失败只回落，不能把整条结果判死
+                        notAudio = false;
                         durationMs = 0L;
                     }
                     // 落成并探测实体后最终复核：此刻源文件又被换掉也要交回主线程回滚实体并重新入队
@@ -354,7 +375,7 @@ public final class HashPipeline {
             }
             synchronized (RESULT_LOCK) {
                 results.add(new Result(name, id, length, mtime, changed, error, epoch,
-                    codec, durationMs));
+                    codec, durationMs, notAudio));
             }
         }
     }

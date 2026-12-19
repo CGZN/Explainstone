@@ -32,10 +32,47 @@ public final class OggCodec {
     private OggCodec() {
     }
 
+    /**
+     * 一次页头探测的结论。
+     *
+     * <p><b>为什么要单独一个类型</b>：{@link #detect(File)} 把"文件读不到"与"页头里没有
+     * Vorbis / Opus"都压成 {@link Codec#UNKNOWN}。可这两件事对调用方的意义正好相反：
+     * 前者**判不了**（磁盘抖动、杀软锁文件），后者是**确定不合格**。
+     * 投放口登记要拿这条结论拒收文件，就必须分得清这两者——否则一次读盘失败就会把好歌踢出曲库。
+     */
+    public static final class Head {
+
+        /** 按页结构判出的编码；认不出 = {@link Codec#UNKNOWN}。 */
+        public final Codec codec;
+
+        /** 文件读到了没有：{@code false} = 文件不在 / 读不动，**不能据此说它不是音频**。 */
+        public final boolean readable;
+
+        Head(Codec codec, boolean readable) {
+            this.codec = codec == null ? Codec.UNKNOWN : codec;
+            this.readable = readable;
+        }
+
+        /** 读不到文件时的结论：既没有编码，也说不了"是不是音频"。 */
+        static Head unreadable() {
+            return new Head(Codec.UNKNOWN, false);
+        }
+    }
+
     /** 读文件头判定编码；读不到、文件不存在都返回 {@link Codec#UNKNOWN}。 */
     public static Codec detect(File file) {
+        return probe(file).codec;
+    }
+
+    /**
+     * 探一份文件的页头：既要判编码，也要说清**是不是读到了**。
+     *
+     * <p>与 {@link #detect(File)} 的判定完全同一套规则，区别只在"读不到"时多给一句话：
+     * {@link Head#readable} 为 {@code false}，调用方据此**不下结论**。
+     */
+    public static Head probe(File file) {
         if (file == null || !file.isFile()) {
-            return Codec.UNKNOWN;
+            return Head.unreadable();
         }
         byte[] head = new byte[PROBE_BYTES];
         int length = 0;
@@ -50,11 +87,12 @@ public final class OggCodec {
                 length += got;
             }
         } catch (IOException e) {
-            return Codec.UNKNOWN;
+            // 读不动 ≠ 不是音频：这一条交给调用方"判不了"那条路
+            return Head.unreadable();
         } finally {
             closeQuietly(in);
         }
-        return detect(head, length);
+        return new Head(detect(head, length), true);
     }
 
     /**

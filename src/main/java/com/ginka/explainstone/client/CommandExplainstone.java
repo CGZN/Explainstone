@@ -816,6 +816,12 @@ public class CommandExplainstone implements ICommand {
                         String.valueOf(percent))
                     : GuiText.format("msg.explainstone.audible.file_missing");
             }
+            case CANNOT_OPEN: {
+                // 报**本设备打不开**这件事，而不是把服务端在不在播再说一遍
+                String detail = SpeakerPlayback.openFailureReasonOf(tile.getPos());
+                return GuiText.format("msg.explainstone.audible.cannot_open",
+                    detail == null ? "" : detail);
+            }
             case VOLUME_ZERO:
                 return GuiText.format("msg.explainstone.audible.volume_zero");
             case OUT_OF_RANGE:

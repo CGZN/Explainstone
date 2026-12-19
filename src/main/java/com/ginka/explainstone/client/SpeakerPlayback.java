@@ -13,9 +13,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import com.ginka.explainstone.audio.AudioBackend;
 import com.ginka.explainstone.audio.AudioTrack;
 import com.ginka.explainstone.audio.TrackAnalysis;
+import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.block.SpeakerBlock;
+import com.ginka.explainstone.client.gui.GuiText;
 import com.ginka.explainstone.logic.GainBudget;
 import com.ginka.explainstone.logic.GainMixer;
+import com.ginka.explainstone.logic.OpenFailureNotice;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
 import com.ginka.explainstone.net.PacketSyncRequest;
@@ -34,6 +37,7 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.EnumParticleTypes;
 import net.minecraft.util.SoundCategory;
+import net.minecraft.util.text.TextComponentString;
 import net.minecraft.util.math.BlockPos;
 
 /**
@@ -177,6 +181,14 @@ public final class SpeakerPlayback {
         NOT_FOUND,
         /** 音频文件不在本设备。 */
         FILE_MISSING,
+        /**
+         * 音频文件在，但**打不开**（内容不成立 / 这一版解不了 / 读不到）。
+         *
+         * <p>这一条是"界面显示正在播放、实际不出声"的实话：服务端确实在播，
+         * 而本设备连声源都建不起来。不把它单列出来，就会被后面的"刚起播"盖住，
+         * 玩家永远不知道自己这份文件根本放不出来。
+         */
+        CANNOT_OPEN,
         /** 这一块的音量为 0。 */
         VOLUME_ZERO,
         /** 玩家不在这一块的可听范围内。 */
@@ -222,6 +234,12 @@ public final class SpeakerPlayback {
         if (group != null && group.isFinished()) {
             return Audible.FINISHED;
         }
+        // 打不开：文件在，但这份内容建不出声源。别把它说成"刚起播"——那会把问题藏起来。
+        // 只认"这一组正在放的就是当前这首"的失败：换了歌以后，上一首的失败不该算到新歌头上。
+        if (group != null && group.openFailureReason != null
+                && (track == null || group.track.equals(track))) {
+            return Audible.CANNOT_OPEN;
+        }
         if (volume <= 0) {
             return Audible.VOLUME_ZERO;
         }
@@ -233,6 +251,16 @@ public final class SpeakerPlayback {
             return Audible.FILE_MISSING;
         }
         return Audible.STARTING;
+    }
+
+    /**
+     * 这块在本设备"打不开音频文件"的原因（人类可读）；没有打不开过返回 null。
+     *
+     * <p>给 {@code /es status} 用：它要报的是**本设备为什么不出声**，而不是服务端在不在播。
+     */
+    public static String openFailureReasonOf(BlockPos pos) {
+        SourceGroup group = GROUPS.get(pos);
+        return group == null ? null : group.openFailureReason;
     }
 
     /** 某个方块正在播的曲目在本设备播到第几毫秒；没有在播返回 -1。界面进度条读它。 */
@@ -282,6 +310,8 @@ public final class SpeakerPlayback {
         clearFileMemo();
         // 换服后同名曲目未必是同一份内容：摘要缓存也跟着会话清掉（G9-C4）
         TrackAnalysisCache.clear();
+        // 断线 / 换服：上一段会话报过的"打不开"重新算一次（否则新会话里不再提示）
+        OpenFailureNotice.reset();
         lastSyncWorld = new WeakReference<WorldClient>(null);
     }
 
@@ -546,6 +576,8 @@ public final class SpeakerPlayback {
         for (int i = 0; i < running.size(); i++) {
             PlaybackDriver.drive(backend, running.get(i), gains[i], escSuspended);
         }
+        // 驱动之后才看：打开失败是这一 tick 的驱动里发生的
+        notifyOpenFailures();
 
         // 诊断：有方块在播、却一个组都没建起来——这是"点了播放没声音且日志空白"的唯一形态，
         // 每 40 tick 最多一行，避免刷屏
@@ -557,6 +589,34 @@ public final class SpeakerPlayback {
                 + "无曲目名 " + skippedNoTrack + " 块、振幅为 0 " + skippedSilent + " 块、Esc 挂起/等快照 "
                 + skippedSuspended + " 块；"
                 + "扫描到方块 " + SPEAKERS.size() + " 块");
+        }
+    }
+
+    /**
+     * 本设备打不开某个文件时，给玩家一条看得见的提示。
+     *
+     * <p><b>为什么要有这条</b>：界面上的"正在播放"说的是**服务端**在不在播；本设备打不开时，
+     * 那行字照样亮着，实际却一点声音也没有。没有这条提示，玩家只会以为游戏没声音，
+     * 除非他去翻日志或去查状态。
+     *
+     * <p><b>同一首 + 同一原因只提示一次</b>（{@link OpenFailureNotice}）：打开失败会按退避反复重试，
+     * 每次都提示就是刷屏；原因变了（文件被换掉、内容换了）才再报一次。
+     */
+    private static void notifyOpenFailures() {
+        for (SourceGroup group : GROUPS.values()) {
+            String reason = group.openFailureReason;
+            if (reason == null) {
+                continue;
+            }
+            if (!OpenFailureNotice.firstTime(group.track, reason)) {
+                continue;
+            }
+            Minecraft minecraft = Minecraft.getMinecraft();
+            if (minecraft == null || minecraft.player == null) {
+                continue;
+            }
+            minecraft.player.sendMessage(new TextComponentString(Explainstone.CHAT_PREFIX
+                + GuiText.format("msg.explainstone.playback.open_failed", group.track, reason)));
         }
     }
 

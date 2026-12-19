@@ -158,6 +158,29 @@ public class OggProbeTest {
         assertFalse(OggProbe.looksLikeOgg(null));
     }
 
+    /**
+     * "确定不是可播音频"与"读不到、判不了"必须分开。
+     *
+     * <p>前者拒收（投放口登记据此把坏文件挡在曲库外），后者放行：
+     * 一次磁盘抖动或杀软锁文件不该把一份好歌踢出曲库。
+     */
+    @Test
+    public void notPlayableOnlyWhenTheFileWasReadAndIsNotAudio() throws IOException {
+        byte[] theora = "theora".getBytes(StandardCharsets.US_ASCII);
+        File video = write("video.ogg", page(theora));
+        assertTrue("读到、且页头里没有 Vorbis/Opus = 确定不是音频",
+            OggProbe.notPlayable(OggCodec.probe(video)));
+
+        File good = write("good.ogg", page(vorbisId()));
+        assertFalse("认得出 Vorbis 就不是\"确定不是音频\"",
+            OggProbe.notPlayable(OggCodec.probe(good)));
+
+        File missing = new File(dir, "missing.ogg");
+        assertFalse("读不到只能算判不了，不能据此拒收",
+            OggProbe.notPlayable(OggCodec.probe(missing)));
+        assertFalse(OggProbe.notPlayable(null));
+    }
+
     /** 大小写敏感：`OGGS` 不是 Ogg 的魔数（真文件一定是 `OggS`）。 */
     @Test
     public void magicIsCaseSensitive() throws IOException {

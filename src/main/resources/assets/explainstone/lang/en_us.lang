@@ -110,6 +110,10 @@ msg.explainstone.audible.suspended=Suspended by Esc (the server keeps playing)
 msg.explainstone.audible.suspended.sp=Suspended by Esc
 msg.explainstone.audible.block_missing=Block is gone
 msg.explainstone.audible.starting=Starting
+msg.explainstone.audible.cannot_open=This device cannot open the current audio file: %1$s
+
+# Shown when this device cannot open an audio file (a client-side failure, not a server rejection)
+msg.explainstone.playback.open_failed=This device cannot play "%1$s": %2$s
 
 
 # Global sync (singleplayer also rescans the drop folder and audits store/)

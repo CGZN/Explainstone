@@ -37,6 +37,14 @@ final class SourceGroup {
     boolean repeatOne;
     float gain;
     String blockedReason;
+    /**
+     * 最近一次"打不开音频文件"的原因（人类可读）；null = 没失败过（或已经好了）。
+     *
+     * <p>界面上的"正在播放"说的是**服务端**在不在播；本设备为什么不出声是另一回事。
+     * 这个字段就是后者的答案：有了它，{@code /es status} 才不会把"打不开"说成"正在起播"，
+     * 玩家也有一条能直接看到的提示，不必去翻日志。
+     */
+    String openFailureReason;
     boolean reported;
     /** 已经"放完但服务端还在播"的连续 tick 数。 */
     int finishedTicks;
@@ -120,11 +128,12 @@ final class SourceGroup {
         openRetryAtMs = nowMs + RetryBackoff.delayTicks(openFailures) * 50L;
     }
 
-    /** 打开成功：把冷却记录清掉。 */
+    /** 打开成功：把冷却记录清掉，之前那条"打不开"的理由也不再成立。 */
     void noteOpenSucceeded() {
         openFailKey = null;
         openFailures = 0;
         openRetryAtMs = 0L;
+        openFailureReason = null;
     }
 
     /** 文件指纹：路径 + 大小 + 修改时间。文件被替换 / 补全后指纹变化，冷却随之失效。 */

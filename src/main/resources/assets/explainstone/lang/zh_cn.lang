@@ -110,6 +110,10 @@ msg.explainstone.audible.suspended=Esc 挂起（服务端仍在播放）
 msg.explainstone.audible.suspended.sp=Esc 挂起
 msg.explainstone.audible.block_missing=方块不在
 msg.explainstone.audible.starting=正在起播
+msg.explainstone.audible.cannot_open=本设备打不开当前音频文件：%1$s
+
+# 本设备打不开音频文件时的提示（客户端自己发现的失败，不是服务端拒收）
+msg.explainstone.playback.open_failed=本设备打不开《%1$s》：%2$s
 
 
 # 全局同步（单人存档顺带重扫投放口与 store）

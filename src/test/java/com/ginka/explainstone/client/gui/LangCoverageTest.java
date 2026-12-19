@@ -246,7 +246,7 @@ public class LangCoverageTest {
     }
 
     /**
-     * 键的总数与变体数一起钉住：**291 键 = 229 兜底 + 62 {@code .sp}`**（6.0.0 加回基础款「石头讲解石」，多一条 tile.explainstone.stone_speaker_block.name；6.1.0 又加了两个装饰件的名字：tile.explainstone.broadcast_transmitter.name 与 item.explainstone.trumpet.name；6.2.2 删掉特朗谱，去掉 item.explainstone.trumpet.name；6.2.19 加了两个忙闲回话键：msg.explainstone.adoptcache.busy 与 msg.explainstone.admin.adopt_busy），{@code .mp} 一条不剩。
+     * 键的总数与变体数一起钉住：**293 键 = 231 兜底 + 62 {@code .sp}`**（6.0.0 加回基础款「石头讲解石」，多一条 tile.explainstone.stone_speaker_block.name；6.1.0 又加了两个装饰件的名字：tile.explainstone.broadcast_transmitter.name 与 item.explainstone.trumpet.name；6.2.2 删掉特朗谱，去掉 item.explainstone.trumpet.name；6.2.19 加了两个忙闲回话键：msg.explainstone.adoptcache.busy 与 msg.explainstone.admin.adopt_busy；6.2.26 加了两条“本设备打不开音频文件”的键：msg.explainstone.audible.cannot_open 与 msg.explainstone.playback.open_failed），{@code .mp} 一条不剩。
      *
      * <p>**两条文案各只回答一件事**：`edit.list_empty` 是"列表是空的"、`edit.unchanged` 是"列表里
      * 没有这首"。不要合成一句，也不要加 `edit.now`——它要报的是发送前本地算的数，与紧随其后的
@@ -272,7 +272,7 @@ public class LangCoverageTest {
                     mp++;
                 }
             }
-            assertEquals(lang + " 的总键数变了", 291, entries.size());
+            assertEquals(lang + " 的总键数变了", 293, entries.size());
             assertEquals(lang + " 的 .sp 条数变了", 62, sp);
             assertEquals(lang + " 出现了 .mp 变体（4.4.8 起并回兜底键）", 0, mp);
         }

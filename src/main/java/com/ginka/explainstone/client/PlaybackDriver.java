@@ -349,7 +349,11 @@ final class PlaybackDriver {
         // 先收掉这一组（dispose 会清 blockedReason），再把原因写回去，别让失败原因记完就被抹掉
         group.dispose();
         if (error instanceof IOException) {
-            blocked(group, "打不开音频文件：" + describe((Exception) error));
+            String cause = describe((Exception) error);
+            blocked(group, "打不开音频文件：" + cause);
+            // 失败原因留在组上：界面上的"正在播放"说的是服务端，本设备为什么不出声是另一回事。
+            // 没有它，这次失败就只剩日志里的一行 WARN，玩家在界面上看不出任何异样。
+            group.openFailureReason = cause;
             // 打不开的若是缓存文件，说明盘上那份已不是它该有的内容（决策 AQ）。
             // 只有"内容解不开"才去怀疑文件；"这一版不支持"或读盘失败都不能删玩家的歌。
             if (error instanceof AudioException && ((AudioException) error).isCorrupt()) {
@@ -357,7 +361,9 @@ final class PlaybackDriver {
             }
         } else {
             // 声卡一侧彻底崩了时不要把客户端拖崩
-            blocked(group, "创建音频源失败：" + error);
+            String cause = String.valueOf(error);
+            blocked(group, "创建音频源失败：" + cause);
+            group.openFailureReason = cause;
         }
     }
 

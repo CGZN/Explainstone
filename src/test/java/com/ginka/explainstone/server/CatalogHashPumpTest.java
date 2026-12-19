@@ -98,6 +98,31 @@ public class CatalogHashPumpTest {
     }
 
     /**
+     * 投放口里的不合格文件不得进曲库。
+     *
+     * <p>登记链路在哈希阶段就探出了"确定不是可播音频"（页头里没有 Vorbis / Opus）：
+     * 直接拒收、连刚落的实体一起清掉，**投放口原件保留**——服务端不替人删文件。
+     *
+     * <p>这条是"显示正在播放、实际不出声"的根因所在：一份认不出来的内容进了曲库，
+     * 就会被选中播放，而每个客户端都建不出声源。
+     */
+    @Test
+    public void notAudioFileIsRejectedAndNeverRegistered() throws Exception {
+        clean();
+        File source = new File(musicDir(), "fake.ogg");
+        // 改名成 .ogg 的 mp3：扩展名对、大小对，只有内容不是可播的 Ogg
+        Files.write(source.toPath(), new byte[] {'I', 'D', '3', 4, 0, 0, 0, 0, 0, 0, 0, 0});
+
+        assertTrue(CatalogStore.rescanNow().ok);
+        pumpUntilIdle(true);
+
+        assertEquals("不合格文件不得进曲库", 0, CatalogStore.size());
+        File entity = new File(StoreFiles.dir(), Hasher.sha1Of(source).hex() + ".ogg");
+        assertTrue("不合格文件不得留下实体", !entity.exists());
+        assertTrue("投放口原件应保留", source.exists());
+    }
+
+    /**
      * G9-S1：哈希完成后、结果登记前源文件被覆盖——结果里的 (length, mtime) 快照与当前文件不一致。
      * 不能把新文件的属性写进索引，也不能留下旧实体；必须回滚实体并重新入队，第二次哈希登记新内容。
      */
