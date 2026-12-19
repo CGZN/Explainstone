@@ -65,6 +65,11 @@ final class SourceGroup {
     private long pendingSeekAtTick;
 
     TrackAnalysis analysis;
+    /**
+     * 当前 {@link #analysis} 对应的分析键（曲名 + 文件指纹，见 {@link TrackAnalysisCache#keyFor}）。
+     * 文件被替换 / 换服同名时键变了，旧摘要必须丢掉重取（G9-C4）。
+     */
+    String analysisKey;
     AudioTrack audio;
     /** 后台读盘/解容器中的打开任务（由 {@link PlaybackDriver} 写入，主线程消费）。 */
     volatile PlaybackDriver.PendingOpen pendingOpen;

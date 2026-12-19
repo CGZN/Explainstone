@@ -51,6 +51,9 @@ public final class CacheVerifier {
 
     private static final ExecutorService WORKER = Threads.single("explainstone-verify");
 
+    /** 会话 / 重置代次：{@link #reset()} 递增，旧代次的回填结果一律丢弃（G9-C3）。 */
+    private static volatile int generation;
+
     private CacheVerifier() {
     }
 
@@ -95,32 +98,52 @@ public final class CacheVerifier {
         Log.debug("怀疑缓存文件已损坏 id=" + id.shortHex() + " name=" + track);
         final File target = file;
         final String name = track;
-        ClientThreads.execute(WORKER, new Runnable() {
-            @Override
-            public void run() {
-                TrackId actual = null;
-                String error = null;
-                try {
-                    actual = Hasher.sha1Of(target);
-                } catch (IOException e) {
-                    error = e.getMessage();
-                }
-                final TrackId hash = actual;
-                final String failure = error;
-                ClientThreads.postToMain(new Runnable() {
-                    @Override
-                    public void run() {
-                        finish(name, target, id, hash, failure);
+        final int gen = generation;
+        try {
+            ClientThreads.execute(WORKER, new Runnable() {
+                @Override
+                public void run() {
+                    if (gen != generation) {
+                        // 换会话 / 重置前排下的校验：不必再读整文件，也不碰新会话的 RUNNING
+                        return;
                     }
-                });
+                    TrackId actual = null;
+                    String error = null;
+                    try {
+                        actual = Hasher.sha1Of(target);
+                    } catch (IOException e) {
+                        error = e.getMessage();
+                    } catch (RuntimeException e) {
+                        error = String.valueOf(e);
+                    }
+                    final TrackId hash = actual;
+                    final String failure = error;
+                    ClientThreads.postToMain(new Runnable() {
+                        @Override
+                        public void run() {
+                            finish(gen, name, target, id, hash, failure);
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException e) {
+            // 执行器关停 / 拒绝：不能让 RUNNING 永远占着，否则这一首以后再也不校验
+            if (gen == generation) {
+                RUNNING.remove(id);
             }
-        });
+            Log.warn("缓存校验任务提交失败 id=" + id.shortHex(), e);
+        }
     }
 
-    /** `/es reload` 时调用：允许把已经确认过的文件再算一遍（玩家可能刚手工换过文件），清掉退避。 */
+    /**
+     * 换会话 / `/es reload` 时调用：推进代次（旧代次的迟到结果作废），清掉已验证 / 退避
+     * 与**正在算的标记**（否则取消在途后同一首会永远被挡在 RUNNING 外）。
+     */
     public static void reset() {
+        generation++;
         VERIFIED.clear();
         QUIET_UNTIL.clear();
+        RUNNING.clear();
     }
 
     private static long nowMs() {
@@ -138,7 +161,13 @@ public final class CacheVerifier {
         QUIET_UNTIL.put(id, Long.valueOf(nowMs + SUSPECT_BACKOFF_MS));
     }
 
-    private static void finish(String track, File file, TrackId expected, TrackId actual, String error) {
+    private static void finish(int gen, String track, File file, TrackId expected, TrackId actual,
+                               String error) {
+        if (gen != generation) {
+            // 旧会话 / 重置前的结果：不删缓存、不重取、也不动新会话的 RUNNING（G9-C3）
+            Log.debug("stale cache verify result dropped id=" + expected.shortHex());
+            return;
+        }
         RUNNING.remove(expected);
         long now = nowMs();
         if (actual == null) {

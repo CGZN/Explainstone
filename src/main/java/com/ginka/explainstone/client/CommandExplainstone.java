@@ -712,10 +712,10 @@ public class CommandExplainstone implements ICommand {
         if (track == null) {
             return 0L;
         }
-        TrackAnalysis analysis = TrackAnalysisCache.get(track);
+        File file = TrackFiles.fileOf(track);
+        TrackAnalysis analysis = TrackAnalysisCache.get(track, file);
         if (analysis == null) {
-            File file = TrackLibrary.fileOf(track);
-            if (file != null && file.isFile() && !TrackAnalysisCache.hasFailed(track)) {
+            if (file != null && file.isFile() && !TrackAnalysisCache.hasFailed(track, file)) {
                 TrackAnalysisCache.request(track, file);
             }
             return 0L;
@@ -764,7 +764,8 @@ public class CommandExplainstone implements ICommand {
         for (int i = DEFERRED_DURATION.size() - 1; i >= 0; i--) {
             DeferredDuration pending = DEFERRED_DURATION.get(i);
             pending.waitedTicks++;
-            TrackAnalysis analysis = TrackAnalysisCache.get(pending.track);
+            File pendingFile = TrackFiles.fileOf(pending.track);
+            TrackAnalysis analysis = TrackAnalysisCache.get(pending.track, pendingFile);
             if (analysis != null) {
                 DEFERRED_DURATION.remove(i);
                 EntityPlayer current = Minecraft.getMinecraft().player;

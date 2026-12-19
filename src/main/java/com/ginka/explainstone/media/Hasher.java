@@ -88,18 +88,37 @@ public final class Hasher {
         }
     }
 
+    /** 哈希计算的取消检查：每读一块（64KB）问一次，取消后尽快停手，不再白读慢盘（G9-C5）。 */
+    public interface Cancellation {
+        boolean isCancelled();
+    }
+
     /**
      * @return 文件的 sha1（40 位小写十六进制）
      * @throws IOException 文件读不了（不存在、被占用、权限）
      */
     public static TrackId sha1Of(File file) throws IOException {
+        return sha1Of(file, null);
+    }
+
+    /**
+     * 同 {@link #sha1Of(File)}，但支持取消：每读完一块检查一次 {@code cancellation}，
+     * 已取消就抛 {@link IOException}（调用方按"任务已作废"静默丢弃，不当作读盘失败报错）。
+     */
+    public static TrackId sha1Of(File file, Cancellation cancellation) throws IOException {
         MessageDigest digest = newDigest();
         byte[] buffer = new byte[BUFFER_BYTES];
         InputStream in = new FileInputStream(file);
         try {
             int read;
             while ((read = in.read(buffer)) > 0) {
+                if (cancellation != null && cancellation.isCancelled()) {
+                    throw new IOException("hash cancelled");
+                }
                 digest.update(buffer, 0, read);
+            }
+            if (cancellation != null && cancellation.isCancelled()) {
+                throw new IOException("hash cancelled");
             }
         } finally {
             try {

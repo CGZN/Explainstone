@@ -69,8 +69,13 @@ public final class Uploader {
 
     /** 每 tick 发几片（28KB/片）。 */
     private static final int CHUNKS_PER_TICK = 4;
-    /** 等回执 / 等后台哈希结果的时限（tick）。200 tick = 10 秒：正常情况下服务端下一 tick 就回，哈希也就几百毫秒。 */
+    /** 等回执的时限（tick）。200 tick = 10 秒：正常情况下服务端下一 tick 就回。 */
     private static final int TIMEOUT_TICKS = 200;
+    /**
+     * 哈希**真正开始执行**后的执行上限（毫秒）：排队等待不计时，只看读盘 + 摘要计算本身；
+     * 60 秒足够慢盘算完 32 MiB，同时真正卡死的读盘仍能被看门狗收掉（G9-C5）。
+     */
+    static final long HASH_EXEC_TIMEOUT_MS = 60_000L;
     /**
      * 等玩家确认的时限（tick）：60 秒。
      *
@@ -135,6 +140,14 @@ public final class Uploader {
         int chunkCount;
         int phase = PHASE_CHECKING;
         long lastTick;
+        /** 后台哈希是否已经真正开始执行（排队等待期间保持 false，不计执行超时）。 */
+        volatile boolean hashStarted;
+        /** 哈希真正开始执行的单调毫秒时刻（看门狗从这一刻起算）。 */
+        volatile long hashStartedAtMs;
+        /** 读盘哈希任务是否已作废（取消 / 断线 / 重置）：任务里每块检查，取消后尽快停手。 */
+        volatile boolean hashCancelled;
+        /** 创建这个任务时的哈希会话代次；换服 / 重置后旧任务即使还没跑到也不再读盘。 */
+        final int hashEpoch;
         /**
          * 这一首的确认框**真的上过屏**没有（{@link #markConfirmShown} 置真）。
          *
@@ -169,6 +182,7 @@ public final class Uploader {
             this.quiet = quiet;
             this.auto = auto;
             this.token = nextToken();
+            this.hashEpoch = hashSessionEpoch;
         }
     }
 
@@ -256,6 +270,8 @@ public final class Uploader {
     private static long singleFileLimit = TransferLimits.MAX_TRACK_BYTES;
     /** 上一次发出去的关联标识（见 {@link Job#token}）。溢出后跳过 0——0 是"对端不认这个字段"。 */
     private static int tokenSeq;
+    /** 哈希会话代次：{@link #reset()} 递增，换服 / 重置后旧任务排队的哈希任务不再读盘（G9-C5）。 */
+    private static volatile int hashSessionEpoch;
 
     private Uploader() {
     }
@@ -507,12 +523,6 @@ public final class Uploader {
                 mib(singleFileLimit)));
             return;
         }
-        // **上传前按 Ogg 页结构看一眼**（与投放口/认领同一口径，见 OggProbe）：扩展名是 .ogg、
-        // 内容却不是（最常见的是 mp3 改名，或只在开头塞了 `OggS` 的垃圾），服务端收齐后会拒收。
-        // 这里**不阻断**（玩家可能就是想在服务端那边拿个明确的"不收"），
-        // 但必须当场说一句，别让他等十几秒才看到失败。
-        // 探测读 8KB 页头放后台线程：放在这里同步读会把"点一下上传"变成主线程磁盘等待。
-        checkOggAsync(file, name, size, quiet);
         boolean busy = job != null || !queue.isEmpty();
         // **同一首不排第二遍**：双击同一行、或界面点了之后自动上传又挑中它，
         // 都会走成"传完再传一遍"，然后在聊天栏里多出一条"已经有这份内容"。
@@ -557,6 +567,13 @@ public final class Uploader {
         } else {
             job = fresh;
         }
+        // **上传前按 Ogg 页结构看一眼**（与投放口/认领同一口径，见 OggProbe）：扩展名是 .ogg、
+        // 内容却不是（最常见的是 mp3 改名，或只在开头塞了 `OggS` 的垃圾），服务端收齐后会拒收。
+        // 这里**不阻断**（玩家可能就是想在服务端那边拿个明确的"不收"），
+        // 但必须当场说一句，别让他等十几秒才看到失败。
+        // 放在任务建立之后：探测的回调要按任务存活判断，取消 / 换服之后不能再往界面写提示（G9-C3）。
+        // 探测读 8KB 页头放后台线程：主线程读会把"点一下上传"变成磁盘等待。
+        checkOggAsync(fresh);
         // **账本检查在点击那一刻开始**：哪怕这一首排着队、几分钟后才发片，哈希与"删过没有"
         // 也在这里就做——确认框问的是"你刚点的这首"，不是"轮到的那首"。
         prepare(fresh, knownId);
@@ -581,10 +598,25 @@ public final class Uploader {
             ClientThreads.execute(HASHER, new Runnable() {
                 @Override
                 public void run() {
+                    if (fresh.hashCancelled || fresh.hashEpoch != hashSessionEpoch) {
+                        // 还没轮到就已经取消 / 换服：不读慢盘，也不回主线程
+                        return;
+                    }
+                    fresh.hashStarted = true;
+                    fresh.hashStartedAtMs = System.nanoTime() / 1000000L;
                     final TrackId id;
                     try {
-                        id = Hasher.sha1Of(fresh.file);
+                        id = Hasher.sha1Of(fresh.file, new Hasher.Cancellation() {
+                            @Override
+                            public boolean isCancelled() {
+                                return fresh.hashCancelled || fresh.hashEpoch != hashSessionEpoch;
+                            }
+                        });
                     } catch (IOException e) {
+                        if (fresh.hashCancelled || fresh.hashEpoch != hashSessionEpoch) {
+                            // 取消导致的提前停手不是读盘失败；任务已作废，不再报错
+                            return;
+                        }
                         ClientThreads.postToMain(new Runnable() {
                             @Override
                             public void run() {
@@ -885,6 +917,14 @@ public final class Uploader {
         return nowTick - lastProgressTick > TIMEOUT_TICKS;
     }
 
+    /**
+     * 哈希是否执行超时（G9-C5）：未开始执行（还在 HASHER 单线程队列里排队）永远不算超时；
+     * 开始执行后只按执行耗时（单调毫秒）判，不把排队时间算进去。
+     */
+    static boolean hashTimedOut(boolean hashStarted, long hashStartedAtMs, long nowMs) {
+        return hashStarted && nowMs - hashStartedAtMs > HASH_EXEC_TIMEOUT_MS;
+    }
+
     /** 主线程取走后台读交回的结果（{@link #tick()} 开头调；单测可直接调）。 */
     static void drainReadResults() {
         ReadResult next;
@@ -918,8 +958,10 @@ public final class Uploader {
         }
         UploadPhases.Step step = UploadPhases.stepOf(current.phase);
         if (step == UploadPhases.Step.WAIT_HASH) {
-            // 哈希还在后台跑（或刚点完）：只判它有没有卡死，不重复发起
-            if (tick - current.lastTick > TIMEOUT_TICKS) {
+            // 哈希还在后台排队或执行：排队等待不计时（批量点十首时队头哈希可能排很久），
+            // 只有真正开始执行后超过执行上限才按卡死收掉（G9-C5）
+            if (hashTimedOut(current.hashStarted, current.hashStartedAtMs,
+                System.nanoTime() / 1000000L)) {
                 fail(current, GuiText.format("msg.explainstone.upload.timeout"));
             }
             return;
@@ -1080,11 +1122,15 @@ public final class Uploader {
     public static void reset() {
         String canceled = null;
         for (Job next : queue) {
+            next.hashCancelled = true;
             canceled = canceled == null ? next.name : canceled + "," + next.name;
         }
         if (job != null) {
+            job.hashCancelled = true;
             canceled = canceled == null ? job.name : canceled + "," + job.name;
         }
+        // 推进哈希代次：还在 HASHER 队列里的旧任务轮到时会直接跳过，不再读盘
+        hashSessionEpoch++;
         queue.clear();
         if (job != null) {
             closeQuietly(job);
@@ -1114,8 +1160,10 @@ public final class Uploader {
      * <p>读 8KB（{@code OggProbe.looksLikeOgg}）放在后台线程，点击上传不在主线程做同步磁盘读；
      * 结论仍用同一句提示写回界面/聊天栏（{@code notify} 必须回主线程）。
      */
-    private static void checkOggAsync(final File file, final String name, final long size,
-                                      final boolean quiet) {
+    private static void checkOggAsync(final Job target) {
+        final File file = target.file;
+        final String name = target.name;
+        final long size = target.size;
         try {
             ClientThreads.execute(PROBE, new Runnable() {
                 @Override
@@ -1128,7 +1176,12 @@ public final class Uploader {
                     ClientThreads.postToMain(new Runnable() {
                         @Override
                         public void run() {
-                            Uploader.notify(quiet,
+                            // 期间可能已取消 / 断线 / 换服：旧任务的提示不能落到新会话的界面上
+                            if (!isLive(target)) {
+                                Log.debug("upload not-ogg hint dropped name=" + target.name);
+                                return;
+                            }
+                            Uploader.notify(target.quiet,
                                 GuiText.format("msg.explainstone.upload.not_ogg_hint", name));
                         }
                     });
@@ -1341,6 +1394,8 @@ public final class Uploader {
      * 就永远留在队里占着「等待上传」，或者让确认框对着一个已经不存在的任务弹。
      */
     private static void detach(Job target) {
+        // 任务一旦摘掉，排队的哈希轮到时应立刻停手（取消 / 失败 / 换服）
+        target.hashCancelled = true;
         if (job == target) {
             job = null;
         }

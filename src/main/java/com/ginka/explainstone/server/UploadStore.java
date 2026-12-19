@@ -120,6 +120,17 @@ public final class UploadStore {
     /** 已交给后台收尾、还没在主线程登记的在途字节（计入全局上限，防并发超卖）。 */
     private static long finalizingBytes;
 
+    /**
+     * 每个玩家已交给后台收尾、还没在主线程登记的新内容字节 / 曲目数（G9-I4）。
+     *
+     * <p>`onDone` 先把会话从 {@link #JOBS} 摘掉、后台收尾完成前又还没进曲库，这段窗口里
+     * 只看目录用量会让同一玩家在同 tick 再 Query 时绕开每人配额；所以按玩家记在途，
+     * `onQuery` / `onDone` / `applyFinalized` 三处都要把它算进去。
+     */
+    private static final Map<UUID, Long> FINALIZING_BYTES_BY_PLAYER = new HashMap<UUID, Long>();
+    private static final Map<UUID, Integer> FINALIZING_TRACKS_BY_PLAYER =
+        new HashMap<UUID, Integer>();
+
     /** 主线程按 UUID 找在线玩家（回执收件人）；单测可注入空实现，避免依赖 Forge 运行态。 */
     interface PlayerFinder {
         EntityPlayerMP find(UUID uuid);
@@ -200,12 +211,20 @@ public final class UploadStore {
         final Codec codec;
         final long durationMs;
         final IOException error;
+        /** 这次收尾是否把临时文件移成了目标实体（配额回滚时只有自己移出来的才能删）。 */
+        final boolean movedTarget;
 
         FileResult(int outcome, Codec codec, long durationMs, IOException error) {
+            this(outcome, codec, durationMs, error, false);
+        }
+
+        FileResult(int outcome, Codec codec, long durationMs, IOException error,
+                   boolean movedTarget) {
             this.outcome = outcome;
             this.codec = codec;
             this.durationMs = durationMs;
             this.error = error;
+            this.movedTarget = movedTarget;
         }
     }
 
@@ -231,6 +250,7 @@ public final class UploadStore {
             part.delete();
             return new FileResult(FINALIZE_NOT_OGG, Codec.UNKNOWN, 0L, null);
         }
+        boolean movedTarget = false;
         try {
             File dir = target.getParentFile();
             if (dir != null && !dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
@@ -248,6 +268,7 @@ public final class UploadStore {
                     part.delete();
                     throw e;
                 }
+                movedTarget = true;
                 StoreFiles.noteRosterChanged();
                 // 落地之后再量一次：盘满 / 配额 / 网络盘截断都可能让"移动成功但只有半截"
                 if (target.length() != totalBytes) {
@@ -264,7 +285,7 @@ public final class UploadStore {
             }
             Codec codec = OggCodec.detect(target);
             long durationMs = OggDuration.durationMsOf(target);
-            return new FileResult(FINALIZE_OK, codec, durationMs, null);
+            return new FileResult(FINALIZE_OK, codec, durationMs, null, movedTarget);
         } catch (IOException e) {
             part.delete();
             return new FileResult(FINALIZE_IO_ERROR, Codec.UNKNOWN, 0L, e);
@@ -375,6 +396,8 @@ public final class UploadStore {
         uploadEpoch++;
         FINISHED.clear();
         finalizingBytes = 0L;
+        FINALIZING_BYTES_BY_PLAYER.clear();
+        FINALIZING_TRACKS_BY_PLAYER.clear();
         tick = 0L;
         if (count > 0) {
             Log.info("upload reset sessions=" + count + " (server stopping)");
@@ -478,13 +501,15 @@ public final class UploadStore {
                 return;
             }
         }
-        long used = CatalogStore.uploadedBytesOf(uuid.toString());
+        // 每人配额要把**后台收尾中的在途**算进去（G9-I4）：Done 之后、登记之前目录里还看不到这一首，
+        // 只看目录用量会让同一玩家在同 tick 再问一次就超卖
+        long used = CatalogStore.uploadedBytesOf(uuid.toString()) + finalizingBytesOf(uuid);
         if (used + total > PER_PLAYER_BYTES) {
             send(player, new PacketUploadReply(PacketUploadReply.QUOTA_BYTES, used + total,
                 PER_PLAYER_BYTES), token);
             return;
         }
-        int count = CatalogStore.uploadedCountOf(uuid.toString());
+        int count = CatalogStore.uploadedCountOf(uuid.toString()) + finalizingTracksOf(uuid);
         if (count >= PER_PLAYER_TRACKS) {
             send(player, new PacketUploadReply(PacketUploadReply.QUOTA_TRACKS, count,
                 PER_PLAYER_TRACKS), token);
@@ -614,10 +639,35 @@ public final class UploadStore {
                 }
             }
         }
+        // 每人配额在落盘前**按在途再复核一次**：Query 到 Done 之间同一玩家可能已有别的收尾
+        // 在途 / 已登记，超限就删残片并回配额错误（G9-I4）
+        if (fresh) {
+            long heldBytes = CatalogStore.uploadedBytesOf(job.uuid.toString())
+                + finalizingBytesOf(job.uuid) + totalBytes;
+            if (heldBytes > PER_PLAYER_BYTES) {
+                part.delete();
+                Log.warn("upload quota bytes name=" + finalName
+                    + " id=" + id.shortHex() + " bytes=" + heldBytes + " by=" + job.playerName);
+                send(player, new PacketUploadReply(PacketUploadReply.QUOTA_BYTES, heldBytes,
+                    PER_PLAYER_BYTES), job.token);
+                return;
+            }
+            int heldTracks = CatalogStore.uploadedCountOf(job.uuid.toString())
+                + finalizingTracksOf(job.uuid) + 1;
+            if (heldTracks > PER_PLAYER_TRACKS) {
+                part.delete();
+                Log.warn("upload quota tracks name=" + finalName
+                    + " id=" + id.shortHex() + " tracks=" + heldTracks + " by=" + job.playerName);
+                send(player, new PacketUploadReply(PacketUploadReply.QUOTA_TRACKS, heldTracks,
+                    PER_PLAYER_TRACKS), job.token);
+                return;
+            }
+        }
         final int epoch = uploadEpoch;
         final long addedAt = System.currentTimeMillis();
         final FinalizeJob finalJob = new FinalizeJob(epoch, id, finalName, totalBytes,
             job.playerName, job.uuid, addedAt, fresh, job.token, part, target);
+        beginFinalizing(job.uuid, totalBytes, fresh);
         finalizingBytes += totalBytes;
         try {
             FINALIZER.execute(new Runnable() {
@@ -645,6 +695,7 @@ public final class UploadStore {
             });
         } catch (RuntimeException e) {
             finalizingBytes -= totalBytes;
+            endFinalizing(job.uuid, totalBytes, fresh);
             part.delete();
             Log.error("upload finalize schedule failed id=" + id.shortHex(), e);
             send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), job.token);
@@ -663,7 +714,11 @@ public final class UploadStore {
                 // 换世界 / 关停前的结果：不登记进新世界，也不动新世界的在途计数
                 continue;
             }
+            // 先把该玩家在途（含当前这一份）记下来，再释放全局 / 每人计数：配额复核要用"含当前这一份"的值
+            long inFlightBytes = finalizingBytesOf(job.playerUuid);
+            int inFlightTracks = finalizingTracksOf(job.playerUuid);
             finalizingBytes = Math.max(0L, finalizingBytes - job.totalBytes);
+            endFinalizing(job.playerUuid, job.totalBytes, job.freshContent);
             EntityPlayerMP player = playerFinder.find(job.playerUuid);
             FileResult result = done.result;
             if (result.outcome == FINALIZE_NOT_OGG) {
@@ -673,6 +728,36 @@ public final class UploadStore {
             if (result.outcome != FINALIZE_OK) {
                 send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), job.token);
                 continue;
+            }
+            // 登记前按"目录已用 + 含当前这一份的在途"再复核每人配额：并发收尾 / 慢收尾期间
+            // 同一玩家可能已越过上限，超限就回滚本次移出的实体并回配额错误（G9-I4）
+            // 期间已被别人登记同 id / 占了同名时，交给下面的 registerUploadedKnown 走既有分支，
+            // 不能因为配额先把重复/占名报成配额错误
+            boolean willAddNew = job.freshContent && !CatalogStore.containsId(job.id)
+                && CatalogStore.idOf(job.name) == null;
+            if (willAddNew) {
+                long heldBytes = CatalogStore.uploadedBytesOf(job.playerUuid.toString())
+                    + inFlightBytes;
+                if (heldBytes > PER_PLAYER_BYTES) {
+                    rollbackFinalizedEntity(job, result);
+                    Log.warn("upload finalized over quota name=" + job.name
+                        + " id=" + job.id.shortHex() + " bytes=" + heldBytes
+                        + " by=" + job.playerName);
+                    send(player, new PacketUploadReply(PacketUploadReply.QUOTA_BYTES, heldBytes,
+                        PER_PLAYER_BYTES), job.token);
+                    continue;
+                }
+                int heldTracks = CatalogStore.uploadedCountOf(job.playerUuid.toString())
+                    + inFlightTracks;
+                if (heldTracks > PER_PLAYER_TRACKS) {
+                    rollbackFinalizedEntity(job, result);
+                    Log.warn("upload finalized over quota name=" + job.name
+                        + " id=" + job.id.shortHex() + " tracks=" + heldTracks
+                        + " by=" + job.playerName);
+                    send(player, new PacketUploadReply(PacketUploadReply.QUOTA_TRACKS, heldTracks,
+                        PER_PLAYER_TRACKS), job.token);
+                    continue;
+                }
             }
             TrackCatalog.AddResult added = CatalogStore.registerUploadedKnown(job.id, job.name,
                 job.totalBytes, job.playerName, job.playerUuid.toString(), job.addedAt,
@@ -717,6 +802,65 @@ public final class UploadStore {
     }
 
     // ------------------------------------------------------------------ 工具
+
+    /** 该玩家在后台收尾中的新内容字节数（调用方在主线程且持有类锁）。 */
+    private static long finalizingBytesOf(UUID uuid) {
+        if (uuid == null) {
+            return 0L;
+        }
+        Long value = FINALIZING_BYTES_BY_PLAYER.get(uuid);
+        return value == null ? 0L : value.longValue();
+    }
+
+    /** 该玩家在后台收尾中的新内容曲目数（调用方在主线程且持有类锁）。 */
+    private static int finalizingTracksOf(UUID uuid) {
+        if (uuid == null) {
+            return 0;
+        }
+        Integer value = FINALIZING_TRACKS_BY_PLAYER.get(uuid);
+        return value == null ? 0 : value.intValue();
+    }
+
+    /** 提交后台收尾时给该玩家记在途（只算会写入归属的新内容）。 */
+    private static void beginFinalizing(UUID uuid, long bytes, boolean fresh) {
+        if (uuid == null || !fresh) {
+            return;
+        }
+        FINALIZING_BYTES_BY_PLAYER.put(uuid, Long.valueOf(finalizingBytesOf(uuid) + bytes));
+        FINALIZING_TRACKS_BY_PLAYER.put(uuid, Integer.valueOf(finalizingTracksOf(uuid) + 1));
+    }
+
+    /** 收尾结果落定 / 提交失败时释放该玩家的在途。 */
+    private static void endFinalizing(UUID uuid, long bytes, boolean fresh) {
+        if (uuid == null || !fresh) {
+            return;
+        }
+        long leftBytes = Math.max(0L, finalizingBytesOf(uuid) - bytes);
+        if (leftBytes == 0L) {
+            FINALIZING_BYTES_BY_PLAYER.remove(uuid);
+        } else {
+            FINALIZING_BYTES_BY_PLAYER.put(uuid, Long.valueOf(leftBytes));
+        }
+        int leftTracks = Math.max(0, finalizingTracksOf(uuid) - 1);
+        if (leftTracks == 0) {
+            FINALIZING_TRACKS_BY_PLAYER.remove(uuid);
+        } else {
+            FINALIZING_TRACKS_BY_PLAYER.put(uuid, Integer.valueOf(leftTracks));
+        }
+    }
+
+    /**
+     * 配额复核超限时回滚实体：只删本次收尾真的移出来、且还没被任何目录条目引用的那份。
+     * 目标实体若是别人先落好的同一份内容（{@code movedTarget = false}）或已被引用，不能删。
+     */
+    private static void rollbackFinalizedEntity(FinalizeJob job, FileResult result) {
+        if (!result.movedTarget || CatalogStore.containsId(job.id)) {
+            return;
+        }
+        if (job.target != null && job.target.isFile() && !job.target.delete()) {
+            Log.warn("upload quota rollback delete failed target=" + job.target.getAbsolutePath());
+        }
+    }
 
     /** 所有在途上传会话还欠着的字节数（已受理、尚未落盘）。调用方在主线程且持有类锁。 */
     private static long pendingUploadBytes() {

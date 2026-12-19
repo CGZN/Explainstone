@@ -143,6 +143,36 @@ public class ClientThreadsTest {
     }
 
     @Test
+    public void resetDropsAlreadyPostedMainTasksBySessionEpoch() {
+        ManualPoster poster = new ManualPoster();
+        poster.accepting = true;
+        ClientThreads.setMainPosterForTest(poster);
+        final List<String> ran = new ArrayList<String>();
+        ClientThreads.postToMain(new Runnable() {
+            @Override
+            public void run() {
+                ran.add("old");
+            }
+        });
+        assertEquals("任务已投给 Minecraft 调度队列（不在 PENDING_MAIN 里）", 1, poster.posted.size());
+
+        ClientThreads.reset();
+        poster.posted.get(0).run();
+        assertTrue("旧会话已投出的主线程回调在 reset 后不能再执行", ran.isEmpty());
+
+        ClientThreads.postToMain(new Runnable() {
+            @Override
+            public void run() {
+                ran.add("new");
+            }
+        });
+        assertEquals("新会话的任务照常投出", 2, poster.posted.size());
+        poster.posted.get(1).run();
+        assertEquals(1, ran.size());
+        assertEquals("new", ran.get(0));
+    }
+
+    @Test
     public void executeUsesInjectedScheduler() {
         final List<Runnable> captured = new ArrayList<Runnable>();
         ClientThreads.setSchedulerForTest(new ClientThreads.Scheduler() {

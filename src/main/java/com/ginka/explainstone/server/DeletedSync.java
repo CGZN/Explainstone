@@ -43,6 +43,24 @@ public final class DeletedSync {
     /** 上一次推出去的是哪一版；-1 = 还没推过（第一次一定推）。 */
     private static int lastVersion = -1;
 
+    /** 发包口子（单测可注入捕获器，检查同 tick 重复请求被额度拦下，不依赖 Forge 网络）。 */
+    interface Sender {
+        void send(EntityPlayerMP player, int version, List<TrackId> ids);
+    }
+
+    private static final Sender DEFAULT_SENDER = new Sender() {
+        @Override
+        public void send(EntityPlayerMP player, int version, List<TrackId> ids) {
+            PacketDeletedList.sendTo(player, version, ids);
+        }
+    };
+
+    private static volatile Sender sender = DEFAULT_SENDER;
+
+    static void setSenderForTest(Sender value) {
+        sender = value == null ? DEFAULT_SENDER : value;
+    }
+
     private DeletedSync() {
     }
 
@@ -73,30 +91,47 @@ public final class DeletedSync {
         }
         lastVersion = version;
         List<TrackId> ids = CatalogStore.deletedIds();
+        int wire = PacketDeletedList.wireBytes(ids);
+        long nowMs = System.nanoTime() / 1000000L;
         int sent = 0;
         for (EntityPlayerMP player : server.getPlayerList().getPlayers()) {
-            PacketDeletedList.sendTo(player, version, ids);
+            if (!ChunkBudget.allowDeletedResponse(player.getUniqueID(), version, wire, nowMs)) {
+                // 同一版本 1 秒内已经给过，或这个 tick 的响应额度用满：这一拍不再重发整份账本
+                continue;
+            }
+            sender.send(player, version, ids);
             sent++;
         }
         // 字段名一律 ASCII（附录 C.34）：中文 Windows 的控制台是 GBK，中文 grep 不到
         Log.debug("deleted push version=" + version + " ids=" + ids.size()
-            + " players=" + sent);
+            + " players=" + sent + " bytes=" + wire);
     }
 
-    /** 给一个玩家发一份当前账本。 */
-    private static void send(EntityPlayerMP player) {
+    /** 给一个玩家发一份当前账本；按版本冷却与线字节额度放行才发（G9-I3）。 */
+    private static void send(EntityPlayerMP player, long nowMs) {
         int version = CatalogStore.deletedVersion();
         List<TrackId> ids = CatalogStore.deletedIds();
-        PacketDeletedList.sendTo(player, version, ids);
+        int wire = PacketDeletedList.wireBytes(ids);
+        if (!ChunkBudget.allowDeletedResponse(player.getUniqueID(), version, wire, nowMs)) {
+            Log.debug("deleted throttled player=" + player.getName() + " version=" + version
+                + " ids=" + ids.size() + " bytes=" + wire);
+            return;
+        }
+        sender.send(player, version, ids);
         Log.debug("deleted send player=" + player.getName() + " version=" + version
-            + " ids=" + ids.size());
+            + " ids=" + ids.size() + " bytes=" + wire);
     }
 
-    /** 应答一次 {@code PacketDeletedRequest}：直接给一份最新的（不判版本）。 */
+    /** 应答一次 {@code PacketDeletedRequest}：按版本冷却与响应额度给最新一份。 */
     public static void answer(EntityPlayerMP player) {
+        answer(player, System.nanoTime() / 1000000L);
+    }
+
+    /** 单测可传假时钟的同 tick 应答入口。 */
+    static void answer(EntityPlayerMP player, long nowMs) {
         if (player == null) {
             return;
         }
-        send(player);
+        send(player, nowMs);
     }
 }

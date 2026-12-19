@@ -148,4 +148,48 @@ public class CacheVerifierTest {
         assertFalse("内容不符的缓存文件应被删除以触发重下", cached.exists());
         assertTrue("目录里不应留下坏文件", cacheDir.list().length == 0);
     }
+
+    @Test
+    public void staleFinishAcrossResetDoesNotDeleteCachedFile() throws Exception {
+        track = "stale-bad.ogg";
+        byte[] expectedContent = new byte[128];
+        byte[] corrupted = new byte[128];
+        for (int i = 0; i < corrupted.length; i++) {
+            corrupted[i] = (byte) (i * 5 + 3);
+        }
+        TrackId expected = idOf(expectedContent);
+        File cached = new File(cacheDir, expected.hex() + ".ogg");
+        Files.write(cached.toPath(), corrupted);
+        TrackEntry entry = new TrackEntry(expected, track, corrupted.length, 0L, Codec.VORBIS);
+        setCatalog(track, entry);
+
+        CacheVerifier.suspect(track, cached);
+        assertEquals(1, verifyTasks.size());
+        verifyTasks.remove(0).run();
+        assertEquals(1, mainTasks.size());
+
+        // 换会话 / 重置：旧会话算完的结果迟到，不能删新会话同路径下的缓存文件
+        CacheVerifier.reset();
+        mainTasks.remove(0).run();
+        assertTrue("旧代次的校验结果不能删缓存文件", cached.isFile());
+        assertTrue("也不应触发重下等副作用", cacheDir.list().length == 1);
+    }
+
+    @Test
+    public void resetClearsRunningSoSameTrackCanBeCheckedAgain() throws Exception {
+        track = "retry.ogg";
+        byte[] good = new byte[64];
+        TrackId expected = idOf(good);
+        File cached = new File(cacheDir, expected.hex() + ".ogg");
+        Files.write(cached.toPath(), good);
+        TrackEntry entry = new TrackEntry(expected, track, good.length, 0L, Codec.VORBIS);
+        setCatalog(track, entry);
+
+        CacheVerifier.suspect(track, cached);
+        assertEquals("首次怀疑排一个后台校验", 1, verifyTasks.size());
+        // 不跑后台任务（模拟在途被取消 / 换会话）就 reset：RUNNING 必须清掉，不能永久挡住
+        CacheVerifier.reset();
+        CacheVerifier.suspect(track, cached);
+        assertEquals("reset 清掉 RUNNING 后同一首应能重新排校验", 2, verifyTasks.size());
+    }
 }

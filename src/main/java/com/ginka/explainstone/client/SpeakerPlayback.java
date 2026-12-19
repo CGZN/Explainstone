@@ -280,6 +280,8 @@ public final class SpeakerPlayback {
         FileFetcher.reset();
         // 断开/换服：曲目列表与缓存目录都可能换一套，"名字 → 文件"的记忆没有跨会话的意义
         clearFileMemo();
+        // 换服后同名曲目未必是同一份内容：摘要缓存也跟着会话清掉（G9-C4）
+        TrackAnalysisCache.clear();
         lastSyncWorld = new WeakReference<WorldClient>(null);
     }
 
@@ -677,15 +679,49 @@ public final class SpeakerPlayback {
     }
 
     private static void ensurePeak(SourceGroup group) {
+        File file = trackFile(group.track);
+        if (file == null) {
+            file = group.file;
+        }
+        if (file == null) {
+            // 文件不在了：旧摘要不能继续套在"没有文件"的这一路上
+            group.analysis = null;
+            group.analysisKey = null;
+            return;
+        }
+        String key = TrackAnalysisCache.keyFor(group.track, file);
+        if (!key.equals(group.analysisKey)) {
+            // 文件换了（同路径替换 / 换服同名）：旧摘要作废，按新指纹重新查 / 请求（G9-C4）
+            group.analysis = null;
+            group.analysisKey = key;
+        }
         if (group.analysis != null) {
             return;
         }
-        group.analysis = TrackAnalysisCache.get(group.track);
-        if (group.analysis == null && !TrackAnalysisCache.hasFailed(group.track)) {
-            File file = trackFile(group.track);
-            if (file != null) {
-                TrackAnalysisCache.request(group.track, file);
+        group.analysis = TrackAnalysisCache.get(group.track, file);
+        if (group.analysis == null && !TrackAnalysisCache.hasFailed(group.track, file)) {
+            TrackAnalysisCache.request(group.track, file);
+        }
+    }
+
+    /** 某一首的分析结果被作废（刚下载完 / 判坏 / 换文件名下换内容）：清掉在播组钉着的旧摘要。 */
+    static void onTrackAnalysisInvalidated(String track) {
+        if (track == null) {
+            return;
+        }
+        for (SourceGroup group : GROUPS.values()) {
+            if (track.equals(group.track)) {
+                group.analysis = null;
+                group.analysisKey = null;
             }
+        }
+    }
+
+    /** 整表分析缓存作废（reload / 换服）：所有在播组下一 tick 按当前文件重新查摘要。 */
+    static void onTrackAnalysisCleared() {
+        for (SourceGroup group : GROUPS.values()) {
+            group.analysis = null;
+            group.analysisKey = null;
         }
     }
 

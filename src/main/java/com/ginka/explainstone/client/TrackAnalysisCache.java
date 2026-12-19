@@ -1,6 +1,12 @@
 package com.ginka.explainstone.client;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 import com.ginka.explainstone.audio.AudioBackend;
@@ -8,7 +14,6 @@ import com.ginka.explainstone.audio.DecodeAnalyzer;
 import com.ginka.explainstone.audio.TrackAnalysis;
 import com.ginka.explainstone.audio.TrackAnalyzer;
 
-import net.minecraft.client.Minecraft;
 import net.minecraftforge.fml.relauncher.Side;
 import net.minecraftforge.fml.relauncher.SideOnly;
 
@@ -23,14 +28,34 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  *       （决策 AQ）；"这一版不支持"或读盘失败都不能删玩家的歌。</li>
  * </ol>
  *
- * <p>名字叫 {@code Cache}：对使用者来说它就是"一张曲目摘要表"。
+ * <p><b>缓存键是"曲目名 + 文件指纹"而不是曲名</b>（G9-C4）：换服后不同服务器可能都有同名曲目，
+ * 本地同名文件被替换（刚下载完 / 手工换文件）后曲名不变但内容已变；只按曲名命中会把
+ * 上一份文件的时长与峰值套到新文件上。指纹取绝对路径 + 长度 + 修改时间，文件一换键就变，
+ * 旧结果自然失效（{@link #invalidate(String)} 还会把这一首的所有旧键连同在播组摘要一起清掉）。
  */
 @SideOnly(Side.CLIENT)
 public final class TrackAnalysisCache {
 
     private static TrackAnalyzer analyzer;
 
+    /** 分析键 → 曲目名：{@link DecodeAnalyzer.FailureListener} 回调要拿回曲名交给缓存校验器。 */
+    private static final Map<String, String> TRACK_OF_KEY = new HashMap<String, String>();
+    /** 曲目名 → 它用过的所有分析键（invalidate(track) 要清掉每个键，包括换文件前的旧键）。 */
+    private static final Map<String, Set<String>> KEYS_OF_TRACK = new HashMap<String, Set<String>>();
+
     private TrackAnalysisCache() {
+    }
+
+    /** 分析键：曲名 + 文件指纹（绝对路径 / 长度 / 修改时间）。文件被替换或换路径都会得到新键。 */
+    public static String keyFor(String track, File file) {
+        if (track == null) {
+            return "";
+        }
+        if (file == null) {
+            return track + "|";
+        }
+        return track + "|" + file.getAbsolutePath() + "|" + file.length() + "|"
+            + file.lastModified();
     }
 
     /** 装上分析器。与 {@link SpeakerPlayback#install} 一起在 {@code ClientSetup#init} 里调用。 */
@@ -44,39 +69,69 @@ public final class TrackAnalysisCache {
         analyzer = new DecodeAnalyzer(backend, mainThread, new DecodeAnalyzer.FailureListener() {
             @Override
             public void onAnalyzeFailed(String key, File file, boolean corrupt) {
-                if (corrupt) {
-                    CacheVerifier.suspect(key, file);
+                if (!corrupt) {
+                    return;
+                }
+                String track;
+                synchronized (TRACK_OF_KEY) {
+                    track = TRACK_OF_KEY.get(key);
+                }
+                if (track != null) {
+                    CacheVerifier.suspect(track, file);
                 }
             }
         });
     }
 
-    /** 已算好的摘要；还没好（或失败）返回 {@code null}。 */
-    public static TrackAnalysis get(String key) {
-        return analyzer == null ? null : analyzer.get(key);
-    }
-
-    public static boolean hasFailed(String key) {
-        return analyzer != null && analyzer.hasFailed(key);
-    }
-
-    /** 异步分析；重复调用只会有一次实际工作。 */
-    public static void request(String key, File file) {
-        if (analyzer != null) {
-            analyzer.request(key, file);
+    /** 已算好的摘要；还没好（或失败）返回 {@code null}。键按曲名 + 当前文件指纹查。 */
+    public static TrackAnalysis get(String track, File file) {
+        if (analyzer == null || track == null || file == null) {
+            return null;
         }
+        return analyzer.get(keyFor(track, file));
+    }
+
+    /** 当前文件指纹这一份是否分析失败过。 */
+    public static boolean hasFailed(String track, File file) {
+        return analyzer != null && track != null && file != null
+            && analyzer.hasFailed(keyFor(track, file));
+    }
+
+    /** 异步分析；同一个"曲名 + 文件指纹"重复调用只会有一次实际工作。 */
+    public static void request(String track, File file) {
+        TrackAnalyzer current = analyzer;
+        if (current == null || track == null || file == null) {
+            return;
+        }
+        String key = keyFor(track, file);
+        synchronized (TRACK_OF_KEY) {
+            TRACK_OF_KEY.put(key, track);
+            Set<String> keys = KEYS_OF_TRACK.get(track);
+            if (keys == null) {
+                keys = new HashSet<String>();
+                KEYS_OF_TRACK.put(track, keys);
+            }
+            keys.add(key);
+        }
+        current.request(key, file);
     }
 
     /**
-     * 整表作废（`/es reload`、曲目目录变更时用；单首下载完成或判坏删文件走 {@link #invalidate(String)}）。
+     * 整表作废（`/es reload`、会话切换、曲目目录变更时用；单首下载完成或判坏删文件走
+     * {@link #invalidate(String)}）。
      *
      * <p>只清失败标记是不够的：同名文件被换掉之后，时长与峰值还留在缓存里，
-     * 服务端会继续按旧时长推进曲末。
+     * 服务端会继续按旧时长推进曲末。同时通知在播组清掉手上那份旧摘要（G9-C4）。
      */
     public static void clear() {
         if (analyzer != null) {
             analyzer.clear();
         }
+        synchronized (TRACK_OF_KEY) {
+            TRACK_OF_KEY.clear();
+            KEYS_OF_TRACK.clear();
+        }
+        SpeakerPlayback.onTrackAnalysisCleared();
     }
 
     /**
@@ -84,11 +139,28 @@ public final class TrackAnalysisCache {
      *
      * <p>不要在这里用 {@link #clear()}：那是"整个目录都重扫了"的口径。批量下载时每下完一首
      * 清一次全表，等于让所有在播曲目反复重新解码——峰值扫描是整首过一遍，很贵。
+     *
+     * <p>这里要清掉这一首**用过的所有指纹键**，并通知在播组丢掉旧摘要（G9-C4）：只清分析表
+     * 的话，正在播的 {@code SourceGroup.analysis} 仍钉着上一份文件的摘要。
      */
     public static void invalidate(String track) {
-        if (analyzer != null) {
-            analyzer.invalidate(track);
+        if (track == null) {
+            return;
         }
+        List<String> keys;
+        synchronized (TRACK_OF_KEY) {
+            Set<String> removed = KEYS_OF_TRACK.remove(track);
+            keys = removed == null ? new ArrayList<String>() : new ArrayList<String>(removed);
+            for (String key : keys) {
+                TRACK_OF_KEY.remove(key);
+            }
+        }
+        if (analyzer != null) {
+            for (String key : keys) {
+                analyzer.invalidate(key);
+            }
+        }
+        SpeakerPlayback.onTrackAnalysisInvalidated(track);
     }
 
     /** 只清失败标记（目录新增了曲目时允许重试），保留已有结果。 */

@@ -171,15 +171,24 @@ public final class ClientSetup {
         @SubscribeEvent
         public void onClientTick(TickEvent.ClientTickEvent event) {
             if (event.phase == TickEvent.Phase.END) {
+                Minecraft minecraft = Minecraft.getMinecraft();
+                boolean inWorld = minecraft != null && minecraft.world != null
+                    && minecraft.player != null;
+                // 换服 / 回主菜单：**先**推进会话代次并清掉尚未补投的旧回调，再 flushPending。
+                // 顺序反过来的话，上一会话排队的回调会在本 tick 被补投到 Minecraft 调度队列里，
+                // 随后 reset 清不到它们，旧世界回调就会在新会话里执行（G9-C3）。
+                if (!inWorld) {
+                    ClientThreads.reset();
+                }
                 // 先把后台线程排回主线程的任务按原顺序补投（Minecraft 实例恢复后不丢任务）
                 ClientThreads.flushPending();
                 // 先同步服务端列表（可能触发重扫），再让引擎按最新列表建源
-                ClientCatalog.tick(Minecraft.getMinecraft());
+                ClientCatalog.tick(minecraft);
                 // 名单请求的节流补发：版本在节流窗口内连续变化时，到点后拉最新那一版
                 ClientSpeakerCache.tick();
                 SpeakerPlayback.tick();
                 // 上传任务：换世界/断线时作废，其余时候推进分片
-                if (Minecraft.getMinecraft().world == null || Minecraft.getMinecraft().player == null) {
+                if (!inWorld) {
                     Uploader.reset();
                     // 删除账本只属于**当前这台服务器**：换服/回主菜单即作废（A 服删过不代表 B 服删过）
                     DeletedMirror.reset();
@@ -187,8 +196,9 @@ public final class ClientSetup {
                     CommandExplainstone.reset();
                     // 拒收回包的目标关联也不跨世界保留
                     RejectGate.reset();
-                    // 清掉 PENDING_MAIN 里尚未投出的旧会话回调；已交给 Minecraft.addScheduledTask 的任务不在此列（见附录 G.9）
-                    ClientThreads.reset();
+                    // 缓存校验也按会话隔离：推进代次，旧会话的迟到结果不删新会话的缓存，
+                    // 同时清掉 RUNNING，避免取消在途后同一首永远被挡在"正在算"外面（G9-C3）
+                    CacheVerifier.reset();
                     // 换服/回主菜单时把上一个服的身份清掉，否则单人里的 OP 会带进别人的服
                     if (helloSent || ClientSession.isKnown()) {
                         helloSent = false;
@@ -216,7 +226,7 @@ public final class ClientSetup {
                     }
                     // "服务端删过这首"的确认框：在这里弹而不是在上传页里弹——
                     // 玩家可能已经把上传页关掉去干别的了，那一首仍然等着他回答
-                    maybeAskConfirm(Minecraft.getMinecraft());
+                    maybeAskConfirm(minecraft);
                 }
             }
         }

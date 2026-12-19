@@ -3,7 +3,12 @@ package com.ginka.explainstone.server;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+
+import com.ginka.explainstone.media.TrackId;
+import com.ginka.explainstone.net.PacketDeletedList;
 
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -123,6 +128,40 @@ public class ChunkBudgetTest {
             ChunkBudget.allowListResponse(ALICE, 12_000));
         ChunkBudget.reset();
         assertTrue("reset 清空名单响应窗口", ChunkBudget.allowListResponse(ALICE, 120_000));
+    }
+
+    @Test
+    public void deletedLedgerResponseThrottlesVersionAndChargesWireBytes() {
+        List<TrackId> ids = new ArrayList<TrackId>();
+        for (int i = 0; i < 512; i++) {
+            ids.add(TrackId.of(String.format("%040x", i + 1)));
+        }
+        int wire = PacketDeletedList.wireBytes(ids);
+        org.junit.Assert.assertEquals("8 字节头 + 512 × (1 字节长度前缀 + 40 字节 hex)",
+            8 + 512 * 41, wire);
+
+        ChunkBudget.tick();
+        assertTrue("同 tick 第一次请求放行", ChunkBudget.allowDeletedResponse(ALICE, 7, wire, 1000L));
+        assertFalse("同版本 1 秒内重复请求不再重发整份账本",
+            ChunkBudget.allowDeletedResponse(ALICE, 7, wire, 1500L));
+        assertTrue("换版本立即放行（同 tick 第 2 份）",
+            ChunkBudget.allowDeletedResponse(ALICE, 8, wire, 1001L));
+        assertFalse("同 tick 第 3 份被条数额度拦下",
+            ChunkBudget.allowDeletedResponse(ALICE, 9, wire, 1002L));
+        assertTrue("每个玩家独立计数", ChunkBudget.allowDeletedResponse(BOB, 9, wire, 1002L));
+
+        ChunkBudget.tick();
+        assertFalse("跨 tick 但同版本仍在 1 秒冷却内",
+            ChunkBudget.allowDeletedResponse(ALICE, 8, wire, 1999L));
+        assertTrue("满 1 秒后同版本可再发", ChunkBudget.allowDeletedResponse(ALICE, 8, wire, 2001L));
+
+        ChunkBudget.tick();
+        assertTrue("单份超过字节窗口的响应被拒", !ChunkBudget.allowDeletedResponse(ALICE, 20,
+            PacketDeletedList.wireBytes(ids) + 70_000, 4000L));
+        assertTrue("被字节拒绝后不白扣条数：小响应仍放行",
+            ChunkBudget.allowDeletedResponse(ALICE, 20, 100, 4001L));
+        ChunkBudget.reset();
+        assertTrue("reset 清空删除账本窗口", ChunkBudget.allowDeletedResponse(ALICE, 20, 100, 4002L));
     }
 
     @Test

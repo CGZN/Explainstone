@@ -1,5 +1,6 @@
 package com.ginka.explainstone.net;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -58,6 +59,34 @@ public class PacketDeletedList implements IMessage {
 
     public List<TrackId> ids() {
         return ids;
+    }
+
+    /**
+     * 整份账本上线后的字节数（服务端发送前按它扣响应额度，G9-I3）。
+     * 8 字节包头（版本 + 条数）+ 每条（varint 长度前缀 + UTF-8 正文）。
+     */
+    public static int wireBytes(List<TrackId> ids) {
+        int total = 8;
+        if (ids != null) {
+            for (TrackId id : ids) {
+                if (id == null) {
+                    continue;
+                }
+                int len = id.hex().getBytes(StandardCharsets.UTF_8).length;
+                total += varIntSize(len) + len;
+            }
+        }
+        return total;
+    }
+
+    private static int varIntSize(int value) {
+        int size = 1;
+        int remaining = value;
+        while ((remaining & ~0x7F) != 0) {
+            remaining >>>= 7;
+            size++;
+        }
+        return size;
     }
 
     public String malformed() {

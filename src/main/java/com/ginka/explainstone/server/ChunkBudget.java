@@ -107,6 +107,17 @@ public final class ChunkBudget {
      * 目录真的变了（版本不同）则立即放行。
      */
     private static final long CATALOG_FULL_COOLDOWN_MS = 1000L;
+    /**
+     * 删除账本响应：每玩家每 tick 最多 2 份（满编 512 条约 21 KB，与名单响应同一量级）。
+     * 一次账本请求最多换回整份账本，不按实际线字节扣额度时重复请求就是稳定的响应放大（G9-I3）。
+     */
+    private static final int DELETED_RESPONSES_PER_TICK = 2;
+    /** 删除账本响应：每玩家每 tick 最多 64 KB（两份满编账本约 42 KB，留出余量）。 */
+    private static final int DELETED_RESPONSE_BYTES_PER_TICK = 64 * 1024;
+    /**
+     * 同一版本删除账本的最短重发间隔（毫秒）：这一版客户端已经拿到了，同版本重问不再重发整份。
+     */
+    private static final long DELETED_SAME_VERSION_COOLDOWN_MS = 1000L;
     /** 记住的玩家数上限：只为兜住"下线事件漏了"的情况，超出后从头开始丢最旧的。 */
     private static final int MAX_PLAYERS = 256;
 
@@ -121,6 +132,10 @@ public final class ChunkBudget {
     private static final Map<UUID, TickAllowance> INBOUND = new HashMap<UUID, TickAllowance>();
     /** 玩家最近一次收到整份目录的（版本、时刻），用于同版本退避（见 {@link #allowCatalogFull}）。 */
     private static final Map<UUID, CatalogPush> CATALOG_FULL = new HashMap<UUID, CatalogPush>();
+    private static final Map<UUID, TickAllowance> DELETED_COUNT = new HashMap<UUID, TickAllowance>();
+    private static final Map<UUID, TickAllowance> DELETED_BYTES = new HashMap<UUID, TickAllowance>();
+    /** 玩家最近一次收到删除账本的（版本、时刻），用于同版本退避（见 {@link #allowDeletedResponse}）。 */
+    private static final Map<UUID, CatalogPush> DELETED_PUSH = new HashMap<UUID, CatalogPush>();
     private static long tick;
 
     private ChunkBudget() {
@@ -210,6 +225,46 @@ public final class ChunkBudget {
         return true;
     }
 
+    /**
+     * 这个玩家现在能不能收一份删除账本（G9-I3）：同版本在
+     * {@link #DELETED_SAME_VERSION_COOLDOWN_MS} 内不重发，且条数与字节两个窗口都要放得下。
+     *
+     * <p>先查冷却与两个窗口的剩余量、都够了才一起扣——避免字节不够时白扣掉一次条数额度。
+     *
+     * @param version 服务端当前删除账本版本
+     * @param bytes   这次要发的整份账本实际线字节（{@code PacketDeletedList.wireBytes}）
+     * @param nowMs   单调毫秒（测试可传假时钟）
+     * @return true = 放行并记下（version, nowMs）；false = 本次丢弃（客户端手上已有或超额）
+     */
+    public static synchronized boolean allowDeletedResponse(UUID player, int version, int bytes,
+                                                           long nowMs) {
+        if (player == null) {
+            return false;
+        }
+        int cost = Math.max(0, bytes);
+        CatalogPush last = DELETED_PUSH.get(player);
+        if (last != null && last.version == version
+            && last.atMs <= nowMs && nowMs - last.atMs < DELETED_SAME_VERSION_COOLDOWN_MS) {
+            return false;
+        }
+        TickAllowance count = window(DELETED_COUNT, player, DELETED_RESPONSES_PER_TICK);
+        TickAllowance size = window(DELETED_BYTES, player, DELETED_RESPONSE_BYTES_PER_TICK);
+        if (count.remaining(tick) < 1 || size.remaining(tick) < cost) {
+            return false;
+        }
+        count.take(1, tick);
+        size.take(cost, tick);
+        if (DELETED_PUSH.size() > MAX_PLAYERS) {
+            Iterator<UUID> iterator = DELETED_PUSH.keySet().iterator();
+            while (iterator.hasNext() && DELETED_PUSH.size() > MAX_PLAYERS / 2) {
+                iterator.next();
+                iterator.remove();
+            }
+        }
+        DELETED_PUSH.put(player, new CatalogPush(version, nowMs));
+        return true;
+    }
+
     /** 这个玩家这个 tick 还能让一个 C→S 包进入主线程调度队列吗（入口总闸，Netty 线程调用）。 */
     public static synchronized boolean allowInbound(UUID player) {
         return take(INBOUND, player, INBOUND_PACKETS_PER_TICK);
@@ -230,6 +285,9 @@ public final class ChunkBudget {
         LIST_BYTES.remove(player);
         INBOUND.remove(player);
         CATALOG_FULL.remove(player);
+        DELETED_COUNT.remove(player);
+        DELETED_BYTES.remove(player);
+        DELETED_PUSH.remove(player);
     }
 
     /** 服务端关停：连 tick 号一起归零（换存档后从头算，行为不依赖上一个世界跑到第几拍）。 */
@@ -244,6 +302,9 @@ public final class ChunkBudget {
         LIST_BYTES.clear();
         INBOUND.clear();
         CATALOG_FULL.clear();
+        DELETED_COUNT.clear();
+        DELETED_BYTES.clear();
+        DELETED_PUSH.clear();
         tick = 0L;
     }
 
