@@ -205,6 +205,7 @@ public final class LocalMusicIndex {
         if (cached != null && cached.size == size && cached.modified == modified) {
             return cached.codec;
         }
+        // 这里只是**查编码**（本地索引给界面分类用），不是准入判定；准入走 logic/AdmissionRules
         Codec detected = OggCodec.detect(file);
         CODECS.put(name, new CodecInfo(size, modified, detected));
         return detected;

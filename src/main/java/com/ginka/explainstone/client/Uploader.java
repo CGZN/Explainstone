@@ -21,11 +21,11 @@ import java.util.concurrent.RejectedExecutionException;
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.client.SpeakerPlayback;
 import com.ginka.explainstone.client.gui.GuiText;
+import com.ginka.explainstone.logic.AdmissionRules;
 import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.logic.UploadQuota;
 import com.ginka.explainstone.media.Hasher;
-import com.ginka.explainstone.media.OggProbe;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.net.ChunkPlan;
 import com.ginka.explainstone.net.ModNetwork;
@@ -567,7 +567,7 @@ public final class Uploader {
         } else {
             job = fresh;
         }
-        // **上传前按 Ogg 页结构看一眼**（与投放口/认领同一口径，见 OggProbe）：扩展名是 .ogg、
+        // **上传前按 Ogg 页结构看一眼**（与投放口/认领同一口径，见 logic/AdmissionRules）：扩展名是 .ogg、
         // 内容却不是（最常见的是 mp3 改名，或只在开头塞了 `OggS` 的垃圾），服务端收齐后会拒收。
         // 这里**不阻断**（玩家可能就是想在服务端那边拿个明确的"不收"），
         // 但必须当场说一句，别让他等十几秒才看到失败。
@@ -1157,7 +1157,7 @@ public final class Uploader {
     /**
      * 提交时异步看一眼是不是真 Ogg（与投放口 / 准入门槛同一口径）。
      *
-     * <p>读 8KB（{@code OggProbe.looksLikeOgg}）放在后台线程，点击上传不在主线程做同步磁盘读；
+     * <p>读 8KB（{@code logic/AdmissionRules}）放在后台线程，点击上传不在主线程做同步磁盘读；
      * 结论仍用同一句提示写回界面/聊天栏（{@code notify} 必须回主线程）。
      */
     private static void checkOggAsync(final Job target) {
@@ -1168,7 +1168,13 @@ public final class Uploader {
             ClientThreads.execute(PROBE, new Runnable() {
                 @Override
                 public void run() {
-                    if (OggProbe.looksLikeOgg(file)) {
+                    // 判据只有一条（logic/AdmissionRules）：只有"确定认不出"才提醒；
+                    // "读不到"是判不了，不该冤枉玩家说这是坏文件
+                    AdmissionRules.Decision decision = AdmissionRules.probe(file);
+                    if (decision != AdmissionRules.Decision.REJECT) {
+                        if (decision == AdmissionRules.Decision.UNDECIDED) {
+                            Log.debug("upload probe undecided name=" + name + " size=" + size);
+                        }
                         return;
                     }
                     Log.warn("upload warn not-ogg name=" + name + " size=" + size

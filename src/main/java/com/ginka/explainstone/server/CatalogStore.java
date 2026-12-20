@@ -21,6 +21,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.function.Consumer;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.logic.AdmissionRules;
 import com.ginka.explainstone.logic.AdoptRules;
 import com.ginka.explainstone.logic.DropCapacity;
 import com.ginka.explainstone.logic.EntityAudit;
@@ -298,6 +299,7 @@ public final class CatalogStore {
     private static final CodecProbe REAL_CODEC_PROBE = new CodecProbe() {
         @Override
         public Codec detect(File entity) {
+            // 这里只是**查编码**（写进索引给客户端看），不是准入判定；准入走 logic/AdmissionRules
             return OggCodec.detect(entity);
         }
     };
@@ -1080,6 +1082,7 @@ public final class CatalogStore {
         if (id == null) {
             return Codec.UNKNOWN;
         }
+        // 这里只是**查编码**，不是准入判定；准入走 logic/AdmissionRules
         return OggCodec.detect(new File(audioDir(), id.hex() + ".ogg"));
     }
 
@@ -1751,7 +1754,7 @@ public final class CatalogStore {
         }
         if (done.notAudio) {
             // 内容**确定**不是可播音频（页头里没有 Vorbis / Opus）：不登记，也不留实体。
-            // 判据与上传、认领同一条（{@code OggProbe}）：三处口径一致，坏内容才不会从
+            // 判据与上传、认领同一条（{@code logic/AdmissionRules}）：三处口径一致，坏内容才不会从
             // 投放口溜进共享曲库，让每个客户端都白等一次。
             //
             // **原件留在投放口里**：服务端不替人删文件；要挪走或删掉由管理员自己决定。
@@ -2178,9 +2181,17 @@ public final class CatalogStore {
             File file = new File(store, fileName);
             TrackId id = AdoptRules.idOf(fileName);
             long bytes = file.isFile() ? file.length() : -1L;
-            Codec codec = bytes > 0L ? OggCodec.detect(file) : Codec.UNKNOWN;
-            AdoptRules.Verdict verdict = AdoptRules.check(fileName, bytes, codec);
+            // 判据与投放口登记、上传落盘同一条（logic/AdmissionRules）：认得出 / 确定认不出 / 读不到判不了
+            OggCodec.Head head = bytes > 0L ? OggCodec.probe(file) : null;
+            AdmissionRules.Decision decision = AdmissionRules.decide(head);
+            Codec codec = head == null ? Codec.UNKNOWN : head.codec;
+            AdoptRules.Verdict verdict = AdoptRules.check(fileName, bytes, decision);
             if (verdict == AdoptRules.Verdict.SKIP_TEMP) {
+                continue;
+            }
+            if (verdict == AdoptRules.Verdict.SKIP_UNREADABLE) {
+                // **读不到 = 判不了，不是判不合格**：这一轮别动它（删掉就是删用户自己的一份好歌）
+                Log.info("catalog adopt skip file=" + fileName + " why=" + AdoptRules.reason(verdict));
                 continue;
             }
             if (verdict != AdoptRules.Verdict.CLAIM || id == null) {
@@ -2514,8 +2525,11 @@ public final class CatalogStore {
                 continue;
             }
             long bytes = file.length();
-            Codec codec = bytes > 0L ? OggCodec.detect(file) : Codec.UNKNOWN;
-            boolean claim = AdoptRules.check(fileName, bytes, codec) == AdoptRules.Verdict.CLAIM;
+            // 同一判据（logic/AdmissionRules）；读不到 = 判不了 → 不认领，但也不删（cache/ 不是我们的目录）
+            OggCodec.Head head = bytes > 0L ? OggCodec.probe(file) : null;
+            AdmissionRules.Decision decision = AdmissionRules.decide(head);
+            Codec codec = head == null ? Codec.UNKNOWN : head.codec;
+            boolean claim = AdoptRules.check(fileName, bytes, decision) == AdoptRules.Verdict.CLAIM;
             long durationMs = claim ? OggDuration.durationMsOf(file) : 0L;
             items.add(new CacheItem(fileName, id, bytes, codec, claim, durationMs));
         }

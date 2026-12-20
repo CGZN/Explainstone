@@ -185,6 +185,48 @@ public class CatalogAsyncSeamTest {
         WriteQueue.flushAndWait(5000L);
     }
 
+    /**
+     * U55：探针说"读不到"时**不得**拒收——只有"确定认不出"才是确定不合格。
+     *
+     * <p>三种结论（认得出 / 确定认不出 / 读不到判不了）由 {@code logic/AdmissionRules} 统一给出。
+     * "读不到"只算判不了：磁盘抖动、杀软锁文件都会这样，一次读盘失败不该把好歌踢出曲库。
+     */
+    @Test
+    public void unreadableProbeIsUndecidedAndStillRegisters() throws Exception {
+        clean();
+        File music = new File(configDir(), "music");
+        assertTrue(music.isDirectory() || music.mkdirs());
+        write(new File(music, "locked.ogg"), vorbisPage5s());
+        CatalogStore.reset();
+
+        ManualHashQueue hashes = new ManualHashQueue();
+        HashPipeline.setTaskQueueForTest(hashes);
+        HashPipeline.setEntityProbeForTest(new HashPipeline.EntityProbe() {
+            @Override
+            public OggCodec.Head headOf(File entity) {
+                // 探不到：给一份"读不到"的结论（读一个不存在的文件即是）
+                return OggCodec.probe(new File(entity.getParentFile(), "no-such-head"));
+            }
+
+            @Override
+            public long durationMsOf(File entity) {
+                return 0L;
+            }
+        });
+
+        assertTrue(CatalogStore.refreshIfChanged());
+        CatalogStore.pumpHashQueue(true);
+        hashes.runNext();
+        CatalogStore.pumpHashQueue(true);
+
+        assertEquals("读不到只算判不了，不该拒收", 1, CatalogStore.size());
+        TrackEntry entry = CatalogStore.entries().get(0);
+        assertEquals("locked.ogg", entry.name());
+        assertEquals("判不了时编码回落 UNKNOWN", Codec.UNKNOWN, entry.codec());
+        assertTrue(CatalogStore.hashQueueIdle());
+        WriteQueue.flushAndWait(5000L);
+    }
+
     // ------------------------------------------------------------------ A4
 
     @Test

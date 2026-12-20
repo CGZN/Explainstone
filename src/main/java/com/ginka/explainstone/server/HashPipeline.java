@@ -12,10 +12,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
+import com.ginka.explainstone.logic.AdmissionRules;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.OggCodec;
-import com.ginka.explainstone.media.OggProbe;
 import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.util.Log;
@@ -334,8 +334,8 @@ public final class HashPipeline {
                         EntityProbe probe = entityProbe;
                         OggCodec.Head head = probe.headOf(entity);
                         codec = head == null ? Codec.UNKNOWN : head.codec;
-                        // "读到了、确实认不出" = 确定不是可播音频；"读不到" = 判不了，不下结论
-                        notAudio = OggProbe.notPlayable(head);
+                        // 判据只有一条（logic/AdmissionRules）："确定认不出"才拒收；"读不到"只是判不了，不下结论
+                        notAudio = AdmissionRules.decide(head) == AdmissionRules.Decision.REJECT;
                         durationMs = probe.durationMsOf(entity);
                     } catch (Throwable t) {
                         Log.warn("hash entity probe failed id=" + id.shortHex(), t);

@@ -2,7 +2,6 @@ package com.ginka.explainstone.logic;
 
 import java.util.Locale;
 
-import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.TrackId;
 
 /**
@@ -14,7 +13,7 @@ import com.ginka.explainstone.media.TrackId;
  *   <li>**名字**必须是 `<sha1>.ogg`：`store/` 是内容寻址目录，名字就是 id。不按这个形状命名的
  *       文件（有人直接拷进来的 `周杰伦 - 晴天.mp3`）本来就不可能被发送路径认出来；</li>
  *   <li>**体积**必须大于 0：0 字节的实体发出去就是一次注定失败的超时；</li>
- *   <li>**页头**要能认出 Vorbis / Opus：认不出的字节列表里留着也播不了，只会让每个客户端
+ *   <li>**页头**要能认出 Vorbis / Opus（判据由 {@link AdmissionRules} 给，结论有三态：
  *       白等一次。</li>
  * </ol>
  *
@@ -34,8 +33,15 @@ public final class AdoptRules {
         DROP_NAME,
         /** 0 字节：删。 */
         DROP_EMPTY,
-        /** 页头认不出 Vorbis / Opus：删。 */
+        /** 页头认不出 Vorbis / Opus：**确定**不合格，删。 */
         DROP_NOT_OGG,
+        /**
+         * 读不到这份文件：**判不了**，不是判不合格。
+         *
+         * <p>磁盘抖动、杀软锁文件都会让一次读取失败。这时候把它当"不是音频"删掉，
+         * 删的就是用户自己的一份好歌——比多留一个坏文件糟得多。留着，下一轮再认领。
+         */
+        SKIP_UNREADABLE,
         /**
          * 正在写 / 正在传的中间文件：**别动**。
          *
@@ -57,11 +63,11 @@ public final class AdoptRules {
     /**
      * 判一个 `store/` 里的文件名。
      *
-     * @param fileName `store/` 下的文件名（不是完整路径）
-     * @param bytes    文件字节数；不是普通文件时传负数
-     * @param codec    从文件头认出来的编码（{@link Codec#UNKNOWN} = 认不出）
+     * @param fileName  `store/` 下的文件名（不是完整路径）
+     * @param bytes     文件字节数；不是普通文件时传负数
+     * @param decision  页头判据的结论（{@link AdmissionRules.Decision}）：认得出 / 确定认不出 / 读不到
      */
-    public static Verdict check(String fileName, long bytes, Codec codec) {
+    public static Verdict check(String fileName, long bytes, AdmissionRules.Decision decision) {
         if (fileName == null || fileName.isEmpty()) {
             return Verdict.DROP_NAME;
         }
@@ -74,8 +80,12 @@ public final class AdoptRules {
         if (bytes <= 0L) {
             return Verdict.DROP_EMPTY;
         }
-        if (codec == null || codec == Codec.UNKNOWN) {
+        if (decision == AdmissionRules.Decision.REJECT) {
             return Verdict.DROP_NOT_OGG;
+        }
+        if (decision != AdmissionRules.Decision.ACCEPT) {
+            // 判不了（含 decision 传 null）：别动它
+            return Verdict.SKIP_UNREADABLE;
         }
         return Verdict.CLAIM;
     }
@@ -113,6 +123,8 @@ public final class AdoptRules {
                 return "empty";
             case DROP_NOT_OGG:
                 return "not-ogg";
+            case SKIP_UNREADABLE:
+                return "unreadable";
             case DROP_NAME:
                 return "name";
             case SKIP_TEMP:

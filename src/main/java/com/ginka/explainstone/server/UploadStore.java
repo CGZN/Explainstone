@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
+import com.ginka.explainstone.logic.AdmissionRules;
 import com.ginka.explainstone.logic.DropCapacity;
 import com.ginka.explainstone.logic.SubmissionRule;
 import com.ginka.explainstone.logic.TrackNames;
@@ -22,7 +23,6 @@ import com.ginka.explainstone.logic.UploadQuota;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.OggCodec;
 import com.ginka.explainstone.media.OggDuration;
-import com.ginka.explainstone.media.OggProbe;
 import com.ginka.explainstone.media.TrackCatalog;
 import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
@@ -246,8 +246,13 @@ public final class UploadStore {
      * 从实体解析编码与时长。**不碰任何索引 / 内存状态**。
      */
     static FileResult finalizeUploadFile(File part, File target, long totalBytes) {
-        if (!OggProbe.looksLikeOgg(part)) {
+        // 判据只有一条（logic/AdmissionRules）。**读不到也拒收**：残片是我们自己在写的，
+        // 读不出来说明这次上传已经坏了（磁盘满 / 传输截断），留着只会变成下一份残片的同名冲突。
+        AdmissionRules.Decision decision = AdmissionRules.probe(part);
+        if (decision != AdmissionRules.Decision.ACCEPT) {
             part.delete();
+            Log.warn("upload reject name=" + part.getName()
+                + " why=" + AdmissionRules.reason(decision));
             return new FileResult(FINALIZE_NOT_OGG, Codec.UNKNOWN, 0L, null);
         }
         boolean movedTarget = false;
@@ -605,7 +610,7 @@ public final class UploadStore {
             return;
         }
         // 最后一关：名字是 .ogg，内容也得是真正的 Ogg（页结构 + Vorbis/Opus 标识头）。
-        // 口径必须与投放口扫描 / 认领（OggCodec.detect + AdoptRules）一致：只看前 4 字节 `OggS`
+        // 口径必须与投放口扫描 / 认领一致（判据只有一条：logic/AdmissionRules）：只看前 4 字节 `OggS`
         // 会放过"魔数后面全是垃圾"的文件，所有客户端下载后解码失败。客户端上传前也按同一判断提醒，
         // 但**客户端的话不能信**，服务端落盘前再判一次。
         // **校验 / 移动 / 页头解析全交给后台 FINALIZER**：它们在主线程上要读 8 KB 头、移动文件、
