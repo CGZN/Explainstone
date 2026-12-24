@@ -17,6 +17,7 @@ import java.util.Locale;
  *   <li>路径分隔符与 {@code ..}：逃出 {@code config/explainstone/music/}</li>
  *   <li>冒号：Windows 下 {@code a:b.ogg} 会被解释成 NTFS 备用数据流</li>
  *   <li>控制字符：曲目名以 {@code \n} 分隔打包上传，控制字符会破坏协议</li>
+ *   <li>{@code §}（Minecraft 格式码）：曲名会原样进界面 / 聊天 / 日志，必须挡住染色与格式注入</li>
  *   <li>Windows 保留设备名（{@code CON} / {@code PRN} / {@code AUX} / {@code NUL} / {@code COM1}–{@code COM9} /
  *       {@code LPT1}–{@code LPT9}，可带任意扩展名、不分大小写，另含上标数字 {@code COM¹/²/³}、{@code LPT¹/²/³}
  *       与 {@code CONIN$} / {@code CONOUT$} / {@code CLOCK$}）：Windows 上以这种名字开文件会落到设备上而不是
@@ -39,6 +40,8 @@ public final class TrackNames {
 
     private static final String FORBIDDEN = "/\\:*?\"<>|";
     private static final String OGG = ".ogg";
+    /** Minecraft 格式码前缀（§）：曲名 / 操作者会进界面与聊天，放任它会被染色或伪造格式。 */
+    private static final char FORMAT_CODE = 0xA7;
 
     /** Windows 保留设备名（不带扩展名的基名，比较时已转大写）。 */
     private static final String[] RESERVED_DEVICE_NAMES = {
@@ -88,6 +91,25 @@ public final class TrackNames {
     }
 
     /**
+     * 展示用文本（操作者等）：去掉控制字符与 {@code §} 格式码，截到 {@link #MAX_LENGTH}；
+     * {@code null} 返回空串。只用于显示，不参与文件寻址（G9-I7）。
+     */
+    public static String displaySafe(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(Math.min(raw.length(), MAX_LENGTH));
+        for (int i = 0; i < raw.length() && out.length() < MAX_LENGTH; i++) {
+            char c = raw.charAt(i);
+            if (c == FORMAT_CODE || c < 0x20 || c == 0x7F) {
+                continue;
+            }
+            out.append(c);
+        }
+        return out.toString();
+    }
+
+    /**
      * 校验并归一化：只允许单层文件名，必须 {@code .ogg} 结尾。
      *
      * @return 合法的文件名（已 trim）；不合法返回 null，调用方按"不存在"处理
@@ -106,7 +128,7 @@ public final class TrackNames {
         }
         for (int i = 0; i < trimmed.length(); i++) {
             char c = trimmed.charAt(i);
-            if (c < 0x20 || c == 0x7F || FORBIDDEN.indexOf(c) >= 0) {
+            if (c == FORMAT_CODE || c < 0x20 || c == 0x7F || FORBIDDEN.indexOf(c) >= 0) {
                 return null;
             }
         }

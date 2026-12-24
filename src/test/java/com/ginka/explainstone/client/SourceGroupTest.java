@@ -49,13 +49,22 @@ public class SourceGroupTest {
         assertEquals(1234L, group.effectiveElapsedMs(1234L, 106L));
     }
 
+    /**
+     * G9-C7：重来一次（单曲循环 / 自愈）必须从下一 tick 的 0 起播，不能被快照里的旧进度覆盖；
+     * 时长未知时若沿用旧进度，重开会直接落到曲末立即结束。
+     */
     @Test
-    public void restartClearsPendingSeek() {
+    public void restartSchedulesZeroSeekForNextTick() {
         SourceGroup group = new SourceGroup(pos(), "song.ogg");
+        group.lastWorldTick = 100L;
         group.requestSeek(5000L, 100L);
         group.restart();
-        assertFalse("重来一次（单曲循环 / 自愈）不该还想着旧目标", group.hasPendingSeek());
-        assertEquals(1234L, group.effectiveElapsedMs(1234L, 101L));
+        assertTrue("重来一次要留下 0 起播目标，下一 tick 不能被快照旧进度冲掉",
+            group.hasPendingSeek());
+        assertEquals("下一 tick 从 0 起播", 0L, group.effectiveElapsedMs(1234L, 101L));
+        assertEquals("目标照常随经过的 tick 往前补", 50L, group.effectiveElapsedMs(1234L, 102L));
+        group.consumePendingSeek();
+        assertFalse("建源消费掉之后才回到快照时钟", group.hasPendingSeek());
     }
 
     @Test

@@ -28,6 +28,10 @@ final class SourceGroup {
     float amplitude;
 
     long elapsedMs;
+    /** 本组最近一次在 tickGroups 里被刷新时的世界 tick：restart() 记下一 tick 起点用它（G9-C7）。 */
+    long lastWorldTick;
+    /** 起播锚点还没到（准备期）：声源可以提前建好，但还不能出声（决策 BI ②）。 */
+    boolean awaitingStart;
     /** 建源时的起播点（毫秒）：真实位置 = startOffsetMs + 音频流的已播位置。 */
     long startOffsetMs;
     /** 还差多少毫秒要从流里解码丢弃（对账判定"落后太多"时用，决策 W 要求不重建声源）。 */
@@ -98,13 +102,16 @@ final class SourceGroup {
         return audio != null && audio.isFinished();
     }
 
-    /** 单曲循环：整路流重建，比自己 seek 更干净（缓冲区里不会有旧数据）。 */
+    /**
+     * 单曲循环 / 曲末自愈：整路流重建，比自己 seek 更干净（缓冲区里不会有旧数据）。
+     *
+     * <p>下一 tick 必须从 0 起播且不能被快照里的旧进度覆盖：这里记一个对账目标 0（从下一 tick 起算），
+     * 否则 tickGroups 会用快照重算 elapsed，时长未知时重开会直接落到曲末立即结束（G9-C7）。
+     */
     void restart() {
         dispose();
         elapsedMs = 0L;
-        hasPendingSeek = false;
-        pendingSeekMs = 0L;
-        pendingSeekAtTick = 0L;
+        requestSeek(0L, lastWorldTick + 1L);
     }
 
     // ------------------------------------------------------------------ 打开失败冷却

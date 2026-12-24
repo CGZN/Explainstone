@@ -117,6 +117,8 @@ public final class SpeakerPlayback {
      * <p>存的是**世界 tick**，所以它的寿命只能是一个世界实例——换存档 / 换维度必须整体作废，
      * 见 {@link #resetSyncStateIfWorldChanged(WorldClient)}。 */
     private static final Map<BlockPos, Long> SYNC_NEXT_AT = new HashMap<BlockPos, Long>();
+    /** 最近一次对账请求发出时的本设备世界 tick：回包年龄只用本设备往返估，不再拿两端时钟相减。 */
+    private static final Map<BlockPos, Long> SYNC_SENT_AT = new HashMap<BlockPos, Long>();
     /** 上一 tick 见到的客户端世界。用弱引用：维度切换会换实例，又不会把旧世界拖住不放。 */
     private static WeakReference<WorldClient> lastSyncWorld = new WeakReference<WorldClient>(null);
     private static long lastEmptyDiagTick = Long.MIN_VALUE / 2L;
@@ -163,7 +165,11 @@ public final class SpeakerPlayback {
      * {@code SeekPlan} 判。没有在播的方块时什么也不会发。
      */
     public static void requestSyncNow() {
+        // 用哨兵 tick 表示"下一次 tick 立刻发"：直接清空会让新逻辑把首次对账再排到 5 秒后
         SYNC_NEXT_AT.clear();
+        for (BlockPos pos : GROUPS.keySet()) {
+            SYNC_NEXT_AT.put(pos, Long.MIN_VALUE);
+        }
     }
 
     // ------------------------------------------------------------------ 对外查询
@@ -210,10 +216,18 @@ public final class SpeakerPlayback {
      */
     private static String currentTrackOf(BlockPos pos, SpeakerTileEntity tile) {
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
-        if (snapshot != null && snapshot.currentTrack() != null) {
+        return trackFrom(snapshot, tile == null ? null : tile.currentTrack());
+    }
+
+    /**
+     * 曲目来源判定（纯逻辑，单测用）：有快照时只认快照——名单还没拼出来（{@code currentTrack()==null}）
+     * 返回 null 等名单，不退回可能被 NBT 整份重置的方块实体（G9-C6）；没有快照时才退回实体。
+     */
+    static String trackFrom(ClientSpeakerCache.Snapshot snapshot, String tileTrack) {
+        if (snapshot != null) {
             return snapshot.currentTrack();
         }
-        return tile == null ? null : tile.currentTrack();
+        return tileTrack;
     }
 
     public static Audible audibleReason(BlockPos pos, SpeakerTileEntity tile) {
@@ -229,7 +243,7 @@ public final class SpeakerPlayback {
         String track = currentTrackOf(pos, tile);
         SourceGroup group = GROUPS.get(pos);
         if (group != null && track != null && group.track.equals(track) && group.audio != null) {
-            return Audible.AUDIBLE;
+            return group.awaitingStart ? Audible.STARTING : Audible.AUDIBLE;
         }
         if (group != null && group.isFinished()) {
             return Audible.FINISHED;
@@ -285,7 +299,7 @@ public final class SpeakerPlayback {
     public static int activeCount() {
         int count = 0;
         for (SourceGroup group : GROUPS.values()) {
-            if (group.audio != null) {
+            if (group.audio != null && !group.awaitingStart) {
                 count++;
             }
         }
@@ -304,6 +318,7 @@ public final class SpeakerPlayback {
         RESUME_PENDING.clear();
         SYNC_SEQ.clear();
         SYNC_NEXT_AT.clear();
+        SYNC_SENT_AT.clear();
         // 断开/换服：在途的取回任务也要收掉（句柄与 .part 只在断线时没人管）
         FileFetcher.reset();
         // 断开/换服：曲目列表与缓存目录都可能换一套，"名字 → 文件"的记忆没有跨会话的意义
@@ -340,6 +355,7 @@ public final class SpeakerPlayback {
         lastSyncWorld = new WeakReference<WorldClient>(world);
         SYNC_SEQ.clear();
         SYNC_NEXT_AT.clear();
+        SYNC_SENT_AT.clear();
         RESUME_PENDING.clear();
         STATE_REQUESTED_AT.clear();
     }
@@ -421,6 +437,7 @@ public final class SpeakerPlayback {
         // 一律丢掉、下一 tick 按快照的 elapsed 重建（open() 会 seek），这也是"按服务端进度起播"的落点。
         for (SourceGroup group : GROUPS.values()) {
             group.dispose();
+            forgetSyncState(group.pos);
         }
         GROUPS.clear();
         for (BlockPos pos : ClientSuspension.drain()) {
@@ -530,11 +547,13 @@ public final class SpeakerPlayback {
                 continue;
             }
             playingSeen++;
-            // 起播/换歌有 1.7 秒准备时间（决策 BI ②）：锚点还没到的方块，这一 tick 不建源。
-            // 不这样做的话，解码快的那台先出声，服务端一判曲末就把慢的那台切掉。
-            if (snapshot != null && snapshot.msUntilStart(now) > 0L) {
+            // 起播/换歌有 1.7 秒准备时间（决策 BI ②）：锚点还没到时**照样建组并提前准备声源**，
+            // 但锚点前不出声（drive 收到 suspended=true）。准备期用来读盘 / 建源，锚点一到就 play；
+            // 若等到锚点才建源，准备耗时会让本机比服务端晚出声，起播后第一次对账看到落后
+            // 超过 750ms 就会 SKIP_FORWARD 直接跳掉一段。
+            boolean awaitingStart = snapshot != null && snapshot.msUntilStart(now) > 0L;
+            if (awaitingStart) {
                 skippedStarting++;
-                continue;
             }
             // 已播位置：**只认快照**（快照 + 本设备时钟累加）。等不到快照（等待超时兜底）才从 0 起；
             // 快照晚到不会主动改现有声源，偏差由后续 5 秒对账纠正。
@@ -543,7 +562,7 @@ public final class SpeakerPlayback {
             PlayMode mode = snapshot != null ? snapshot.mode : speaker.getMode();
             live.add(new SourceRegistry.Live(pos, track));
             pending.put(pos, new Pending(elapsedMs, serverDurationMs,
-                mode == PlayMode.REPEAT_ONE, amplitude));
+                mode == PlayMode.REPEAT_ONE, amplitude, awaitingStart));
         }
 
         // 一块一个组、曲目没变不重建、这一 tick 不播了就丢——三条规则都在 SourceRegistry 里
@@ -557,9 +576,11 @@ public final class SpeakerPlayback {
             // 对账判了 RESTART 之后、建源消费掉之前，以那次算出的目标为准（快照那份是旧的，
             // 直接写 elapsedMs 会把刚判出的跳转目标冲掉）
             group.elapsedMs = group.effectiveElapsedMs(numbers.elapsedMs, now);
+            group.lastWorldTick = now;
             group.serverDurationMs = numbers.serverDurationMs;
             group.repeatOne = numbers.repeatOne;
             group.amplitude = numbers.amplitude;
+            group.awaitingStart = numbers.awaitingStart;
             running.add(group);
             requestSync(item.pos, now);
             spawnNotes(minecraft, item.pos);
@@ -574,7 +595,9 @@ public final class SpeakerPlayback {
         }
         float[] gains = GainBudget.gains(powers, peaks, category, HEADROOM);
         for (int i = 0; i < running.size(); i++) {
-            PlaybackDriver.drive(backend, running.get(i), gains[i], escSuspended);
+            SourceGroup group = running.get(i);
+            // 起播准备期内也走 drive（提前打开 / 填缓冲），只是先不 play
+            PlaybackDriver.drive(backend, group, gains[i], escSuspended || group.awaitingStart);
         }
         // 驱动之后才看：打开失败是这一 tick 的驱动里发生的
         notifyOpenFailures();
@@ -626,12 +649,15 @@ public final class SpeakerPlayback {
         final long serverDurationMs;
         final boolean repeatOne;
         final float amplitude;
+        final boolean awaitingStart;
 
-        Pending(long elapsedMs, long serverDurationMs, boolean repeatOne, float amplitude) {
+        Pending(long elapsedMs, long serverDurationMs, boolean repeatOne, float amplitude,
+                boolean awaitingStart) {
             this.elapsedMs = elapsedMs;
             this.serverDurationMs = serverDurationMs;
             this.repeatOne = repeatOne;
             this.amplitude = amplitude;
+            this.awaitingStart = awaitingStart;
         }
     }
 
@@ -653,20 +679,30 @@ public final class SpeakerPlayback {
     private static void applyPlan(SourceRegistry.Plan plan) {
         for (BlockPos pos : plan.drop) {
             SourceGroup stale = GROUPS.remove(pos);
+            forgetSyncState(pos);
             if (stale != null) {
                 stale.dispose();
             }
         }
         for (SourceRegistry.Live item : plan.replace) {
             SourceGroup old = GROUPS.remove(item.pos);
+            forgetSyncState(item.pos);
             if (old != null) {
                 old.dispose();
             }
             GROUPS.put(item.pos, new SourceGroup(item.pos, item.track));
         }
         for (SourceRegistry.Live item : plan.create) {
+            forgetSyncState(item.pos);
             GROUPS.put(item.pos, new SourceGroup(item.pos, item.track));
         }
+    }
+
+    /** 丢掉一个位置的同步排期 / 序号 / 请求发出时刻（组被丢弃、替换或重建时）。 */
+    private static void forgetSyncState(BlockPos pos) {
+        SYNC_NEXT_AT.remove(pos);
+        SYNC_SENT_AT.remove(pos);
+        SYNC_SEQ.remove(pos);
     }
 
     // ------------------------------------------------------------------ 5 秒对账
@@ -678,18 +714,25 @@ public final class SpeakerPlayback {
 
     /** 每 5 秒问一次服务端"这首该在播到哪"（决策 W 的兜底那条腿）。 */
     private static void requestSync(BlockPos pos, long now) {
-        Long next = SYNC_NEXT_AT.get(pos);
-        if (next != null && now < next.longValue()) {
+        SourceGroup group = groupAt(pos);
+        if (group == null || group.audio == null || group.awaitingStart) {
             return;
         }
-        SourceGroup group = groupAt(pos);
-        if (group == null || group.audio == null) {
+        Long next = SYNC_NEXT_AT.get(pos);
+        if (next == null) {
+            // 新一组声源：第一次对账排到出声后 5 秒。刚起播时服务端时间轴可能还在追帧 /
+            // 本机刚打开声源，立刻对账会把瞬态差异当成真实落后直接跳段。
+            SYNC_NEXT_AT.put(pos, now + SYNC_INTERVAL_TICKS);
+            return;
+        }
+        if (now < next.longValue()) {
             return;
         }
         SYNC_NEXT_AT.put(pos, now + SYNC_INTERVAL_TICKS);
         Integer previous = SYNC_SEQ.get(pos);
         int seq = (previous == null ? 0 : previous.intValue()) + 1;
         SYNC_SEQ.put(pos, seq);
+        SYNC_SENT_AT.put(pos, now);
         ModNetwork.sendToServer(new PacketSyncRequest(pos, seq, group.enginePositionMs()));
     }
 
@@ -711,8 +754,11 @@ public final class SpeakerPlayback {
         }
         Minecraft minecraft = Minecraft.getMinecraft();
         long now = minecraft.world == null ? 0L : minecraft.world.getTotalWorldTime();
-        long age = message.serverTick() > 0L ? now - message.serverTick() : 0L;
-        age = Math.max(0L, Math.min(SYNC_MAX_AGE_TICKS, age));
+        // 包年龄只用本设备往返时间估：不能拿本设备 tick 去减服务端包的 serverTick——
+        // 两端世界 tick 是两套时钟，追帧 / 暂停恢复 / 掉帧后的偏移会被限幅成 +20 tick（+1000ms），
+        // 目标凭空提前 1 秒，起播后第一次对账就 SKIP_FORWARD 跳掉一段。
+        Long sentAt = SYNC_SENT_AT.get(pos);
+        long age = sentAt == null ? 0L : syncAgeTicks(sentAt.longValue(), now);
         long target = message.state() == PlaybackState.PLAYING
             ? message.elapsedMs() + age * 50L
             : message.elapsedMs();
@@ -736,6 +782,16 @@ public final class SpeakerPlayback {
         // 只写 elapsedMs 会被下一 tick 冲掉）
         group.requestSeek(target, now);
         group.elapsedMs = target;
+    }
+
+    /**
+     * 对账回包的包年龄（tick）：只用本设备时钟量"请求发出 → 回包到达"的往返，取一半
+     * （服务端在往返中段算出 elapsed）。两端世界 tick 不参与相减，不受 tick 偏移影响。
+     */
+    static long syncAgeTicks(long sentAtTick, long nowTick) {
+        long rttTicks = Math.max(0L, nowTick - sentAtTick);
+        long half = (rttTicks + 1L) / 2L;
+        return Math.min(SYNC_MAX_AGE_TICKS, half);
     }
 
     private static void ensurePeak(SourceGroup group) {

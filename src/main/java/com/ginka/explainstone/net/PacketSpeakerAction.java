@@ -700,8 +700,7 @@ public class PacketSpeakerAction implements IMessage {
                 "msg.explainstone.adoptcache.singleplayer_only"));
             return;
         }
-        String owner = server.getServerOwner();
-        if (owner != null && !owner.isEmpty() && !owner.equalsIgnoreCase(player.getName())) {
+        if (!isHost(player, server)) {
             player.sendMessage(new TextComponentTranslation(
                 "msg.explainstone.adoptcache.host_only"));
             return;
@@ -749,8 +748,14 @@ public class PacketSpeakerAction implements IMessage {
 
     /** 集成服务端上"能不能动这一侧的曲库"：房主（单人世界里就是他自己）。 */
     private static boolean isHost(EntityPlayerMP player, MinecraftServer server) {
-        String owner = server.getServerOwner();
-        return owner == null || owner.isEmpty() || owner.equalsIgnoreCase(player.getName());
+        return server != null && player != null
+            && isHostName(server.getServerOwner(), player.getName());
+    }
+
+    /** 房主判定（纯逻辑）：owner 必须非空且等于玩家名（不分大小写）；空 owner 不放行（G9-I8）。 */
+    static boolean isHostName(String owner, String playerName) {
+        return owner != null && !owner.isEmpty()
+            && playerName != null && owner.equalsIgnoreCase(playerName);
     }
 
     /** 重活（重扫 / 认领）的节流闸：放过一次就把窗口推到 {@code HEAVY_ACTION_COOLDOWN_MS} 之后。 */

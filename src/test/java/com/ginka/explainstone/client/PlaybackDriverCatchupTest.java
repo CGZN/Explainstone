@@ -55,6 +55,46 @@ public class PlaybackDriverCatchupTest {
         }
     }
 
+    @Test
+    public void awaitingStartPreparesSourceButDoesNotPlayUntilAnchor() throws Exception {
+        File file = File.createTempFile("explainstone-await", ".ogg");
+        try {
+            SourceGroup group = new SourceGroup(new BlockPos(1, 64, 2), "start.ogg");
+            group.file = file;
+            ScriptedTrack track = new ScriptedTrack();
+            AudioBackend backend = new FixedBackend(track);
+
+            PlaybackDriver.drive(backend, group, 0.8f, true, 1000L);
+
+            assertEquals("准备期应提前打开并泵缓冲（open 内一次 + 本 tick 再泵）", 2, track.pumpCalls);
+            assertEquals("准备期不能 play", 0, track.playCalls);
+            assertEquals(0.8f, track.lastGain, 1.0E-6f);
+
+            PlaybackDriver.drive(backend, group, 0.8f, false, 1050L);
+            assertEquals("锚点到了才出声", 1, track.playCalls);
+        } finally {
+            file.delete();
+        }
+    }
+
+    private static final class FixedBackend implements AudioBackend {
+        private final AudioTrack track;
+
+        FixedBackend(AudioTrack track) {
+            this.track = track;
+        }
+
+        @Override
+        public PcmSource openPcm(File file) throws IOException {
+            throw new IOException("unused");
+        }
+
+        @Override
+        public AudioTrack openTrack(File file, long startMs) throws IOException {
+            return track;
+        }
+    }
+
     private static final class ScriptedTrack implements AudioTrack {
         long remaining;
         int skipCalls;

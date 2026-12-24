@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.ginka.explainstone.logic.AdmissionRules;
 import com.ginka.explainstone.logic.DropCapacity;
@@ -72,12 +73,18 @@ public final class UploadStore {
     /** 多久没有新片就丢弃会话（tick）。30 秒：正常上传每 tick 都在推进，停顿这么久基本是断线了。 */
     private static final int SESSION_TIMEOUT_TICKS = 600;
     /**
-     * 上传残片后缀：`store/<id>.<owner8>.ogg.part`。不以 `.ogg` 结尾，所以扫描/告警都看不见它。
+     * 上传残片后缀：`store/<id>.<owner8>.<会话号>.ogg.part`。不以 `.ogg` 结尾，所以扫描/告警都看不见它。
      *
      * <p>与 {@link CatalogStore#COPY_SUFFIX} 一起构成本类的两类残片：正常取消由本类删，
      * 崩溃残留由 {@link CatalogStore#sweepOrphans(String)} 挪进 `rejected/`。
      */
     private static final String PART_SUFFIX = ".ogg.part";
+
+    /**
+     * 每次受理 Query 分配一个递增会话号，写进残片名：同玩家同内容重复 Query 各用各的残片，
+     * 迟到的旧 {@link FinalizeJob} 只会动它自己那份，不会删走新会话的残片（G9-S14）。
+     */
+    private static final AtomicLong PART_SESSION = new AtomicLong();
 
     /** 一次上传的现场。{@code session} 里管算术，这里只管"谁的、多久没动"。 */
     private static final class Job {
@@ -110,6 +117,26 @@ public final class UploadStore {
 
     /** 收尾后台线程（单线程 daemon、低一档）：只做校验 / 移动 / 读页头解析。 */
     private static final ExecutorService FINALIZER = Threads.singleLow("explainstone-upload");
+
+    /** 后台收尾的调度口子（单测注入）：把 `ExecutorService.execute` 换成测试自己的队列。 */
+    interface TaskQueue {
+        void execute(ExecutorService fallback, Runnable task);
+    }
+
+    private static volatile TaskQueue taskQueue;
+
+    static void setTaskQueueForTest(TaskQueue queue) {
+        taskQueue = queue;
+    }
+
+    private static void dispatch(ExecutorService executor, Runnable task) {
+        TaskQueue queue = taskQueue;
+        if (queue != null) {
+            queue.execute(executor, task);
+        } else {
+            executor.execute(task);
+        }
+    }
 
     /** 后台收尾完成、等主线程登记与回执的结果队列（见 {@link #applyFinalized()}）。 */
     private static final Queue<Finalized> FINISHED = new ConcurrentLinkedQueue<Finalized>();
@@ -303,7 +330,7 @@ public final class UploadStore {
     }
 
     /**
-     * 临时文件：`store/<id>.<owner8>.ogg.part`。
+     * 临时文件：`store/<id>.<owner8>.<会话号>.ogg.part`。
      *
      * <p><b>为什么带上传者</b>：只按内容哈希命名时，两个玩家同时传同一首歌会落到同一个 `.part`
      * 上——一个 `begin()` 会先 `delete()` 对方的文件再 `setLength(0)`，先完成的那次还会把
@@ -311,13 +338,17 @@ public final class UploadStore {
      * IO_ERROR），Linux 上则让另一方最后收尾时找不到自己的残片（拿到 NOT_OGG）。内容本身不会错
      * （同一个 id 就是同一份字节），坏的是两个人的回话。
      *
+     * <p><b>为什么带会话号</b>：同玩家同内容重复 Query 会重建残片；固定路径时旧 FinalizeJob
+     * 迟到运行会移动 / 删除新会话刚写的残片（G9-S14）。会话号每次 Query 递增，旧任务只碰旧文件。
+     *
      * <p>取前 8 位十六进制 = 32 bit：**理论上有碰撞，只是概率低到不值得为它把文件名拉长一倍**
      * （同一时刻在传的人个位数，生日碰撞在 2^16 量级才需要担心）。真撞上了，最坏也是"两次上传
      * 互相踩残片"，内容校验仍会把关。
      */
-    public static File partFile(TrackId id, UUID owner) {
+    public static File partFile(TrackId id, UUID owner, long session) {
         String who = owner == null ? "unknown0" : owner.toString().replace("-", "").substring(0, 8);
-        return new File(CatalogStore.audioDir(), id.hex() + "." + who + PART_SUFFIX);
+        return new File(CatalogStore.audioDir(),
+            id.hex() + "." + who + "." + Long.toString(session, 36) + PART_SUFFIX);
     }
 
     /** 服务端每 tick 调一次（由 {@link CatalogTicker} 带着走）：清掉过期会话 + 回填后台收尾结果。 */
@@ -479,6 +510,15 @@ public final class UploadStore {
                 nameOwner.shortHex()), token);
             return;
         }
+        // 投放口里已有同名原件（哪怕还没登记）：上传不能用这个名字，否则上传先完成、扫描随后
+        // 登记同名投放口内容时会把它顶掉，客户端已收到的 DONE 变成假成功（G9-S13）。
+        // 还没算出 id 可以填，text 用占位符，仅作提示。
+        if (CatalogStore.dropNamePending(name)) {
+            send(player, new PacketUploadReply(PacketUploadReply.NAME_TAKEN, "-"), token);
+            Log.debug("upload name pending in drop name=" + name + " id=" + id.shortHex()
+                + " by=" + playerName);
+            return;
+        }
         // **删除账本的第二次比对**（服务端权威）：客户端传之前先用自己那份镜像问过玩家了，
         // 但它可能落后 10 秒——刚删掉的那首，客户端还以为是"没上传过"。这里再拦一次，
         // 拦下来不是拒绝，是"让客户端去问一句，然后把 confirmed 带回来"。
@@ -526,11 +566,13 @@ public final class UploadStore {
         if (previous != null) {
             previous.session.abort();
         }
-        UploadSession session = new UploadSession(id, name, total, partFile(id, uuid));
+        long partSession = PART_SESSION.incrementAndGet();
+        UploadSession session = new UploadSession(id, name, total,
+            partFile(id, uuid, partSession));
         if (!session.begin()) {
             send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), token);
             Log.error("upload begin failed id=" + id.shortHex()
-                + " part=" + partFile(id, uuid).getAbsolutePath());
+                + " part=" + session.part().getAbsolutePath());
             return;
         }
         JOBS.put(uuid, new Job(session, uuid, playerName, tick, token));
@@ -675,7 +717,7 @@ public final class UploadStore {
         beginFinalizing(job.uuid, totalBytes, fresh);
         finalizingBytes += totalBytes;
         try {
-            FINALIZER.execute(new Runnable() {
+            dispatch(FINALIZER, new Runnable() {
                 @Override
                 public void run() {
                     FileResult result;
@@ -714,88 +756,99 @@ public final class UploadStore {
     private static void applyFinalized() {
         Finalized done;
         while ((done = FINISHED.poll()) != null) {
-            FinalizeJob job = done.job;
-            if (job.epoch != uploadEpoch) {
-                // 换世界 / 关停前的结果：不登记进新世界，也不动新世界的在途计数
-                continue;
+            try {
+                applyOneFinalized(done);
+            } catch (RuntimeException e) {
+                // 一条收尾失败不能中断队列里其余条目的登记与回执（G9-S10）
+                Log.warn("upload finalize apply failed id=" + done.job.id.shortHex()
+                    + " name=" + done.job.name, e);
             }
-            // 先把该玩家在途（含当前这一份）记下来，再释放全局 / 每人计数：配额复核要用"含当前这一份"的值
-            long inFlightBytes = finalizingBytesOf(job.playerUuid);
-            int inFlightTracks = finalizingTracksOf(job.playerUuid);
-            finalizingBytes = Math.max(0L, finalizingBytes - job.totalBytes);
-            endFinalizing(job.playerUuid, job.totalBytes, job.freshContent);
-            EntityPlayerMP player = playerFinder.find(job.playerUuid);
-            FileResult result = done.result;
-            if (result.outcome == FINALIZE_NOT_OGG) {
-                send(player, new PacketUploadReply(PacketUploadReply.NOT_OGG, job.name), job.token);
-                continue;
-            }
-            if (result.outcome != FINALIZE_OK) {
-                send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), job.token);
-                continue;
-            }
-            // 登记前按"目录已用 + 含当前这一份的在途"再复核每人配额：并发收尾 / 慢收尾期间
-            // 同一玩家可能已越过上限，超限就回滚本次移出的实体并回配额错误（G9-I4）
-            // 期间已被别人登记同 id / 占了同名时，交给下面的 registerUploadedKnown 走既有分支，
-            // 不能因为配额先把重复/占名报成配额错误
-            boolean willAddNew = job.freshContent && !CatalogStore.containsId(job.id)
-                && CatalogStore.idOf(job.name) == null;
-            if (willAddNew) {
-                long heldBytes = CatalogStore.uploadedBytesOf(job.playerUuid.toString())
-                    + inFlightBytes;
-                if (heldBytes > PER_PLAYER_BYTES) {
-                    rollbackFinalizedEntity(job, result);
-                    Log.warn("upload finalized over quota name=" + job.name
-                        + " id=" + job.id.shortHex() + " bytes=" + heldBytes
-                        + " by=" + job.playerName);
-                    send(player, new PacketUploadReply(PacketUploadReply.QUOTA_BYTES, heldBytes,
-                        PER_PLAYER_BYTES), job.token);
-                    continue;
-                }
-                int heldTracks = CatalogStore.uploadedCountOf(job.playerUuid.toString())
-                    + inFlightTracks;
-                if (heldTracks > PER_PLAYER_TRACKS) {
-                    rollbackFinalizedEntity(job, result);
-                    Log.warn("upload finalized over quota name=" + job.name
-                        + " id=" + job.id.shortHex() + " tracks=" + heldTracks
-                        + " by=" + job.playerName);
-                    send(player, new PacketUploadReply(PacketUploadReply.QUOTA_TRACKS, heldTracks,
-                        PER_PLAYER_TRACKS), job.token);
-                    continue;
-                }
-            }
-            TrackCatalog.AddResult added = CatalogStore.registerUploadedKnown(job.id, job.name,
-                job.totalBytes, job.playerName, job.playerUuid.toString(), job.addedAt,
-                job.freshContent, result.codec, result.durationMs);
-            if (added == TrackCatalog.AddResult.NAME_TAKEN) {
-                // 只在竞态下发生（Query 与 Done 之间有人用同一个名字传了别的文件）。
-                // 这一份内容没登记上：文件留着就是永远不会被引用的孤儿；但若同一份内容已被别人登记，
-                // `store/<id>.ogg` 正是他在用的实体，不能删。
-                if (!CatalogStore.containsId(job.id)) {
-                    job.target.delete();
-                }
-                send(player, new PacketUploadReply(PacketUploadReply.NAME_TAKEN, job.name),
-                    job.token);
-                continue;
-            }
-            if (added == TrackCatalog.AddResult.ALREADY_PRESENT) {
-                // 同一份内容已经在索引里（扫描先登记 / 并发上传竞态）。不能回 DONE：目录里
-                // 没有本次请求的名字映射，客户端会以为成功，之后引用该名字就会缺失（G9-S5）。
-                // 已有实体正被引用，不能删；按既有命名回 DUPLICATE / DUPLICATE_OTHER_NAME。
-                TrackEntry existing = CatalogStore.entryOf(job.id);
-                if (existing != null && existing.name().equals(job.name)) {
-                    send(player, new PacketUploadReply(PacketUploadReply.DUPLICATE, existing.name()),
-                        job.token);
-                } else {
-                    String existingName = existing != null ? existing.name() : job.name;
-                    send(player, new PacketUploadReply(
-                        PacketUploadReply.DUPLICATE_OTHER_NAME, existingName), job.token);
-                }
-                continue;
-            }
-            send(player, new PacketUploadReply(PacketUploadReply.DONE, job.name,
-                job.totalBytes, 0L), job.token);
         }
+    }
+
+    /** 单条后台收尾结果的主线程登记与回执；由 {@link #applyFinalized()} 逐条隔离调用。 */
+    private static void applyOneFinalized(Finalized done) {
+        FinalizeJob job = done.job;
+        if (job.epoch != uploadEpoch) {
+            // 换世界 / 关停前的结果：不登记进新世界，也不动新世界的在途计数
+            return;
+        }
+        // 先把该玩家在途（含当前这一份）记下来，再释放全局 / 每人计数：配额复核要用"含当前这一份"的值
+        long inFlightBytes = finalizingBytesOf(job.playerUuid);
+        int inFlightTracks = finalizingTracksOf(job.playerUuid);
+        finalizingBytes = Math.max(0L, finalizingBytes - job.totalBytes);
+        endFinalizing(job.playerUuid, job.totalBytes, job.freshContent);
+        EntityPlayerMP player = playerFinder.find(job.playerUuid);
+        FileResult result = done.result;
+        if (result.outcome == FINALIZE_NOT_OGG) {
+            send(player, new PacketUploadReply(PacketUploadReply.NOT_OGG, job.name), job.token);
+            return;
+        }
+        if (result.outcome != FINALIZE_OK) {
+            send(player, new PacketUploadReply(PacketUploadReply.IO_ERROR), job.token);
+            return;
+        }
+        // 登记前按"目录已用 + 含当前这一份的在途"再复核每人配额：并发收尾 / 慢收尾期间
+        // 同一玩家可能已越过上限，超限就回滚本次移出的实体并回配额错误（G9-I4）
+        // 期间已被别人登记同 id / 占了同名时，交给下面的 registerUploadedKnown 走既有分支，
+        // 不能因为配额先把重复/占名报成配额错误
+        boolean willAddNew = job.freshContent && !CatalogStore.containsId(job.id)
+            && CatalogStore.idOf(job.name) == null;
+        if (willAddNew) {
+            long heldBytes = CatalogStore.uploadedBytesOf(job.playerUuid.toString())
+                + inFlightBytes;
+            if (heldBytes > PER_PLAYER_BYTES) {
+                rollbackFinalizedEntity(job, result);
+                Log.warn("upload finalized over quota name=" + job.name
+                    + " id=" + job.id.shortHex() + " bytes=" + heldBytes
+                    + " by=" + job.playerName);
+                send(player, new PacketUploadReply(PacketUploadReply.QUOTA_BYTES, heldBytes,
+                    PER_PLAYER_BYTES), job.token);
+                return;
+            }
+            int heldTracks = CatalogStore.uploadedCountOf(job.playerUuid.toString())
+                + inFlightTracks;
+            if (heldTracks > PER_PLAYER_TRACKS) {
+                rollbackFinalizedEntity(job, result);
+                Log.warn("upload finalized over quota name=" + job.name
+                    + " id=" + job.id.shortHex() + " tracks=" + heldTracks
+                    + " by=" + job.playerName);
+                send(player, new PacketUploadReply(PacketUploadReply.QUOTA_TRACKS, heldTracks,
+                    PER_PLAYER_TRACKS), job.token);
+                return;
+            }
+        }
+        TrackCatalog.AddResult added = CatalogStore.registerUploadedKnown(job.id, job.name,
+            job.totalBytes, job.playerName, job.playerUuid.toString(), job.addedAt,
+            job.freshContent, result.codec, result.durationMs);
+        if (added == TrackCatalog.AddResult.NAME_TAKEN) {
+            // 只在竞态下发生（Query 与 Done 之间有人用同一个名字传了别的文件）。
+            // 这一份内容没登记上：文件留着就是永远不会被引用的孤儿；但若同一份内容已被别人登记，
+            // `store/<id>.ogg` 正是他在用的实体，不能删。
+            if (!CatalogStore.containsId(job.id)) {
+                job.target.delete();
+            }
+            send(player, new PacketUploadReply(PacketUploadReply.NAME_TAKEN, job.name),
+                job.token);
+            return;
+        }
+        if (added == TrackCatalog.AddResult.ALREADY_PRESENT) {
+            // 同一份内容已经在索引里（扫描先登记 / 并发上传竞态）。不能回 DONE：目录里
+            // 没有本次请求的名字映射，客户端会以为成功，之后引用该名字就会缺失（G9-S5）。
+            // 已有实体正被引用，不能删；按既有命名回 DUPLICATE / DUPLICATE_OTHER_NAME。
+            TrackEntry existing = CatalogStore.entryOf(job.id);
+            if (existing != null && existing.name().equals(job.name)) {
+                send(player, new PacketUploadReply(PacketUploadReply.DUPLICATE, existing.name()),
+                    job.token);
+            } else {
+                String existingName = existing != null ? existing.name() : job.name;
+                send(player, new PacketUploadReply(
+                    PacketUploadReply.DUPLICATE_OTHER_NAME, existingName), job.token);
+            }
+            return;
+        }
+        send(player, new PacketUploadReply(PacketUploadReply.DONE, job.name,
+            job.totalBytes, 0L), job.token);
     }
 
     private static EntityPlayerMP findPlayer(UUID uuid) {

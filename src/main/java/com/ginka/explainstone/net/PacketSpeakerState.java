@@ -2,6 +2,8 @@ package com.ginka.explainstone.net;
 
 import io.netty.buffer.ByteBuf;
 
+import com.ginka.explainstone.logic.TrackNames;
+import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.playback.PlaybackState;
 
 import net.minecraft.util.math.BlockPos;
@@ -66,6 +68,11 @@ public class PacketSpeakerState implements IMessage {
     private int trackCount;
     /** 列表条数上限：方块实体自身 256，这里留一倍余量（防伪造包把 count 写成天文数字）。 */
     private static final int MAX_TRACKS_READ = 512;
+    /** 解析时限幅的范围：与 SpeakerTileEntity 的 0..100 / 8..48 一致；范围下限放到 0 以兼容全零最小包。 */
+    private static final int VOLUME_MIN_READ = 0;
+    private static final int VOLUME_MAX_READ = 100;
+    private static final int RANGE_MIN_READ = 0;
+    private static final int RANGE_MAX_READ = 48;
     /**
      * 这份包在解析阶段就判定为畸形（原因串，null = 正常）。
      *
@@ -172,11 +179,11 @@ public class PacketSpeakerState implements IMessage {
         pos = buffer.readLong();
         state = buffer.readByte();
         playing = buffer.readBoolean();
-        elapsedMs = buffer.readLong();
-        durationMs = buffer.readLong();
+        elapsedMs = clampTime(buffer.readLong());
+        durationMs = clampTime(buffer.readLong());
         current = buffer.readInt();
-        volume = buffer.readInt();
-        audibleRange = buffer.readInt();
+        volume = clampInt(buffer.readInt(), VOLUME_MIN_READ, VOLUME_MAX_READ);
+        audibleRange = clampInt(buffer.readInt(), RANGE_MIN_READ, RANGE_MAX_READ);
         mode = buffer.readByte();
         listVersion = Math.max(0, buffer.readInt());
         trackCount = buffer.readInt();
@@ -187,15 +194,27 @@ public class PacketSpeakerState implements IMessage {
             trackCount = 0;
             return;
         }
-        serverTick = buffer.readLong();
-        anchorTick = buffer.readLong();
+        serverTick = Math.max(0L, buffer.readLong());
+        anchorTick = Math.max(0L, buffer.readLong());
         try {
-            operator = ByteBufUtils.readUTF8String(buffer);
+            operator = TrackNames.displaySafe(ByteBufUtils.readUTF8String(buffer));
         } catch (RuntimeException e) {
             // 长度前缀坏了 = 这份包已经不可信：整份丢掉，等下一拍
             malformed = "operator 读不出来";
             return;
         }
+    }
+
+    /** 时间字段限幅：0 = 未知，最大 30 分钟（与 TrackEntry 一致），负值与极值都不能溢出（G9-I7）。 */
+    private static long clampTime(long value) {
+        if (value <= 0L) {
+            return 0L;
+        }
+        return Math.min(value, TrackEntry.MAX_DURATION_MS);
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        return Math.max(min, Math.min(value, max));
     }
 
     /** 解析阶段判定为畸形的原因；null = 正常。畸形包由客户端入口（ClientPackets）整份丢弃。 */

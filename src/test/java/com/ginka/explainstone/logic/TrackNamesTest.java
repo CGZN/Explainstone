@@ -123,6 +123,31 @@ public class TrackNamesTest {
         assertNull(TrackNames.sanitize("song.ogg.bak"));
     }
 
+    /** G9-I7：§ 格式码不能进曲名（会染色界面 / 聊天 / 日志）；控制字符逐个排查。 */
+    @Test
+    public void rejectsFormatCodeAndEveryControlCharacter() {
+        assertNull(TrackNames.sanitize("a\u00A7bb.ogg"));
+        assertNull(TrackNames.sanitize("\u00A7cSong.ogg"));
+        for (int c = 0; c < 0x20; c++) {
+            assertNull("控制字符 0x" + Integer.toHexString(c),
+                TrackNames.sanitize("a" + ((char) c) + "b.ogg"));
+        }
+        assertNull(TrackNames.sanitize("a\u007Fb.ogg"));
+    }
+
+    @Test
+    public void displaySafeStripsFormatCodeAndControls() {
+        assertEquals("", TrackNames.displaySafe(null));
+        assertEquals("", TrackNames.displaySafe("\u00A7\u0007\n"));
+        assertEquals("cOp", TrackNames.displaySafe("\u00A7cOp\u0007"));
+        StringBuilder longText = new StringBuilder();
+        for (int i = 0; i < TrackNames.MAX_LENGTH + 5; i++) {
+            longText.append('x');
+        }
+        assertEquals(TrackNames.MAX_LENGTH,
+            TrackNames.displaySafe(longText.toString()).length());
+    }
+
     @Test
     public void enforcesLengthLimit() {
         StringBuilder name = new StringBuilder();

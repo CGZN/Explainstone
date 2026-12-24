@@ -835,18 +835,20 @@ public final class CatalogStore {
             }
             boolean trusted = isTrustedForScan();
             if (result.listing == null || !trusted) {
-                if (result.rescanCallback != null) {
-                    result.rescanCallback.accept(new RescanResult(false, isIndexMissingRead(),
-                        0, 0, 0, 0, 0, 0));
-                }
+                deliverRescan(result, new RescanResult(false, isIndexMissingRead(),
+                    0, 0, 0, 0, 0, 0));
                 continue;
             }
+            RescanResult outcome = null;
+            boolean requeued = false;
+            boolean applied = false;
             try {
                 if (runDropGovernance(result.listing)) {
                     synchronized (CatalogStore.class) {
                         if (result.rescanCallback != null) {
                             PENDING_RESCANS.addFirst(result.rescanCallback);
                             submitPendingRescanLocked();
+                            requeued = true;
                         } else {
                             // 治理动过文件：当前调用里立刻重排下一轮扫描，不等下一个最长 300 秒的节拍（G.8 A3）
                             requestRefreshAsync();
@@ -854,44 +856,65 @@ public final class CatalogStore {
                     }
                     continue;
                 }
-                RescanResult rescan = null;
                 synchronized (CatalogStore.class) {
                     if (result.epoch != scanEpoch || result.seq != scanSeq) {
                         continue;
                     }
                     if (!IndexLedger.trusted) {
                         if (result.rescanCallback != null) {
-                            result.rescanCallback.accept(new RescanResult(false, IndexLedger.indexMissing,
-                                0, 0, 0, 0, 0, 0));
+                            outcome = new RescanResult(false, IndexLedger.indexMissing,
+                                0, 0, 0, 0, 0, 0);
                         }
-                        continue;
-                    }
-                    boolean manual = result.rescanCallback != null;
-                    if (manual && result.storeRoster != StoreFiles.rosterVersion()) {
-                        // store/ 名册在扫描期间变了：旧名字集合不下审计结论，重扫一轮再回话
-                        PENDING_RESCANS.addFirst(result.rescanCallback);
-                        submitPendingRescanLocked();
-                        continue;
-                    }
-                    applyAsyncScanLocked(result, manual);
-                    if (manual) {
-                        rescan = buildRescanResultLocked();
+                    } else {
+                        boolean manual = result.rescanCallback != null;
+                        if (manual && result.storeRoster != StoreFiles.rosterVersion()) {
+                            // store/ 名册在扫描期间变了：旧名字集合不下审计结论，重扫一轮再回话
+                            PENDING_RESCANS.addFirst(result.rescanCallback);
+                            submitPendingRescanLocked();
+                            requeued = true;
+                        } else {
+                            applyAsyncScanLocked(result, manual);
+                            applied = true;
+                            if (manual) {
+                                outcome = buildRescanResultLocked();
+                            }
+                        }
                     }
                 }
-                DropStore.maybeEnforceRejectLimit();
-                if (rescan != null) {
-                    result.rescanCallback.accept(rescan);
+                if (applied && !requeued) {
+                    try {
+                        DropStore.maybeEnforceRejectLimit();
+                    } catch (RuntimeException e) {
+                        // 拒收区治理异常不能把已经应用成功的扫描报成失败（G9-S9）
+                        Log.warn("drop reject limit check failed", e);
+                    }
                 }
             } catch (RuntimeException e) {
                 // 扫描结果应用失败不能把服务端 tick 带崩：下一拍还会重扫，记一行继续
                 Log.warn("catalog scan result apply failed", e);
-                if (result.rescanCallback != null) {
-                    result.rescanCallback.accept(new RescanResult(false, false, 0, 0, 0, 0, 0, 0));
+                if (!requeued && result.rescanCallback != null && outcome == null) {
+                    outcome = new RescanResult(false, false, 0, 0, 0, 0, 0, 0);
                 }
+            }
+            // 回调一律在 try 之外交付且只交付一次：accept 抛异常被吞掉并记日志，不再回调第二次（G9-S9）
+            if (!requeued && outcome != null) {
+                deliverRescan(result, outcome);
             }
         }
         synchronized (CatalogStore.class) {
             submitPendingRescanLocked();
+        }
+    }
+
+    /** 交付一次重扫回调：异常只记日志，不再回调第二次（G9-S9）。 */
+    private static void deliverRescan(ScanResult result, RescanResult value) {
+        if (result.rescanCallback == null) {
+            return;
+        }
+        try {
+            result.rescanCallback.accept(value);
+        } catch (RuntimeException e) {
+            Log.warn("catalog rescan callback failed", e);
         }
     }
 
@@ -1133,6 +1156,21 @@ public final class CatalogStore {
     }
 
     /** id → 名字；没登记过返回 null。 */
+    /**
+     * 这个名字在投放口里是否已经有一份还没登记的文件（或正在哈希）（G9-S13）。
+     * 上传询问用它占名：否则上传先完成、扫描随后登记投放口同名内容时会把刚登记的条目顶掉。
+     */
+    static synchronized boolean dropNamePending(String name) {
+        if (name == null) {
+            return false;
+        }
+        if (HASH.isQueuedOrRunning(name)) {
+            return true;
+        }
+        File dir = musicDir();
+        return dir != null && new File(dir, name).exists();
+    }
+
     public static synchronized String nameOf(TrackId id) {
         bootstrap();
         return id == null ? null : IndexLedger.CATALOG.nameOf(id);
@@ -1794,10 +1832,17 @@ public final class CatalogStore {
         if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs)) {
             return;
         }
-        if (!copyIntoStore(name, source, id)) {
+        File target = new File(audioDir(), id.hex() + ".ogg");
+        if (!target.isFile()) {
+            // settle 与登记之间实体被移走 / 删掉了：不在 tick 线程同步整文件复制（最长 32 MiB 会阻塞
+            // tick 与所有 CatalogStore 同步入口），清掉旧时间戳后重新排队由后台哈希线程再落实体（G9-S11）
+            IndexLedger.MTIME.remove(name);
+            HASH.enqueue(name);
+            Log.warn("catalog register entity missing name=" + name
+                + " id=" + id.shortHex() + " (requeued)");
             return;
         }
-        // 复制期间源文件也可能再次被替换：落库前用同一份快照复核，不一致就回滚实体并重新入队
+        // 登记前再复核一次源文件快照：不一致就回滚实体并重新入队
         if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs)) {
             return;
         }
@@ -1935,30 +1980,6 @@ public final class CatalogStore {
                 + " tracks=" + IndexLedger.CATALOG.size());
         }
         return result;
-    }
-
-    /**
-     * 把投放口那份字节复制进 `store/`（已经有一份就不再复制）。{@code false} = 复制失败、别登记。
-     *
-     * <p>先建目录再写：`store/` 可能整个不在（新装、被删）。建不出来就报错返回——
-     * 不登记比登记了一条"实体找不到"的条目好。
-     */
-    private static boolean copyIntoStore(String name, File source, TrackId id) {
-        File target = new File(audioDir(), id.hex() + ".ogg");
-        if (target.isFile()) {
-            return true;
-        }
-        if (!audioDir().isDirectory() && !audioDir().mkdirs()) {
-            Log.error("cannot create audio dir: " + audioDir());
-            return false;
-        }
-        try {
-            StoreFiles.copy(source, target);
-            return true;
-        } catch (IOException e) {
-            Log.error("copy to store failed name=" + name, e);
-            return false;
-        }
     }
 
     /**
@@ -3350,7 +3371,12 @@ public final class CatalogStore {
                     Log.warn("entity restore failed id=" + id.shortHex()
                         + " name=" + name, e);
                 } finally {
-                    RESTORES.remove(key);
+                    // 只移除本代次登记的在途标记：旧世界任务结束不能删掉新世界同 id 的标记（G9-S7）
+                    synchronized (CatalogStore.class) {
+                        if (epoch == restoreEpoch) {
+                            RESTORES.remove(key);
+                        }
+                    }
                 }
             }
         };

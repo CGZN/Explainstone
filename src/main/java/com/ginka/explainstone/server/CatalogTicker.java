@@ -5,6 +5,7 @@ import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketCatalogDigest;
 import com.ginka.explainstone.net.PacketServerHello;
 import com.ginka.explainstone.net.Protocol;
+import com.ginka.explainstone.util.Log;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.server.MinecraftServer;
@@ -87,66 +88,161 @@ public final class CatalogTicker {
         if (event.phase != TickEvent.Phase.END) {
             return;
         }
+        runWithEnd(new Runnable() {
+            @Override
+            public void run() {
+                tickBody();
+            }
+        }, new Runnable() {
+            @Override
+            public void run() {
+                // 收尾：关掉这一 tick 复用的分片读句柄并清掉同 tick 的解析缓存（下一 tick 重新按需打开）
+                AudioStore.endTick();
+            }
+        });
+    }
+
+    /** 每个服务端 tick 的子系统步骤：逐项隔离异常，任何一项失败都不能带走其余步骤（G9-S10）。 */
+    private static void tickBody() {
         // 分片收发的每玩家额度按 tick 归零：**放在取 server 之前**，任何提前 return 都不影响它，
         // 否则某一拍漏了归零，之后所有分片请求都会被算进"同一个 tick"，全被额度挡掉
-        ChunkBudget.tick();
+        runStep("chunkBudget", new Runnable() {
+            @Override
+            public void run() {
+                ChunkBudget.tick();
+            }
+        });
         MinecraftServer server = FMLCommonHandler.instance().getMinecraftServerInstance();
         if (server == null) {
-            AudioStore.endTick();
             return;
         }
+        final boolean dedicated = server.isDedicatedServer();
         // 哈希摊在 tick 里（决策 AG）：这里只做"收上一轮结果 + 按 hashThreads 投出新任务"，
         // 真正的读文件发生在后台线程；每 tick 的投出量由 threadLimit 决定（专用服 1 路、集成服可多路），
         // 不是固定一个文件。主线程这边只有几次 isFile()
-        CatalogStore.pumpHashQueue(!server.isDedicatedServer());
+        runStep("pumpHashQueue", new Runnable() {
+            @Override
+            public void run() {
+                CatalogStore.pumpHashQueue(!dedicated);
+            }
+        });
         // 后台补拷贝交回的结果（时长改正 / 已下架曲目的孤儿实体清理）：不碰 IO，只改内存与入队写盘
-        CatalogStore.applyRestoredEntities();
+        runStep("applyRestoredEntities", new Runnable() {
+            @Override
+            public void run() {
+                CatalogStore.applyRestoredEntities();
+            }
+        });
         // 后台时长解析交回的结果（重启后首次 REPORT_DURATION 的缓存未命中）：回填缓存并改正索引
-        CatalogStore.applyDurationSyncs();
+        runStep("applyDurationSyncs", new Runnable() {
+            @Override
+            public void run() {
+                CatalogStore.applyDurationSyncs();
+            }
+        });
         // 后台认领（store/ 或 cache/）交回的结果：主线程只做内存登记与删缓存，重 IO 已交给 explainstone-adopt
-        CatalogStore.applyAdoptions();
+        runStep("applyAdoptions", new Runnable() {
+            @Override
+            public void run() {
+                CatalogStore.applyAdoptions();
+            }
+        });
         // 后台扫描交回的结果（每 tick 查一次空队列；就绪时在类锁内做纯内存的登记排队/审计）
-        CatalogStore.applyScanned();
+        runStep("applyScanned", new Runnable() {
+            @Override
+            public void run() {
+                CatalogStore.applyScanned();
+            }
+        });
         // 后台 codec 探测交回的结果（旧索引缺 codec 字段的条目）：改正编码并记脏回写
-        CatalogStore.applyCodecProbes();
+        runStep("applyCodecProbes", new Runnable() {
+            @Override
+            public void run() {
+                CatalogStore.applyCodecProbes();
+            }
+        });
         // 后台清空交回的结果（/es clear）：主线程作废占用缓存并回话
-        DropStore.applyPurgeResults();
+        runStep("applyPurgeResults", new Runnable() {
+            @Override
+            public void run() {
+                DropStore.applyPurgeResults();
+            }
+        });
         // 上传会话的过期清理也走每 tick——它只判断"多久没片了"，不做 IO
-        UploadStore.tick();
+        runStep("uploadTick", new Runnable() {
+            @Override
+            public void run() {
+                UploadStore.tick();
+            }
+        });
         // 删除账本的下发：内部只在第 200 拍（10 秒）比一次版本，变了才推
-        DeletedSync.tick();
+        runStep("deletedSync", new Runnable() {
+            @Override
+            public void run() {
+                DeletedSync.tick();
+            }
+        });
         tickCounter++;
-        boolean dedicated = server.isDedicatedServer();
-        int housekeepingInterval = dedicated ? DEFAULT_TICKS_DEDICATED : DEFAULT_TICKS_INTEGRATED;
-        boolean housekeepingBeat = tickCounter % housekeepingInterval == 0;
+        final int housekeepingInterval = dedicated ? DEFAULT_TICKS_DEDICATED : DEFAULT_TICKS_INTEGRATED;
+        final boolean housekeepingBeat = tickCounter % housekeepingInterval == 0;
         // 扫描间隔可配（settings.json 的 scanIntervalSeconds）；看家节拍固定，不跟着变慢
-        int scanInterval = scanIntervalTicks(dedicated, ServerSettings.scanIntervalSeconds());
-        boolean scanBeat = tickCounter % scanInterval == 0;
+        final int scanInterval = scanIntervalTicks(dedicated, ServerSettings.scanIntervalSeconds());
+        final boolean scanBeat = tickCounter % scanInterval == 0;
         // 目录变了就喊，**不等重扫节拍**：哈希队列一跑空（这批文件都登记完了）就当拍广播，
         // 单曲"扫描那一拍 + 2 tick"就能通知到客户端。
         // 队列还没空时退回按看家节拍喊：一批十几首同时落进来，若每登记一首就广播，客户端会被拉着
         // 反复拉整份列表；按节拍则最多 1–2 秒见一次进度。
-        if ((housekeepingBeat || CatalogStore.hashQueueIdle()) && CatalogStore.takeDirty()) {
-            announce(server);
-        }
-        if (!housekeepingBeat && !scanBeat) {
-            // 这一拍不做扫描 / 看家，但分片下载的"同一 tick 句柄复用"仍要按 tick 收尾
-            AudioStore.endTick();
-            return;
-        }
+        runStep("announce", new Runnable() {
+            @Override
+            public void run() {
+                if ((housekeepingBeat || CatalogStore.hashQueueIdle()) && CatalogStore.takeDirty()) {
+                    announce(server);
+                }
+            }
+        });
         // 扫投放口：目录列举与每文件属性读取都在后台 explainstone-scan 线程做，这里只提交任务；
         // 结果在下一拍的 applyScanned 里应用，tick 线程不等盘
-        if (scanBeat) {
-            CatalogStore.requestRefreshAsync();
-        }
+        runStep("scanRequest", new Runnable() {
+            @Override
+            public void run() {
+                if (scanBeat) {
+                    CatalogStore.requestRefreshAsync();
+                }
+            }
+        });
         // 扫描路径这一拍里可能登记了十几首（每首都只标记了"要写盘"）：这里把攒下的脏 id
         // **编成增量行**交出去；文件长了该压缩时才拍一份全量快照。序列化 + 写 + 改名
         // 都在 explainstone-writer 上，并且再叠 1–2 秒 debounce（内容一直变也不会被饿死，见 WriteSchedule）
-        if (housekeepingBeat) {
-            CatalogStore.flushDeferred();
+        runStep("flushDeferred", new Runnable() {
+            @Override
+            public void run() {
+                if (housekeepingBeat) {
+                    CatalogStore.flushDeferred();
+                }
+            }
+        });
+    }
+
+    /**
+     * 单测入口：执行 body 后无论成败都在 finally 里执行 onEnd（与 onServerTick 同构，G9-S10）。
+     */
+    static void runWithEnd(Runnable body, Runnable onEnd) {
+        try {
+            body.run();
+        } catch (RuntimeException e) {
+            Log.warn("server tick failed", e);
+        } finally {
+            runStep("audioEndTick", onEnd);
         }
-        // 收尾：关掉这一 tick 复用的分片读句柄并清掉同 tick 的解析缓存（下一 tick 重新按需打开）
-        AudioStore.endTick();
+    }
+
+    /** 跑一个子系统步骤：RuntimeException 只记一行，不能带走同 tick 的其余步骤（G9-S10）。 */
+    static void runStep(String name, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException e) {
+            Log.warn("server tick step failed step=" + name, e);
+        }
     }
 
     /** 喊一嗓子"目录有新版本"，只发版本号；落后的客户端自己来要全量。 */

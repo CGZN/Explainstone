@@ -250,10 +250,10 @@ public class PacketCatalogDigest implements IMessage {
                 total = ANNOUNCE;
                 return;
             }
-            if (id == null || name == null || name.isEmpty()
-                || name.length() > TrackNames.MAX_LENGTH
-                || size < 0L || durationMs < 0L) {
-                // 任何一条不合法就整批作废：半个列表比没列表更难查（与 CatalogAssembler 同一条原则）
+            if (id == null || name == null || size < 0L || durationMs < 0L
+                || !name.equals(TrackNames.sanitize(name))) {
+                // 任何一条不合法就整批作废：半个列表比没列表更难查（与 CatalogAssembler 同一条原则）。
+                // 名字必须原样通过 TrackNames.sanitize：控制字符、§、超长、路径分隔符一律拒收（G9-I7）
                 malformed = "第 " + i + " 条不合法";
                 entries = Collections.emptyList();
                 total = ANNOUNCE;

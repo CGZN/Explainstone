@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.UUID;
 
@@ -243,12 +244,19 @@ public class UploadStoreQuotaInFlightTest {
             entryOf("next.ogg"));
 
         // 等后台收尾落地后主线程登记：当前这笔确实在配额内，应成功
+        // 实体落盘后后台线程还要读编码与时长，结果才入主线程队列；只看实体存在就 tick
+        // 一次可能抢在入队前（单测竞态）。在截止前反复 tick 等登记出现。
         long deadline = System.currentTimeMillis() + 3000L;
         File target = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
         while (System.currentTimeMillis() < deadline && !target.isFile()) {
             Thread.sleep(2L);
         }
-        UploadStore.tick();
+        while (System.currentTimeMillis() < deadline && entryOf("song.ogg") == null) {
+            UploadStore.tick();
+            if (entryOf("song.ogg") == null) {
+                Thread.sleep(2L);
+            }
+        }
         assertNotNull("后台上传完成后应登记本条", entryOf("song.ogg"));
         assertEquals("收尾完成后在途字节归零", 0L, finalizingBytesGlobal());
         assertEquals("成功回执为 DONE",
@@ -267,12 +275,13 @@ public class UploadStoreQuotaInFlightTest {
         // Query 到 Done 之间同一玩家用量被别的提交顶满
         registerOwned(hexId(5001), "fill.ogg", UploadStore.PER_PLAYER_BYTES - 10L);
 
+        File part = currentPart();
         UploadStore.onDone(player, new PacketUploadDone(id));
 
         assertEquals("Done 复核超限应回配额错误",
             Integer.valueOf(PacketUploadReply.QUOTA_BYTES), codes.get(codes.size() - 1));
         assertEquals(Integer.valueOf(1), tokens.get(tokens.size() - 1));
-        assertFalse("超限残片必须删掉", UploadStore.partFile(id, PLAYER_ID).isFile());
+        assertFalse("超限残片必须删掉", part.isFile());
         assertFalse("不应交给后台收尾", CatalogStore.containsId(id));
         assertEquals("没有记在途字节", 0L, finalizingBytesGlobal());
     }
@@ -352,6 +361,20 @@ public class UploadStoreQuotaInFlightTest {
         Field queueField = UploadStore.class.getDeclaredField("FINISHED");
         queueField.setAccessible(true);
         ((Queue<Object>) queueField.get(null)).add(finalized);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static File currentPart() throws Exception {
+        Field jobsField = UploadStore.class.getDeclaredField("JOBS");
+        jobsField.setAccessible(true);
+        Map<UUID, Object> jobs = (Map<UUID, Object>) jobsField.get(null);
+        Object job = jobs.get(PLAYER_ID);
+        assertNotNull("应有进行中的上传会话", job);
+        Field sessionField = job.getClass().getDeclaredField("session");
+        sessionField.setAccessible(true);
+        Object session = sessionField.get(job);
+        Method part = session.getClass().getMethod("part");
+        return (File) part.invoke(session);
     }
 
     private static void deleteTree(File dir) {

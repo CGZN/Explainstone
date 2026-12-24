@@ -51,7 +51,10 @@ public final class SnapshotClock {
      */
     public static long elapsedMs(long baseElapsedMs, long sinceSendMs, long startDelayMs) {
         long running = Math.max(0L, sinceSendMs) - Math.max(0L, startDelayMs);
-        return Math.max(0L, baseElapsedMs) + Math.max(0L, running);
+        long base = Math.max(0L, baseElapsedMs);
+        long add = Math.max(0L, running);
+        // 饱和加法：外来极值（如 Long.MAX_VALUE）不能溢出成负数（G9-I7）
+        return add > Long.MAX_VALUE - base ? Long.MAX_VALUE : base + add;
     }
 
     /**

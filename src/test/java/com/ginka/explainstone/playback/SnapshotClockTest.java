@@ -73,6 +73,16 @@ public class SnapshotClockTest {
         assertEquals(0L, SnapshotClock.elapsedMs(0L, 0L, 1000L));
     }
 
+    /** G9-I7：外来极值不能把饱和加法撑成负数。 */
+    @Test
+    public void elapsedSaturatesOnExtremeBase() {
+        assertEquals(Long.MAX_VALUE, SnapshotClock.elapsedMs(Long.MAX_VALUE, 1L, 0L));
+        assertEquals(Long.MAX_VALUE, SnapshotClock.elapsedMs(Long.MAX_VALUE - 10L, 50L, 0L));
+        assertEquals(Long.MAX_VALUE - 5L,
+            SnapshotClock.elapsedMs(Long.MAX_VALUE - 10L, 5L, 0L));
+        assertEquals(Long.MAX_VALUE, SnapshotClock.elapsedMs(0L, Long.MAX_VALUE, 0L));
+    }
+
     /** 还要等多久：收到时减去包年龄，之后按期递减，过了锚点归 0。 */
     @Test
     public void untilStartCountsDown() {

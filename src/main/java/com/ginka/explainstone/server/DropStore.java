@@ -2,8 +2,8 @@ package com.ginka.explainstone.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -329,7 +329,12 @@ public final class DropStore {
      * 都不变**。真的变了（又拒收了一份）时，{@link #rejectInvalid} 那边会当场收口。
      */
     public static void maybeEnforceRejectLimit() {
-        if (++rejectAuditCount % REJECT_AUDIT_EVERY_SCANS != 0) {
+        int count;
+        // 计数只占极短类锁，真正的目录枚举与删文件在锁外（G9-S12）
+        synchronized (DropStore.class) {
+            count = ++rejectAuditCount;
+        }
+        if (count % REJECT_AUDIT_EVERY_SCANS != 0) {
             return;
         }
         enforceRejectLimit();
@@ -380,7 +385,7 @@ public final class DropStore {
      *
      * @return 删掉的文件数与释放的字节
      */
-    public static synchronized Eviction enforceRejectLimit() {
+    public static Eviction enforceRejectLimit() {
         long limit = ServerSettings.rejectBytes();
         File[] files = rejectDir().listFiles();
         if (files == null) {
@@ -488,25 +493,15 @@ public final class DropStore {
                 continue;
             }
             // 字段名 ASCII、内容可读：这一行是管理员唯一能对上"我刚拷的那首去哪了"的线索
-            File target = rejectTarget(name);
-            File parent = target.getParentFile();
-            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-                Log.warn("drop reject dir create failed: " + parent);
+            File target = moveIntoReject(file, name, now, reason);
+            if (target == null) {
+                // 挪不走（被占用 / 目录建不出来）就留在原地：下次扫描再试，挪移函数里已经记了日志
                 continue;
             }
-            try {
-                Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                // 把 mtime 盖成"被拒收的时刻"：拒收区的淘汰按它从旧到新（见 planReject）。
-                // 原件自带的 mtime 是"这首歌多老"，对"哪份失败品该先删"没有意义
-                target.setLastModified(now);
-                moved++;
-                Log.warn("drop reject name=" + name + " bytes=" + size + " reason=" + reason
-                    + (reason.equals("oversize") ? " limit=" + singleFileLimit : "")
-                    + " moved-to=" + target.getAbsolutePath());
-            } catch (IOException e) {
-                // 挪不走（被占用）就留在原地：下次扫描再试，但一定要说出来
-                Log.error("drop reject move failed name=" + name + " reason=" + reason, e);
-            }
+            moved++;
+            Log.warn("drop reject name=" + name + " bytes=" + size + " reason=" + reason
+                + (reason.equals("oversize") ? " limit=" + singleFileLimit : "")
+                + " moved-to=" + target.getAbsolutePath());
         }
         // 挪完当场收口：不这么做的话，一堆 40MiB 的失败品要等到 5 分钟后的节拍才被压回去
         if (moved > 0) {
@@ -535,7 +530,7 @@ public final class DropStore {
      * <p>调用方负责持有 {@code CatalogStore} 的类锁（登记时间 `addedAtOfName` 与索引是同一份状态）；
      * 删除本身仍在这里做，且只在真的超限时发生。
      */
-    public static synchronized Eviction enforceLimit(List<CatalogScan.FileInfo> files, long limit) {
+    public static Eviction enforceLimit(List<CatalogScan.FileInfo> files, long limit) {
         if (files == null) {
             return Eviction.NONE;
         }
@@ -560,14 +555,7 @@ public final class DropStore {
         if (doomed.isEmpty()) {
             if (DropCapacity.overLimit(items, limit)) {
                 // 状态不变时按 60 秒限频，别按扫描间隔刷 latest.log（与 warnStrayFiles 同思路）
-                String key = items.size() + ":" + limit;
-                if (!key.equals(lastNoEvictableKey)
-                    || now - lastNoEvictableAtMs >= NO_EVICTABLE_WARN_MS) {
-                    lastNoEvictableKey = key;
-                    lastNoEvictableAtMs = now;
-                    Log.warn("drop over limit but nothing evictable files=" + items.size()
-                        + " limit=" + limit);
-                }
+                warnNoEvictable(items.size(), limit, now);
             }
             return Eviction.NONE;
         }
@@ -598,6 +586,23 @@ public final class DropStore {
             invalidateUsageCache();
         }
         return new Eviction(removed, freed);
+    }
+
+    /**
+     * "投放口超限但一个都淘汰不了"那行 WARN 的去重与输出（G9-S12）。
+     *
+     * <p>{@link #enforceLimit(List, long)} 已不持 DropStore 类锁（删文件的 IO 移到锁外），
+     * 去重状态单独用极短类锁保护，免得两个线程同时改 {@code lastNoEvictableKey}。
+     */
+    private static synchronized void warnNoEvictable(int files, long limit, long now) {
+        String key = files + ":" + limit;
+        if (key.equals(lastNoEvictableKey)
+            && now - lastNoEvictableAtMs < NO_EVICTABLE_WARN_MS) {
+            return;
+        }
+        lastNoEvictableKey = key;
+        lastNoEvictableAtMs = now;
+        Log.warn("drop over limit but nothing evictable files=" + files + " limit=" + limit);
     }
 
     /**
@@ -914,6 +919,17 @@ public final class DropStore {
      * <p>不加后缀会覆盖上一次被拒的那份——管理员回头找时只剩一份，反而更难对上。
      */
     private static File rejectTarget(String name) {
+        return rejectTarget(name, System.currentTimeMillis());
+    }
+
+    /**
+     * 同 {@link #rejectTarget(String)}，但"被拒收的时刻"由调用方给。
+     *
+     * <p>判重不只看裸名，也看同毫秒加戳的名字：同一个毫秒里连续拒收两份同名失败品，
+     * 旧实现两次算出同一个 {@code base-时刻.ext}，后挪的那份会把前一份覆盖掉（G9-I6）。
+     * 冲突时依次追加 {@code -1}、{@code -2}……直到找到空位。
+     */
+    static File rejectTarget(String name, long nowMs) {
         File dir = rejectDir();
         File target = new File(dir, name);
         if (!target.exists()) {
@@ -922,7 +938,59 @@ public final class DropStore {
         int dot = name.lastIndexOf('.');
         String base = dot > 0 ? name.substring(0, dot) : name;
         String ext = dot > 0 ? name.substring(dot) : "";
-        return new File(dir, base + "-" + System.currentTimeMillis() + ext);
+        String stamped = base + "-" + nowMs;
+        File candidate = new File(dir, stamped + ext);
+        if (!candidate.exists()) {
+            return candidate;
+        }
+        for (int i = 1; ; i++) {
+            candidate = new File(dir, stamped + "-" + i + ext);
+            if (!candidate.exists()) {
+                return candidate;
+            }
+        }
+    }
+
+    /**
+     * 把文件挪进 {@code rejected/}，重名不覆盖（G9-I6）。
+     *
+     * <p>旧做法是 {@code REPLACE_EXISTING} 直接覆盖同名文件：同一毫秒里连续拒收两份同名失败品，
+     * 或者拒收期间有另一个线程也挪同名文件，前一份就无声无息消失了。现在按
+     * {@link #rejectTarget(String, long)} 挑不冲突的名字，移动本身不带覆盖选项；若两个线程同时
+     * 挑中同一个名字，后到的会捕到 {@link FileAlreadyExistsException}，循环里换下一个序号重试。
+     *
+     * @param source        要挪走的文件
+     * @param name          原文件名（日志与目标名用）
+     * @param rejectedAtMs  盖到目标上的"被拒收时刻"
+     * @param reason        日志里的稳定词（ASCII）
+     * @return 挪好之后的落脚处；失败（目录建不出来 / 文件被占用）返回 {@code null}，源文件留在原地
+     */
+    private static File moveIntoReject(File source, String name, long rejectedAtMs, String reason) {
+        File parent = rejectDir();
+        if (!parent.isDirectory() && !parent.mkdirs()) {
+            Log.warn("drop reject dir create failed: " + parent);
+            return null;
+        }
+        try {
+            while (true) {
+                File target = rejectTarget(name, rejectedAtMs);
+                try {
+                    // 不带 REPLACE_EXISTING：目标已存在时抛 FileAlreadyExistsException，换名重试
+                    Files.move(source.toPath(), target.toPath());
+                    // 把 mtime 盖成"被拒收的时刻"：拒收区的淘汰按它从旧到新（见 planReject）。
+                    // 原件自带的 mtime 是"这首歌多老"，对"哪份失败品该先删"没有意义
+                    target.setLastModified(rejectedAtMs);
+                    return target;
+                } catch (FileAlreadyExistsException e) {
+                    // 同毫秒撞名（另一个线程刚抢走这个名字）：循环里换下一个后缀重试
+                    continue;
+                }
+            }
+        } catch (IOException e) {
+            // 挪不走（被占用 / 权限）就留在原地：下次扫描再试，但一定要说出来
+            Log.error("drop reject move failed name=" + name + " reason=" + reason, e);
+            return null;
+        }
     }
 
     /** {@code config/explainstone/}；`music/`、`store/`、`rejected/` 都挂在它下面。 */
@@ -950,24 +1018,15 @@ public final class DropStore {
         }
         String name = source.getName();
         long bytes = source.length();
-        File target = rejectTarget(name);
-        File parent = target.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            Log.warn("store reject dir create failed: " + parent);
-            return false;
-        }
-        try {
-            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            // 与原件的 mtime 无关：拒收区的淘汰问的是"哪份失败品最老"，不是"这首歌多老"
-            target.setLastModified(System.currentTimeMillis());
-            invalidateUsageCache();
-            Log.warn("store reject name=" + name + " bytes=" + bytes + " reason=" + reason
-                + " moved-to=" + target.getAbsolutePath());
-            return true;
-        } catch (IOException e) {
+        // 与原件的 mtime 无关：拒收区的淘汰问的是"哪份失败品最老"，不是"这首歌多老"
+        File target = moveIntoReject(source, name, System.currentTimeMillis(), reason);
+        if (target == null) {
             // 挪不走（被占用 / 权限）就留在原地：不能"假装搬走了"，否则下一次清扫又从头判一遍
-            Log.error("store reject move failed name=" + name + " reason=" + reason, e);
             return false;
         }
+        invalidateUsageCache();
+        Log.warn("store reject name=" + name + " bytes=" + bytes + " reason=" + reason
+            + " moved-to=" + target.getAbsolutePath());
+        return true;
     }
 }

@@ -7,7 +7,11 @@ import static org.junit.Assert.assertTrue;
 import java.io.File;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -188,6 +192,109 @@ public class DropStoreFactsTest {
         assertEquals("purge 后 usage 缓存必须被作废", 0, after.files);
         assertEquals(0L, after.bytes);
         assertEquals("purge 后 rejectUsage 缓存必须被作废", 0, DropStore.rejectUsage().files);
+    }
+
+    /**
+     * G9-I6：同一毫秒里连续拒收同名失败品，落脚名不能撞；冲突时依次追加序号。
+     */
+    @Test
+    public void rejectTargetSuffixesSameMillisecondCollisions() throws Exception {
+        clean();
+        File dir = rejectDir();
+        assertTrue(dir.isDirectory() || dir.mkdirs());
+        assertTrue(new File(dir, "dup.mp3").createNewFile());
+        long now = 1700000000000L;
+
+        File first = DropStore.rejectTarget("dup.mp3", now);
+        assertEquals("dup-1700000000000.mp3", first.getName());
+        assertTrue(first.createNewFile());
+
+        File second = DropStore.rejectTarget("dup.mp3", now);
+        assertEquals("dup-1700000000000-1.mp3", second.getName());
+        assertTrue(second.createNewFile());
+
+        File third = DropStore.rejectTarget("dup.mp3", now);
+        assertEquals("dup-1700000000000-2.mp3", third.getName());
+    }
+
+    /**
+     * G9-I6：同名文件连续挪进拒收区，两份都要留下，不能被后一次覆盖。
+     */
+    @Test
+    public void moveToRejectKeepsBothSameNamedRejects() throws Exception {
+        clean();
+        File store = new File(configDir(), "store");
+        assertTrue(store.isDirectory() || store.mkdirs());
+
+        File first = writeFile(new File(store, "same.ogg"), 3);
+        assertTrue(DropStore.moveToReject(first, "test"));
+        File second = writeFile(new File(store, "same.ogg"), 4);
+        assertTrue(DropStore.moveToReject(second, "test"));
+
+        File[] rejected = rejectDir().listFiles();
+        assertEquals("两次同名拒收都应保留", 2, rejected.length);
+        Set<String> sizes = new HashSet<String>();
+        for (File file : rejected) {
+            sizes.add(String.valueOf(file.length()));
+        }
+        assertTrue("第一份内容（3 字节）不能被覆盖", sizes.contains("3"));
+        assertTrue("第二份内容（4 字节）应在", sizes.contains("4"));
+    }
+
+    /**
+     * G9-S12：同步扫描（持 CatalogStore 锁）与超限淘汰（读 addedAt 要 CatalogStore 锁）
+     * 并发运行时不能互相等死。两个线程各跑若干轮，超时 join 即判失败。
+     */
+    @Test
+    public void concurrentRefreshAndEnforceLimitDoNotDeadlock() throws Exception {
+        clean();
+        File music = musicDir();
+        for (int i = 0; i < 4; i++) {
+            File file = writeFile(new File(music, "c" + i + ".ogg"), 64);
+            assertTrue(file.setLastModified(System.currentTimeMillis() - OLD_MS));
+        }
+        assertTrue(CatalogStore.isTrusted());
+
+        final CountDownLatch start = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        Thread scanner = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    start.await();
+                    for (int i = 0; i < 300; i++) {
+                        CatalogStore.refreshIfChanged();
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }
+        });
+        Thread enforcer = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    start.await();
+                    for (int i = 0; i < 300; i++) {
+                        DropStore.enforceLimit();
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }
+        });
+        scanner.setDaemon(true);
+        enforcer.setDaemon(true);
+        scanner.start();
+        enforcer.start();
+        start.countDown();
+        scanner.join(10000L);
+        enforcer.join(10000L);
+        assertFalse("扫描线程未结束（疑似死锁）", scanner.isAlive());
+        assertFalse("淘汰线程未结束（疑似死锁）", enforcer.isAlive());
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
     }
 
     private static void clean() {

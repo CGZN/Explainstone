@@ -104,12 +104,20 @@ public class PacketDeletedList implements IMessage {
         }
         version = buffer.readInt();
         int count = buffer.readInt();
-        if (count <= 0) {
+        if (count < 0) {
+            // 负条数不是合法空账本：与坏条目同口径，整份判畸形并保留客户端手上那份（G9-I5）
+            malformed = "条数 " + count;
+            version = -1;
+            ids = Collections.emptyList();
+            return;
+        }
+        if (count == 0) {
             ids = Collections.emptyList();
             return;
         }
         if (count > DeletedView.MAX_IDS) {
             // 超出上限的包不可能是我们发的：整份丢掉，客户端保留手上那份（比"收半份"安全）
+            malformed = "条数 " + count;
             ids = Collections.emptyList();
             version = -1;
             return;

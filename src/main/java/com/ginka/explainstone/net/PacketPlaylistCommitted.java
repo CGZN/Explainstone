@@ -6,6 +6,8 @@ import java.util.Collections;
 import java.util.List;
 
 
+import com.ginka.explainstone.logic.TrackNames;
+
 import io.netty.buffer.ByteBuf;
 import net.minecraft.util.math.BlockPos;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
@@ -98,7 +100,14 @@ public class PacketPlaylistCommitted implements IMessage {
             }
             byte[] bytes = new byte[length];
             buffer.readBytes(bytes);
-            names.add(new String(bytes, StandardCharsets.UTF_8));
+            String name = new String(bytes, StandardCharsets.UTF_8);
+            if (!name.equals(TrackNames.sanitize(name))) {
+                // 控制字符 / § / 超长 / 非 .ogg 的曲名不能进界面与聊天（G9-I7）
+                malformed = "第 " + i + " 条名字不合法";
+                tracks = Collections.emptyList();
+                return;
+            }
+            names.add(name);
         }
         tracks = names;
     }

@@ -186,6 +186,12 @@ public class PacketSpeakerList implements IMessage {
                 names = Collections.emptyList();
                 return;
             }
+            if (!name.equals(TrackNames.sanitize(name))) {
+                // 控制字符 / § / 路径分隔符等非法曲名不进缓存（G9-I7）
+                malformed = "第 " + i + " 条名字不合法";
+                names = Collections.emptyList();
+                return;
+            }
             read.add(name);
         }
         names = read;
