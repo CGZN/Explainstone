@@ -53,6 +53,15 @@ public final class Sidebar {
      * 列宽刚好除尽，三格等宽、不再需要"最后一格吃掉余数"。
      */
     public static final int ROW3_W = (WIDTH - 2 * ROW3_GAP) / 3;
+    /** 两连（翻页）按钮之间的缝：列宽 98 为偶数，2px 缝让两格都取 48、外沿仍与整列齐平。 */
+    public static final int ROW2_GAP = 2;
+    /**
+     * 两连里每格的宽：{@code (98 - 2) / 2 = 48}，两格等宽，外沿与整列按钮齐平。
+     *
+     * <p>为什么缝是 2px 而不是 {@link #ROW3_GAP} 的 1px：98 减 1 是奇数，两格无法等宽；
+     * 取 2px 缝两格各 48 才真正等大小。
+     */
+    public static final int ROW2_W = (WIDTH - ROW2_GAP) / 2;
     /** 分隔线离上一格底边的距离。 */
     private static final int DIV_INSET = 4;
 
@@ -106,7 +115,7 @@ public final class Sidebar {
         return top;
     }
 
-    /** 一列的左边缘（与 {@link Layout#PAD} 同值，留给"左边缘对齐"的判定用）。 */
+    /** 一列的左边缘（取值来自 {@link Layout#sideLeft()} = {@code PAD + TITLE_W}，留给"左边缘对齐"的判定用）。 */
     public int left() {
         return left;
     }
@@ -140,14 +149,44 @@ public final class Sidebar {
     }
 
     /**
+     * 两连按钮（翻页用）：**铺满整列**、两格等宽，钉在调用方给的 {@code y} 上。
+     *
+     * <p>与 {@link #row3} 的区别：它不在纵向流里（不推进 {@code cursor}），
+     * 因为翻页按钮要贴在左栏底部音量输入框上方，而不是跟着按钮列往下排。
+     * 两格外沿分别对齐整列左 / 右边缘（即「全局刷新」按钮的左 / 右边缘）。
+     */
+    public Sidebar row2At(int y, int id1, String label1, int id2, String label2) {
+        int x1 = left;
+        int x2 = left + ROW2_W + ROW2_GAP;
+        int w2 = left + WIDTH - x2;
+        slots.add(new Slot(Kind.BUTTON, id1, label1, x1, y, ROW2_W, BTN_H));
+        slots.add(new Slot(Kind.BUTTON, id2, label2, x2, y, w2, BTN_H));
+        return this;
+    }
+
+    /**
      * 一条分组线：**和按钮看得见的边缘一样长**（两端各让掉 {@link #DIV_INSET_X}）。
      *
      * <p>1px 高、极淡的白（见 {@link #DIV_COLOR}）：它只用来分组，不该比按钮更抢眼。
      */
     public Sidebar divider() {
-        slots.add(new Slot(Kind.DIVIDER, -1, null,
-            left + DIV_INSET_X, cursor + DIV_INSET, WIDTH - 2 * DIV_INSET_X, 1));
+        dividerAt(cursor);
         cursor += DIV_H;
+        return this;
+    }
+
+    /**
+     * 一条钉在指定高度上的分组线：样式与占位与 {@link #divider()} 完全一致（块高 {@link #DIV_H}：
+     * 线上 4px、线 1px、线下 4px 空白），但不推进 {@code cursor}。
+     *
+     * <p>给分页时「翻页按钮与音量输入框之间」那条线用：它钉在底部输入块上方，
+     * 不在纵向流里，线画在块顶 + 4px 处。
+     *
+     * @param blockTop 分隔线占位块（{@link #DIV_H} 高）的顶边
+     */
+    public Sidebar dividerAt(int blockTop) {
+        slots.add(new Slot(Kind.DIVIDER, -1, null,
+            left + DIV_INSET_X, blockTop + DIV_INSET, WIDTH - 2 * DIV_INSET_X, 1));
         return this;
     }
 

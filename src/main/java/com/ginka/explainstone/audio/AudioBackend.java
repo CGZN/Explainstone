@@ -30,7 +30,7 @@ public interface AudioBackend {
     /**
      * 打开一路用于播放的流，并从 {@code startMs} 起播。
      *
-     * <p>{@code startMs} 就是 seek：晚到、重连、Esc 恢复、对账回退都靠它，
+     * <p>{@code startMs} 就是 seek：晚到、重连、对账回退都靠它，
      * 所以它必须在**打开时**生效（而不是先从头播再跳）。
      *
      * @throws AudioException 声卡起不来（{@code UNAVAILABLE}）、文件认不出来或不被支持

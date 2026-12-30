@@ -2,19 +2,31 @@ package com.ginka.explainstone.audio.openal;
 
 import com.ginka.explainstone.media.Codec;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.security.MessageDigest;
 
 import org.junit.Assume;
 import org.junit.Test;
 
+import com.ginka.explainstone.audio.PcmPlaybackScale;
+import com.ginka.explainstone.audio.PcmSoftClip;
 import com.ginka.explainstone.audio.PcmSource;
+import com.ginka.explainstone.audio.TruePeakSource;
 import com.ginka.explainstone.audio.PeakScanner;
 import com.ginka.explainstone.audio.TrackAnalysis;
 import com.ginka.explainstone.testutil.TestAudioSamples;
+import com.ginka.explainstone.audio.jcraft.jogg.Packet;
+import com.ginka.explainstone.audio.jcraft.jogg.Page;
+import com.ginka.explainstone.audio.jcraft.jogg.StreamState;
+import com.ginka.explainstone.audio.jcraft.jogg.SyncState;
+
+import org.concentus.OpusDecoder;
 
 /**
  * 用**真实 Opus 文件**验证解码链。默认样本是仓库内置的 6.5 秒 Opus 夹具
@@ -71,6 +83,37 @@ public class OpusDecodeTest {
     }
 
     @Test
+    public void outputMatchesIndependentDecodeFloatAndSoftClip() throws Exception {
+        File file = sample();
+        PcmSource source = OggFile.open(file).newStream();
+        try {
+            assertTrue("应当是 Opus 解码流", source instanceof OpusPcmSource);
+            OpusPcmSource opus = (OpusPcmSource) source;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[16 * 1024];
+            while (true) {
+                int read = source.read(buffer);
+                if (read < 0) {
+                    break;
+                }
+                md.update(buffer, 0, read);
+            }
+            byte[] actual = md.digest();
+            assertTrue("OpusPcmSource 应实现 TruePeakSource", opus instanceof TruePeakSource);
+            assertTrue("OpusPcmSource 应实现 PcmPlaybackScale", opus instanceof PcmPlaybackScale);
+            assertEquals("Opus 固定余量为 4", 4.0F, ((PcmPlaybackScale) opus).playbackScale(), 0.0F);
+            float actualTruePeak = ((TruePeakSource) opus).truePeak();
+            ExpectedOutput expected = expectedOutput(file, opus.channels(), opus.preSkip(),
+                opus.totalSamples());
+            assertArrayEquals("输出应等于独立 decodeFloat + 固定余量 + PcmSoftClip 的结果", expected.digest, actual);
+            assertEquals("truePeak 应等于独立解码的量化前浮点峰值", expected.truePeak,
+                actualTruePeak, 1.0e-6f);
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
     public void durationMatchesExternalReference() throws Exception {
         File file = sample();
         String expected = System.getenv(ENV_MS);
@@ -110,7 +153,8 @@ public class OpusDecodeTest {
 
         TrackAnalysis analysis = PeakScanner.scan(OggFile.open(file).newStream());
         assertEquals("两条路径应给出同样时长", streamedMs, analysis.durationMs, 120L);
-        assertTrue("峰值应在 (0,1] 之间", analysis.peak > 0f && analysis.peak <= 1.0f);
+        assertTrue("真实峰值应为有限正数（允许 >1）",
+            analysis.peak > 0f && Float.isFinite(analysis.peak));
     }
 
     @Test
@@ -131,6 +175,137 @@ public class OpusDecodeTest {
         } finally {
             producer.close();
         }
+    }
+
+    /**
+     * 独立对拍用的期望摘要：只用 jogg + Concentus decodeFloat + 固定余量（{@link OpusPcmSource#PLAYBACK_SCALE}）+ {@link PcmSoftClip}，
+     * 按 pre-skip 与末页 granule 裁剪后算出 16 位小端输出的 SHA-256。
+     */
+    private static final class ExpectedOutput {
+        final byte[] digest;
+        final float truePeak;
+
+        ExpectedOutput(byte[] digest, float truePeak) {
+            this.digest = digest;
+            this.truePeak = truePeak;
+        }
+    }
+
+    private static ExpectedOutput expectedOutput(File file, int channels, int preSkip, long totalSamples)
+            throws Exception {
+        byte[] data = Files.readAllBytes(file.toPath());
+        SyncState sync = new SyncState();
+        StreamState stream = new StreamState();
+        Page page = new Page();
+        Packet packet = new Packet();
+        sync.init();
+        int offset = 0;
+        boolean streamInited = false;
+        boolean done = false;
+        int headerPackets = 0;
+        int preSkipRemaining = preSkip;
+        long emittedFrames = 0L;
+        float[] frame = null;
+        OpusDecoder decoder = null;
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] out = new byte[8192];
+        int outLength = 0;
+        float truePeak = 0f;
+        while (!done) {
+            if (sync.pageout(page) == 1) {
+                if (!streamInited) {
+                    stream.init(page.serialno());
+                    streamInited = true;
+                }
+                stream.pagein(page);
+                while (!done) {
+                    int result = stream.packetout(packet);
+                    if (result == 0) {
+                        break;
+                    }
+                    if (result < 0) {
+                        continue;
+                    }
+                    if (headerPackets == 0) {
+                        OpusHead head = OpusHead.parse(packet.packet_base, packet.packet, packet.bytes);
+                        decoder = new OpusDecoder(OpusPcmSource.SAMPLE_RATE, head.channels());
+                        frame = new float[OpusPcmSource.MAX_FRAME_SAMPLES * channels];
+                        headerPackets = 1;
+                        continue;
+                    }
+                    if (headerPackets == 1) {
+                        headerPackets = 2;
+                        continue;
+                    }
+                    if (packet.bytes <= 0) {
+                        continue;
+                    }
+                    int samples = decoder.decodeFloat(packet.packet_base, packet.packet, packet.bytes,
+                        frame, 0, OpusPcmSource.MAX_FRAME_SAMPLES, false);
+                    if (samples <= 0) {
+                        continue;
+                    }
+                    int startFrame = 0;
+                    if (preSkipRemaining > 0) {
+                        int drop = Math.min(preSkipRemaining, samples);
+                        preSkipRemaining -= drop;
+                        startFrame = drop;
+                    }
+                    int frames = samples - startFrame;
+                    if (frames <= 0) {
+                        continue;
+                    }
+                    if (totalSamples >= 0L) {
+                        long left = totalSamples - emittedFrames;
+                        if (left <= 0L) {
+                            done = true;
+                            break;
+                        }
+                        if (frames > left) {
+                            frames = (int) left;
+                        }
+                    }
+                    int sourceIndex = startFrame * channels;
+                    for (int i = 0; i < frames * channels; i++) {
+                        float raw = frame[sourceIndex + i];
+                        float magnitude = Math.abs(raw);
+                        if (magnitude > truePeak) {
+                            truePeak = magnitude;
+                        }
+                        if (outLength == out.length) {
+                            md.update(out, 0, outLength);
+                            outLength = 0;
+                        }
+                        int pcm = PcmSoftClip.encode16(raw / OpusPcmSource.PLAYBACK_SCALE);
+                        out[outLength++] = (byte) (pcm & 0xFF);
+                        out[outLength++] = (byte) ((pcm >> 8) & 0xFF);
+                    }
+                    emittedFrames += frames;
+                    if (totalSamples >= 0L && emittedFrames >= totalSamples) {
+                        done = true;
+                    }
+                }
+                if (done) {
+                    break;
+                }
+                if (page.eos() != 0) {
+                    break;
+                }
+                continue;
+            }
+            if (offset >= data.length) {
+                break;
+            }
+            int index = sync.buffer(4096);
+            int length = Math.min(4096, data.length - offset);
+            System.arraycopy(data, offset, sync.data, index, length);
+            offset += length;
+            sync.wrote(length);
+        }
+        if (outLength > 0) {
+            md.update(out, 0, outLength);
+        }
+        return new ExpectedOutput(md.digest(), truePeak);
     }
 
     private static long drain(PcmSource source) {

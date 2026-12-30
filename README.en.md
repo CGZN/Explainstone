@@ -6,7 +6,7 @@ Note: this mod was developed with the help of AI. This README has been reviewed 
 
 Drop Ogg music onto your server and let everyone listen together through a placeable **speaker block**.
 
-> The 6.2 series is a long-term supported (LTS) bug-fix release.
+> Current release: 6.7.4. Since 6.4 the fetching experience for missing tracks was reworked; 6.5 upgraded and hardened the audio decoding stack (Concentus 1.2 / JOrbis 0.0.17); 6.6 improved the GUI; 6.7 focuses on bug fixes and technical debt cleanup.
 > Some known limitations remain — see "Known Limitations" at the end. Back up your world before upgrading or installing.
 
 ---
@@ -28,6 +28,8 @@ This mod is a from-scratch reimplementation that follows the gameplay of the **n
 - **Support for a modern codec**: Opus-encoded audio can be played back; it takes little space and sounds good.
 - **Solid multiplayer support**: a client can upload songs from its local `music/` to the server, and also automatically downloads songs queued by other players. The playlist, the current track and the playback position are all decided by the server; everyone standing nearby hears the same position. There are a few compatibility restrictions — please read the documentation carefully.
 - **Optional library cap**: the server owner can set a limit for the whole library in `settings.json` (`0` = unlimited); `/es server usage` shows how much is used and how much is left.
+- **Automatic fetching of missing tracks**: tracks in the playlist that this device lacks are downloaded automatically in priority order, and tracks already played are not downloaded again; `/es fetch <number or track name>` fetches one manually without interrupting an ongoing download.
+- **Clearer GUI and upload statuses**: when the window is short, the left column of the main GUI pages automatically; the upload page shows a status per row (uploaded / uploading / retrying / waiting / blocked / rename needed / ready / rejected), and flags same-content-different-name or same-name-different-content conflicts as "rename needed" with an explanation.
 
 ## Requirements
 
@@ -61,7 +63,7 @@ To build it yourself, see "Building from source" at the end.
    (it **replaces** the block's current list with your selection and starts playing from the beginning of the first track). You can also do it in two steps: "Submit" and then "Play".
    If your selection is exactly the current list, "Submit and play" will not rewrite the list and simply plays it.
 4. You can operate it by right-clicking within 8 blocks; the GUI also lets you adjust **volume** (0–100) and **audible range** (8–48 blocks).
-   The button in the top-right corner switches between "sequential" and "single-track repeat".
+   The "Play mode" button in the left column switches between "sequential" and "single-track repeat".
 
 Tip: songs newly dropped into `music/` are registered automatically within a second or two (the server log shows `catalog add …`).
 
@@ -79,10 +81,11 @@ All commands have the short alias `/es`. Most subcommands need a target block se
 | `/es play` / `/es pause` / `/es stop` | Play / pause (keeping progress) / stop |
 | `/es vol <0-100>` / `/es range <8-48>` | Volume / audible range |
 | `/es mode seq\|repeat` | Sequential / single-track repeat (note 1: this is exactly what the top-right button toggles; note 2: shuffle is not supported — only these two modes) |
-| `/es status` | Current state, position, duration, volume, range, mode |
+| `/es status` | Current state, position, duration, volume, range, mode, and whether this device can output sound (and why not) |
 | `/es query` | Request a one-off state snapshot of that block from the server (for troubleshooting) |
 | `/es near` | List nearby explainstones (coordinates, current track, volume, whether this device can output sound) |
 | `/es upload <filename>` | Upload **one** song from the local `music/` to the server (`.ogg` may be omitted; one song at a time) |
+| `/es fetch <number or track name>` | Manually fetch one track this device does not have yet (does not interrupt the current download; reports if it is already cached) |
 | `/es reload` | Rescan the server's `music/` directory and also check `store/` for broken files |
 | `/es adoptcache` | Move tracks that exist in the local `cache/` but not in the library into `store/` (singleplayer only, including the host of a "Open to LAN" world — see "Data and configuration" below) |
 
@@ -109,6 +112,7 @@ Everything lives under `config/explainstone/`:
 | `index.ndjson` | Server | Track index (name, size, duration, source, codec), one track per line |
 | `deleted.ndjson` | Server | Removal log: which contents were deleted, used to tell players "the admin unlisted this" |
 | `history.ndjson` | Server | Content history: which names a piece of content has had, and who uploaded it |
+| `local-index.ndjson` | Client | Local audio index: records the content hash of each file in `music/`, plus per-server upload relations (unsent / pending / rename needed / deleted) and last results; automatic upload and the "uploaded / rename needed" state on the upload page are based on it |
 | `settings.json` | Server | Limits and settings: per-player bytes / tracks, drop-folder total, library total, hashing threads, interval for rescanning `music/` (`scanIntervalSeconds`, 0 = automatic) |
 | `cache/` | Client | The multiplayer library: cache of audio downloaded from servers (`<sha1>.ogg`); `/es adoptcache` moves the ones the local library lacks into `store/` |
 
@@ -184,7 +188,8 @@ src/main/java/com/ginka/explainstone/
 - The "Explainstone" artwork in this mod is modified from [Explanation-Stone](https://github.com/Mcking-Gong/Explanation-Stone), whose author is [Mcking-Gong](https://github.com/Mcking-Gong).
 - Copyright of the Explainstone texture assets belongs to Mojang.
 - The build is based on Minecraft Forge and MCP, under their respective licenses.
-- Opus decoding uses **Concentus** (1.0.2), whose classes are bundled into the main jar. Explainstone modifies it locally (security patch P1; see [`libs/CONCENTUS-PATCHES.md`](libs/CONCENTUS-PATCHES.md), and the modification notice is also shipped as `META-INF/explainstone/concentus-patch.txt` inside the jar); the full license text is in `LICENSE-concentus.txt` at the jar root.
+- Opus decoding uses **Concentus 1.2** (unmodified upstream release jar, based on libopus 1.3.1, BSD-3-Clause), whose classes are bundled into the main jar; see [`libs/CONCENTUS-PATCHES.md`](libs/CONCENTUS-PATCHES.md). The full license text is in `LICENSE-concentus.txt` at the jar root.
+- Vorbis decoding uses **JOrbis 0.0.17** (LGPL-2.1). To avoid hitting the older jar bundled with Minecraft (which uses the same package names), this mod bundles a copy whose packages were only relocated (logic unchanged); see [`libs/JORBIS-RELOCATED.md`](libs/JORBIS-RELOCATED.md). The full license text is in `LICENSE-jorbis.txt` at the jar root.
 - If you have any objection to this repository, please contact the author.
 
 ## Feedback

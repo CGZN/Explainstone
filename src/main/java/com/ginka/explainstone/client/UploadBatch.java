@@ -13,7 +13,7 @@ import com.ginka.explainstone.logic.LocalTrackStatus;
  * 都只能算"不知道"，放行等于把刚传完的歌再传一遍）、**点完要数得清几首真的进了队**。
  * 这两条都是业务口径，界面只该拿结论去写状态行。§4.12 的分工也不许界面碰上传队列。
  *
- * <p>为什么按行来而不是自己扫目录：行是 {@link LocalTrackStatus} 按"七态"判好的，
+ * <p>为什么按行来而不是自己扫目录：行是 {@link LocalTrackStatus} 按"八态"判好的，
  * 界面上看到的和传出去必须是同一份——自己再扫一遍，就会出现"这一行写着不可上传，却照样发了包"。
  */
 public final class UploadBatch {
@@ -27,11 +27,14 @@ public final class UploadBatch {
         public final int ready;
         public final int queued;
         public final int refused;
+        /** 本次未参与上传、需要改名的冲突行数量（{@link LocalTrackStatus.State#NEED_RENAME}）。 */
+        public final int needRename;
 
-        Result(int ready, int queued) {
+        Result(int ready, int queued, int needRename) {
             this.ready = ready;
             this.queued = Math.max(0, Math.min(ready, queued));
             this.refused = ready - this.queued;
+            this.needRename = Math.max(0, needRename);
         }
     }
 
@@ -46,15 +49,23 @@ public final class UploadBatch {
      */
     public static Result uploadAll(File dir, List<LocalTrackStatus.Row> rows) {
         if (dir == null || rows == null || rows.isEmpty()) {
-            return new Result(0, 0);
+            return new Result(0, 0, 0);
         }
         // 与服务端目录未知时同样的闸：不知道服务端有没有这一首，放行就可能重复上传
         if (!ClientCatalog.isKnown()) {
-            return new Result(0, 0);
+            return new Result(0, 0, 0);
         }
         int ready = 0;
+        int needRename = 0;
         for (LocalTrackStatus.Row row : rows) {
-            if (row == null || !row.actionable()) {
+            if (row == null) {
+                continue;
+            }
+            if (row.state == LocalTrackStatus.State.NEED_RENAME) {
+                needRename++;
+                continue;
+            }
+            if (!row.actionable()) {
                 continue;
             }
             ready++;
@@ -69,6 +80,6 @@ public final class UploadBatch {
                 queued++;
             }
         }
-        return new Result(ready, queued);
+        return new Result(ready, queued, needRename);
     }
 }

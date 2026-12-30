@@ -3,6 +3,7 @@ package com.ginka.explainstone.logic;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -11,23 +12,26 @@ import java.util.Set;
  * <p>输入是 {@link LocalFile} 快照（由 {@code LocalMusicIndex} 在后台扫好），所以这里只做判断：
  * 不 {@code isFile()}、不 {@code length()}。上传界面每 0.5 秒重建一次，这条路径上不该有任何系统调用。
  *
- * <p>七态就是界面上那七个词（前六态用于投放口的行，第七态只来自 {@code rejected/}）：
+ * <p>八态就是界面上那八个词（前七态用于投放口的行，第八态只来自 {@code rejected/}）：
  * <ul>
  *   <li>{@link State#UPLOADED} 已上传：**服务端目录里已经有这个名字**（服务端权威，不猜内容）；</li>
  *   <li>{@link State#UPLOADING} 上传中：正在传的就是这一首；</li>
  *   <li>{@link State#RETRYING} 重传中：这一首此前失败过，现在又在传；</li>
  *   <li>{@link State#QUEUED} 等待上传：排在正在传的那首后面等着（**队列里可以有多首**）；</li>
  *   <li>{@link State#BLOCKED} 不可上传：名字不合规 / 空文件 / 超 32 MiB（服务端必然拒收）；</li>
+ *   <li>{@link State#NEED_RENAME} 需改名：当前服已记了同内容异名 / 同名异内容冲突
+ *       （决策 AV），要改名或删除重复文件；</li>
  *   <li>{@link State#READY} 可上传：其余情况——点一下就开始传。</li>
  * </ul>
  *
- * <p>第七态 {@link State#REJECTED} 不属于投放口：它是 {@code rejected/} 里那些**已经被挪出去**的
+ * <p>第八态 {@link State#REJECTED} 不属于投放口：它是 {@code rejected/} 里那些**已经被挪出去**的
  * 失败品，由 {@link #withRejected} 追加在列表尾部。它不可点、也不参与「全部上传」——只是让
  * "我拖进去的歌怎么不见了"有个看得见的下落。
  *
- * <p>为什么"已上传"只看名字：服务端的目录是按名字索引的，同名不同内容在服务端是被
- * {@code NAME_TAKEN} 拒掉的另一回事。界面在这里只需要回答"还要不要我传"，多算一层内容哈希
- * 只会让这一页变慢、并且和"服务端权威"的原则打架。
+ * <p>为什么"已上传"默认只看名字：服务端的目录是按名字索引的；同名不同内容 / 同内容异名由
+ * 本地索引（{@link LocalAudioIndex.Relation} 的 {@code need_rename} 结论）单独传入判断，
+ * 冲突行显示「需改名」而不是「已上传」。界面在这里只需要回答"还要不要我传"，不重新算哈希、
+ * 不和"服务端权威"的原则打架。
  */
 public final class LocalTrackStatus {
 
@@ -40,25 +44,35 @@ public final class LocalTrackStatus {
         RETRYING,
         QUEUED,
         BLOCKED,
+        /** 当前服已记下冲突（同内容异名 / 同名异内容），需改名后再传。 */
+        NEED_RENAME,
         READY,
         /** 已经在 {@code rejected/} 里：被投放口挪出来的失败品，或下架后剩下的实体。 */
         REJECTED
     }
 
     /** 一行：名字、字节数、状态、状态原因（BLOCKED 时是 {@code not_ogg}/{@code bad_name}/{@code empty}/{@code too_large}；
-     * REJECTED 时是 {@code not_ogg}/{@code empty}/{@code too_large}/{@code detached}）。 */
+     * REJECTED 时是 {@code not_ogg}/{@code empty}/{@code too_large}/{@code detached}；
+     * NEED_RENAME 时是 {@code duplicate_other_name}/{@code name_taken}）。 */
     public static final class Row {
 
         public final String name;
         public final long size;
         public final State state;
         public final String reason;
+        /** NEED_RENAME 且原因为 {@code duplicate_other_name} 时是服务端现有名字；其余为空串。 */
+        public final String otherName;
 
         Row(String name, long size, State state, String reason) {
+            this(name, size, state, reason, "");
+        }
+
+        Row(String name, long size, State state, String reason, String otherName) {
             this.name = name;
             this.size = size;
             this.state = state;
             this.reason = reason;
+            this.otherName = otherName == null ? "" : otherName;
         }
 
         /** 这一行能不能点（只有可上传的能点）。 */
@@ -71,7 +85,7 @@ public final class LocalTrackStatus {
     }
 
     /**
-     * 把本机目录的文件快照分成五行状态（按协议上限 {@link #MAX_BYTES} 判"超限"）。
+     * 把本机目录的文件快照分成逐行状态（按协议上限 {@link #MAX_BYTES} 判"超限"）。
      *
      * @param files        本机 {@code music/} 的文件快照（可含非 .ogg，会被判 BLOCKED）
      * @param serverNames  服务端音频文件列表里的名字（{@code null} 视为"还不知道"，一律不判已上传）
@@ -97,6 +111,21 @@ public final class LocalTrackStatus {
     public static List<Row> build(List<LocalFile> files, Set<String> serverNames,
                                   String uploadingName, Set<String> queuedNames,
                                   Set<String> failedNames, long limitBytes) {
+        return build(files, serverNames, uploadingName, queuedNames, failedNames, limitBytes, null);
+    }
+
+    /**
+     * 同上，并带上当前服对每个名字的关系结论（{@code relations} 可空）。
+     *
+     * <p>只认 {@link LocalAudioIndex.State#NEED_RENAME}：冲突优先于「服务端目录里有同名」，
+     * 否则同名异内容会被错显示成「已上传」。没有关系时与七态判定完全一致。
+     *
+     * @param relations 名字 → 本地索引关系（由 {@code LocalMusicIndex.relationOf} 取当前作用域快照）
+     */
+    public static List<Row> build(List<LocalFile> files, Set<String> serverNames,
+                                  String uploadingName, Set<String> queuedNames,
+                                  Set<String> failedNames, long limitBytes,
+                                  Map<String, LocalAudioIndex.Relation> relations) {
         if (files == null || files.isEmpty()) {
             return Collections.emptyList();
         }
@@ -123,6 +152,12 @@ public final class LocalTrackStatus {
             }
             if (size > limit) {
                 rows.add(new Row(name, size, State.BLOCKED, "too_large"));
+                continue;
+            }
+            LocalAudioIndex.Relation relation = relations == null ? null : relations.get(name);
+            if (relation != null && relation.state() == LocalAudioIndex.State.NEED_RENAME) {
+                rows.add(new Row(name, size, State.NEED_RENAME, relation.reason(),
+                    relation.otherName()));
                 continue;
             }
             if (serverNames != null && serverNames.contains(name)) {

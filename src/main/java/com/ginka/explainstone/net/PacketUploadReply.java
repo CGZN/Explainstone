@@ -5,6 +5,8 @@ import io.netty.buffer.ByteBuf;
 import net.minecraftforge.fml.common.network.ByteBufUtils;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 
+import com.ginka.explainstone.logic.UploadReplyTable;
+
 /**
  * 服务端 → 客户端：对上传的**唯一一句回话**（id 14）。
  *
@@ -18,35 +20,35 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 public class PacketUploadReply implements IMessage {
 
     /** 可以开始传片了。 */
-    public static final byte ACCEPT = 0;
+    public static final byte ACCEPT = UploadReplyTable.ACCEPT;
     /** 收尾成功，列表里已经有这条。 */
-    public static final byte DONE = 1;
+    public static final byte DONE = UploadReplyTable.DONE;
     /** 服务端已经有同样内容、同样名字：不重复收。 */
-    public static final byte DUPLICATE = 2;
+    public static final byte DUPLICATE = UploadReplyTable.DUPLICATE;
     /** 服务端已有同样内容、但名字是 text：**不自动改名**（改名会让别人引用它的方块变缺失）。 */
-    public static final byte DUPLICATE_OTHER_NAME = 3;
+    public static final byte DUPLICATE_OTHER_NAME = UploadReplyTable.DUPLICATE_OTHER_NAME;
     /** 名字已被另一份内容占用（text = 那个条目的 id 前 8 位）。 */
-    public static final byte NAME_TAKEN = 4;
+    public static final byte NAME_TAKEN = UploadReplyTable.NAME_TAKEN;
     /** 单文件超过上限（a = 上限字节）。 */
-    public static final byte TOO_LARGE = 5;
+    public static final byte TOO_LARGE = UploadReplyTable.TOO_LARGE;
     /** 空文件。 */
-    public static final byte EMPTY = 6;
+    public static final byte EMPTY = UploadReplyTable.EMPTY;
     /** 个人总量超配额（a = 已用 + 本次，b = 上限）。 */
-    public static final byte QUOTA_BYTES = 7;
+    public static final byte QUOTA_BYTES = UploadReplyTable.QUOTA_BYTES;
     /** 个人曲目数到顶（a = 已有数量，b = 上限）。 */
-    public static final byte QUOTA_TRACKS = 8;
+    public static final byte QUOTA_TRACKS = UploadReplyTable.QUOTA_TRACKS;
     /** 名字不合法（含路径分隔符、不是 .ogg）。 */
-    public static final byte BAD_NAME = 9;
+    public static final byte BAD_NAME = UploadReplyTable.BAD_NAME;
     /** 收齐了但摘要对不上（内容被改过 / 传输错位）。 */
-    public static final byte HASH_MISMATCH = 10;
+    public static final byte HASH_MISMATCH = UploadReplyTable.HASH_MISMATCH;
     /** 客户端说收尾，但服务端收到的字节数不够（a = 已收，b = 应有）。 */
-    public static final byte SHORT = 11;
+    public static final byte SHORT = UploadReplyTable.SHORT;
     /** 没有这个会话（超时、被新上传顶掉、服务端没收到 Query）。 */
-    public static final byte NO_SESSION = 12;
+    public static final byte NO_SESSION = UploadReplyTable.NO_SESSION;
     /** 服务端写盘失败。 */
-    public static final byte IO_ERROR = 13;
+    public static final byte IO_ERROR = UploadReplyTable.IO_ERROR;
     /** 其它中止（text = 原因，只进日志与提示）。 */
-    public static final byte ABORTED = 14;
+    public static final byte ABORTED = UploadReplyTable.ABORTED;
     /**
      * 名字像 `.ogg`、内容不是真正的 Ogg：收齐后按页结构判定认不出 Vorbis / Opus
      * （{@code OggCodec.detect} 返回 UNKNOWN，与投放口 / 认领同一口径）。
@@ -55,7 +57,7 @@ public class PacketUploadReply implements IMessage {
      * 少了它，把一个 `.mp3` 改成 `.ogg`（或在 `OggS` 后面塞垃圾）就能进列表，之后每个客户端都在
      * 解码时失败——而失败发生在别人机器上，且永远自愈不了（文件名与 sha1 都是"对的"）。
      */
-    public static final byte NOT_OGG = 15;
+    public static final byte NOT_OGG = UploadReplyTable.NOT_OGG;
     /**
      * 这份内容在**删除账本**里，客户端还没确认（text = 服务端记的名字）。
      *
@@ -65,14 +67,14 @@ public class PacketUploadReply implements IMessage {
      * <p>**老客户端**收到这个码会落到 {@code default} 分支，读成 {@code ABORTED} 并显示
      * "服务端中止了上传：&lt;名字&gt;"——语义偏了，但不会崩、也不会悄悄复活。
      */
-    public static final byte NEED_CONFIRM = 16;
+    public static final byte NEED_CONFIRM = UploadReplyTable.NEED_CONFIRM;
     /**
      * 服务端的**曲库**满了（`settings.json` 的 `storeLimitBytes`）：a = 已用 + 本次，b = 上限。
      *
      * <p>与 {@link #QUOTA_BYTES}（"你自己的配额满了"）分开：两种处置完全不同——前者要找管理员，
      * 后者自己删几首就行。旧客户端收到不认识的 code 会落到通用"已中止"，不会崩。
      */
-    public static final byte STORE_FULL = 17;
+    public static final byte STORE_FULL = UploadReplyTable.STORE_FULL;
 
     private byte code;
     private String text = "";

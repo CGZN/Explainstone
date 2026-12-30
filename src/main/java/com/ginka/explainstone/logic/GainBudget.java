@@ -26,7 +26,7 @@ public final class GainBudget {
 
     /**
      * @param powers  各组的功率（Σ Aᵢ²），与 {@code peaks} 一一对应
-     * @param peaks   各组素材的峰值（0..1），未知时调用方传 1.0 保守估算
+     * @param peaks   各组素材的峰值（量化前真实峰值，允许 >1；未知时调用方传 1.0 保守估算）
      * @param category 玩家设置里的"唱片机"音量档位（0..1）
      * @param headroom 预留余量，见 {@code SpeakerPlayback#HEADROOM}
      * @return 各组的最终增益，与入参顺序一致
@@ -43,7 +43,13 @@ public final class GainBudget {
         float budget = sumPeak <= 1.0D ? 1.0F : (float) (1.0D / sumPeak);
 
         for (int i = 0; i < count; i++) {
-            gains[i] = (float) (Math.sqrt(powers[i]) * category * headroom * budget);
+            float gain = (float) (Math.sqrt(powers[i]) * category * headroom * budget);
+            // 浮点舍入可能让 gain * peak 比 1.0 多出一个 ULP（如 peak=3.048 时约 1.00000004）；
+            // 向下退一个 ULP，保证 V107 日志验收里 truePeak * gain <= 1.0 严格成立。
+            if (gain > 0f && peaks[i] > 0f && (double) gain * peaks[i] > 1.0D) {
+                gain = Float.intBitsToFloat(Float.floatToIntBits(gain) - 1);
+            }
+            gains[i] = gain;
         }
         return gains;
     }

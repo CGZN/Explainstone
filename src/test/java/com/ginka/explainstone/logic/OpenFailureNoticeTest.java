@@ -20,25 +20,28 @@ public class OpenFailureNoticeTest {
     }
 
     @Test
-    public void sameTrackAndReasonOnlyNotifiesOnce() {
-        assertTrue("第一次要提示", OpenFailureNotice.firstTime("a.ogg", "打不开"));
-        assertFalse("同一首、同一原因不再提示", OpenFailureNotice.firstTime("a.ogg", "打不开"));
-        assertTrue("另一首是另一件事", OpenFailureNotice.firstTime("b.ogg", "打不开"));
-        assertTrue("原因变了要再提示一次", OpenFailureNotice.firstTime("a.ogg", "内容坏了"));
+    public void sameTrackGenerationAndReasonOnlyNotifiesOnce() {
+        assertTrue("第一次要提示", OpenFailureNotice.firstTime("a.ogg", 1L, "打不开"));
+        assertFalse("同一首、同一代次、同一原因不再提示",
+            OpenFailureNotice.firstTime("a.ogg", 1L, "打不开"));
+        assertTrue("另一首是另一件事", OpenFailureNotice.firstTime("b.ogg", 1L, "打不开"));
+        assertTrue("原因变了要再提示一次", OpenFailureNotice.firstTime("a.ogg", 1L, "内容坏了"));
+        assertTrue("代次变了（换曲 / 重建 / 重来）要再提示一次",
+            OpenFailureNotice.firstTime("a.ogg", 2L, "打不开"));
     }
 
     @Test
     public void emptyInputNeverNotifies() {
-        assertFalse(OpenFailureNotice.firstTime(null, "打不开"));
-        assertFalse(OpenFailureNotice.firstTime("", "打不开"));
-        assertFalse(OpenFailureNotice.firstTime("a.ogg", null));
-        assertFalse(OpenFailureNotice.firstTime("a.ogg", ""));
+        assertFalse(OpenFailureNotice.firstTime(null, 1L, "打不开"));
+        assertFalse(OpenFailureNotice.firstTime("", 1L, "打不开"));
+        assertFalse(OpenFailureNotice.firstTime("a.ogg", 1L, null));
+        assertFalse(OpenFailureNotice.firstTime("a.ogg", 1L, ""));
     }
 
     @Test
     public void resetClearsHistorySoNewSessionNotifiesAgain() {
-        assertTrue(OpenFailureNotice.firstTime("a.ogg", "打不开"));
+        assertTrue(OpenFailureNotice.firstTime("a.ogg", 1L, "打不开"));
         OpenFailureNotice.reset();
-        assertTrue("换会话后应当再报一次", OpenFailureNotice.firstTime("a.ogg", "打不开"));
+        assertTrue("换会话后应当再报一次", OpenFailureNotice.firstTime("a.ogg", 1L, "打不开"));
     }
 }

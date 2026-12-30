@@ -24,7 +24,8 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  * 完成；tick 线程每个扫描节拍只提交任务，并在结果就绪时由 {@link CatalogStore#applyScanned}
  * 应用（内存里排队 / 审计；只有真出现不合格 / 超限文件时才在 tick 线程挪移或删除那几个文件）。
  * 上传收尾、认领、扫描路径页头解析等其余重 IO 也已搬进各自后台线程（见 PLAN E.4 6.2.12），
- * tick 线程只做内存回填与入队；分片下载的句柄在同一 tick 内复用、每 tick 末关闭（{@link AudioStore#endTick()}）。
+ * tick 线程只做内存回填与入队；分片下载的读盘交给后台 explainstone-audio-read，读线程按 tick 末
+ * 排队的清理任务关句柄与清解析缓存（{@link AudioStore#endTick()}）。
  *
  * <p>重扫间隔按两端默认分档：**单人（集成服务端）1 秒、专用服 2 秒**；服主可在
  * `config/explainstone/settings.json` 的 `scanIntervalSeconds` 覆盖（0 / 缺项 = 上述默认，
@@ -112,6 +113,14 @@ public final class CatalogTicker {
                 ChunkBudget.tick();
             }
         });
+        // 后台读到的设置（settings.json）在这里应用：必须在下面算 scanInterval 之前，
+        // 否则新间隔要等下一拍才生效；常驻路径只是查一眼空队列
+        runStep("applySettings", new Runnable() {
+            @Override
+            public void run() {
+                ServerSettings.applyLoaded();
+            }
+        });
         MinecraftServer server = FMLCommonHandler.instance().getMinecraftServerInstance();
         if (server == null) {
             return;
@@ -145,6 +154,13 @@ public final class CatalogTicker {
             @Override
             public void run() {
                 CatalogStore.applyAdoptions();
+            }
+        });
+        // 后台下架（/es delete）交回的结果：主线程摘条目、记日志并回调（文件删除已交给 explainstone-delete）
+        runStep("applyDeletes", new Runnable() {
+            @Override
+            public void run() {
+                CatalogStore.applyDeletes();
             }
         });
         // 后台扫描交回的结果（每 tick 查一次空队列；就绪时在类锁内做纯内存的登记排队/审计）

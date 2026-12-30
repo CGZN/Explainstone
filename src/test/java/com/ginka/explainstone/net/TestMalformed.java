@@ -20,6 +20,16 @@ final class TestMalformed {
     private TestMalformed() {
     }
 
+    /** 这个包有没有 {@code malformed} 字段（与 {@link #malformedOf} 同一口径）。 */
+    static boolean hasMalformedField(Class<?> type) {
+        try {
+            Field field = type.getDeclaredField("malformed");
+            return !Modifier.isStatic(field.getModifiers());
+        } catch (NoSuchFieldException e) {
+            return false;
+        }
+    }
+
     /** 反射读 {@code malformed} 字段（没有该字段或为空返回 null，与 {@link PacketTruncationTest} 同口径）。 */
     static String malformedOf(IMessage parsed) {
         try {

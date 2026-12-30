@@ -1,12 +1,14 @@
 package com.ginka.explainstone.server;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.nio.file.Files;
 
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.ClassRule;
@@ -41,8 +43,14 @@ public class EntityRestoreTest {
         clean();
     }
 
+    @After
+    public void clearSeams() {
+        CatalogStore.setTaskQueueForTest(null);
+    }
+
     @AfterClass
     public static void tearDown() {
+        CatalogStore.setTaskQueueForTest(null);
         CatalogStore.reset();
     }
 
@@ -78,17 +86,6 @@ public class EntityRestoreTest {
         return file;
     }
 
-    private static boolean waitFor(File file, long timeoutMs) throws Exception {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            if (file.isFile() && file.length() > 0L) {
-                return true;
-            }
-            Thread.sleep(10L);
-        }
-        return file.isFile() && file.length() > 0L;
-    }
-
     private static int countCopies() {
         File store = CatalogStore.audioDir();
         String[] names = store.isDirectory() ? store.list() : null;
@@ -112,10 +109,14 @@ public class EntityRestoreTest {
         TrackId id = TrackId.parseOrNull(HEX_A);
         File target = new File(CatalogStore.audioDir(), HEX_A + ".ogg");
 
+        ManualTasks.ManualQueue queue = new ManualTasks.ManualQueue();
+        CatalogStore.setTaskQueueForTest(queue);
         assertTrue("有原件时受理补拷贝", CatalogStore.ensureEntity(id, "restore.ogg"));
-        assertTrue("后台应把实体补出来", waitFor(target, 5000L));
+        assertEquals("补拷贝任务应交给注入的队列", 1, queue.size());
+        queue.runAll();
+        assertTrue("后台应把实体补出来", target.isFile() && target.length() > 0L);
         assertArrayEquals("补出来的字节应与原件相同", bytes, Files.readAllBytes(target.toPath()));
-        waitCopiesGone();
+        assertEquals("拷贝结束不应留下 .copy 临时文件", 0, countCopies());
         assertTrue("实体已就绪时再问仍为 true", CatalogStore.ensureEntity(id, "restore.ogg"));
     }
 
@@ -134,11 +135,4 @@ public class EntityRestoreTest {
         assertFalse(CatalogStore.ensureEntity(null, "restore.ogg"));
     }
 
-    private static void waitCopiesGone() throws Exception {
-        long deadline = System.currentTimeMillis() + 5000L;
-        while (System.currentTimeMillis() < deadline && countCopies() > 0) {
-            Thread.sleep(10L);
-        }
-        assertTrue("拷贝结束不应留下 .copy 临时文件", countCopies() == 0);
-    }
 }

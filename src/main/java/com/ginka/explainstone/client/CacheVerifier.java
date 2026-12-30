@@ -42,17 +42,21 @@ public final class CacheVerifier {
     /** 怀疑失败后的退避（毫秒）：这段时间里对同一首不再重复算整文件 sha1、不再重复告警。 */
     static final long SUSPECT_BACKOFF_MS = 30_000L;
 
-    /** 本会话里已确认对得上的 id：同一份文件不重复算。 */
-    private static final Set<TrackId> VERIFIED = new HashSet<TrackId>();
-    /** 正在算的 id：同一份文件同时只算一次。 */
-    private static final Set<TrackId> RUNNING = new HashSet<TrackId>();
-    /** 怀疑失败之后的安静期：id → 到期的单调毫秒（见 {@link #isQuiet} / {@link #noteQuiet}）。 */
-    private static final Map<TrackId, Long> QUIET_UNTIL = new HashMap<TrackId, Long>();
+    /** 缓存校验结果、在途集合与失败退避：换会话 / `/es reload` 时一起作废。 */
+    private static final class State {
+        /** 本会话里已确认对得上的 id：同一份文件不重复算。 */
+        final Set<TrackId> verified = new HashSet<TrackId>();
+        /** 正在算的 id：同一份文件同时只算一次。 */
+        final Set<TrackId> running = new HashSet<TrackId>();
+        /** 怀疑失败之后的安静期：id → 到期的单调毫秒（见 {@link CacheVerifier#isQuiet} / {@link CacheVerifier#noteQuiet}）。 */
+        final Map<TrackId, Long> quietUntil = new HashMap<TrackId, Long>();
+        /** 会话 / 重置代次：{@link CacheVerifier#reset()} 递增，旧代次的回填结果一律丢弃（G9-C3）。 */
+        volatile int generation;
+    }
+
+    private static final State STATE = new State();
 
     private static final ExecutorService WORKER = Threads.single("explainstone-verify");
-
-    /** 会话 / 重置代次：{@link #reset()} 递增，旧代次的回填结果一律丢弃（G9-C3）。 */
-    private static volatile int generation;
 
     private CacheVerifier() {
     }
@@ -84,27 +88,27 @@ public final class CacheVerifier {
         if (!file.getName().equals(id.hex() + ".ogg")) {
             return;
         }
-        if (VERIFIED.contains(id)) {
+        if (STATE.verified.contains(id)) {
             return;
         }
         if (isQuiet(id, nowMs())) {
             // 刚失败过（删不掉 / 读不了）：退避期内不再重复整文件 sha1 与告警
             return;
         }
-        if (!RUNNING.add(id)) {
+        if (!STATE.running.add(id)) {
             // 已经在算了：不重复排一次计算
             return;
         }
         Log.debug("怀疑缓存文件已损坏 id=" + id.shortHex() + " name=" + track);
         final File target = file;
         final String name = track;
-        final int gen = generation;
+        final int gen = STATE.generation;
         try {
             ClientThreads.execute(WORKER, new Runnable() {
                 @Override
                 public void run() {
-                    if (gen != generation) {
-                        // 换会话 / 重置前排下的校验：不必再读整文件，也不碰新会话的 RUNNING
+                    if (gen != STATE.generation) {
+                        // 换会话 / 重置前排下的校验：不必再读整文件，也不碰新会话的 STATE.running
                         return;
                     }
                     TrackId actual = null;
@@ -127,9 +131,9 @@ public final class CacheVerifier {
                 }
             });
         } catch (RuntimeException e) {
-            // 执行器关停 / 拒绝：不能让 RUNNING 永远占着，否则这一首以后再也不校验
-            if (gen == generation) {
-                RUNNING.remove(id);
+            // 执行器关停 / 拒绝：不能让 STATE.running 永远占着，否则这一首以后再也不校验
+            if (gen == STATE.generation) {
+                STATE.running.remove(id);
             }
             Log.warn("缓存校验任务提交失败 id=" + id.shortHex(), e);
         }
@@ -137,13 +141,13 @@ public final class CacheVerifier {
 
     /**
      * 换会话 / `/es reload` 时调用：推进代次（旧代次的迟到结果作废），清掉已验证 / 退避
-     * 与**正在算的标记**（否则取消在途后同一首会永远被挡在 RUNNING 外）。
+     * 与**正在算的标记**（否则取消在途后同一首会永远被挡在 STATE.running 外）。
      */
     public static void reset() {
-        generation++;
-        VERIFIED.clear();
-        QUIET_UNTIL.clear();
-        RUNNING.clear();
+        STATE.generation++;
+        STATE.verified.clear();
+        STATE.quietUntil.clear();
+        STATE.running.clear();
     }
 
     private static long nowMs() {
@@ -152,23 +156,23 @@ public final class CacheVerifier {
 
     /** 这一首是否还在失败退避期内。 */
     static boolean isQuiet(TrackId id, long nowMs) {
-        Long until = QUIET_UNTIL.get(id);
+        Long until = STATE.quietUntil.get(id);
         return until != null && nowMs < until.longValue();
     }
 
     /** 记一次"怀疑了但没解决"（读不了 / 删不掉）：安静到 {@link #SUSPECT_BACKOFF_MS} 之后。 */
     static void noteQuiet(TrackId id, long nowMs) {
-        QUIET_UNTIL.put(id, Long.valueOf(nowMs + SUSPECT_BACKOFF_MS));
+        STATE.quietUntil.put(id, Long.valueOf(nowMs + SUSPECT_BACKOFF_MS));
     }
 
     private static void finish(int gen, String track, File file, TrackId expected, TrackId actual,
                                String error) {
-        if (gen != generation) {
-            // 旧会话 / 重置前的结果：不删缓存、不重取、也不动新会话的 RUNNING（G9-C3）
+        if (gen != STATE.generation) {
+            // 旧会话 / 重置前的结果：不删缓存、不重取、也不动新会话的 STATE.running（G9-C3）
             Log.debug("stale cache verify result dropped id=" + expected.shortHex());
             return;
         }
-        RUNNING.remove(expected);
+        STATE.running.remove(expected);
         long now = nowMs();
         if (actual == null) {
             Log.warn("缓存校验读不了文件「" + track + "」：" + error
@@ -177,8 +181,8 @@ public final class CacheVerifier {
             return;
         }
         if (actual.equals(expected)) {
-            VERIFIED.add(expected);
-            QUIET_UNTIL.remove(expected);
+            STATE.verified.add(expected);
+            STATE.quietUntil.remove(expected);
             Log.debug("缓存校验通过 id=" + expected.shortHex());
             return;
         }
@@ -191,11 +195,9 @@ public final class CacheVerifier {
             noteQuiet(expected, now);
             return;
         }
-        QUIET_UNTIL.remove(expected);
-        // 解码失败标记与已算出的峰值/时长都基于**这一首**的旧内容，只作废这一条就够了。
-        // 用整表作废（clear）的代价是别的在播曲目都要重新整文件解码——那不是这条路径该付的
-        TrackAnalysisCache.invalidate(track);
-        SpeakerPlayback.requestScan();
+        STATE.quietUntil.remove(expected);
+        // 解码失败标记与已算出的峰值/时长都基于**这一首**的旧内容；多别名共享同一 id，
+        // 由 FileFetcher.refetch 一并作废并触发引擎重扫（不整表 clear，免得别的在播曲目重解码）
         FileFetcher.refetch(track);
     }
 }

@@ -3,15 +3,18 @@ package com.ginka.explainstone.audio.openal;
 import java.io.IOException;
 
 import com.ginka.explainstone.audio.AudioException;
+import com.ginka.explainstone.audio.PcmPlaybackScale;
+import com.ginka.explainstone.audio.PcmSoftClip;
 import com.ginka.explainstone.audio.PcmSource;
+import com.ginka.explainstone.audio.TruePeakSource;
 import com.ginka.explainstone.media.OggDuration;
-import com.jcraft.jogg.Packet;
-import com.jcraft.jogg.Page;
-import com.jcraft.jogg.StreamState;
-import com.jcraft.jogg.SyncState;
+import com.ginka.explainstone.audio.jcraft.jogg.Packet;
+import com.ginka.explainstone.audio.jcraft.jogg.Page;
+import com.ginka.explainstone.audio.jcraft.jogg.StreamState;
+import com.ginka.explainstone.audio.jcraft.jogg.SyncState;
 
-import io.github.jaredmdobson.concentus.OpusDecoder;
-import io.github.jaredmdobson.concentus.OpusException;
+import org.concentus.OpusDecoder;
+import org.concentus.OpusException;
 
 /**
  * 增量式 Ogg Opus 解码：一次只产出一块 PCM，和 {@link VorbisPcmSource} 同一副骨架。
@@ -30,10 +33,18 @@ import io.github.jaredmdobson.concentus.OpusException;
  *
  * <p>线程安全：**不是**。一个实例只在一个解码线程（或分析线程）里用。
  */
-final class OpusPcmSource implements PcmSource {
+final class OpusPcmSource implements PcmSource, TruePeakSource, PcmPlaybackScale {
 
     /** Opus 解码的固定输出率。 */
     static final int SAMPLE_RATE = 48000;
+
+    /**
+     * 量化前的固定余量：原始浮点先除以它再写成 16 位 PCM，{@link OpenAlTrack} 在 AL 增益上乘回它。
+     *
+     * <p>与 Vorbis 侧共用 {@link PcmPlaybackScale#HEADROOM_SCALE}（4.0）：3 倍过幅素材在 16 位里保持线性，
+     * 超过 3.8 的极端样本由 {@link PcmSoftClip} 的 tanh 拐点兜底。
+     */
+    static final float PLAYBACK_SCALE = PcmPlaybackScale.HEADROOM_SCALE;
 
     /** 一包最长 120ms，即 {@code 0.12 * 48000 = 5760} 帧。Concentus 要求这个上限。 */
     static final int MAX_FRAME_SAMPLES = 5760;
@@ -60,8 +71,10 @@ final class OpusPcmSource implements PcmSource {
     /** 总样本数（每声道），由末页 granulepos 减去 pre_skip 得来；{@code -1} = 不知道，不裁尾。 */
     private final long totalSamples;
 
-    private final short[] framePcm;
+    private final float[] frameFloat;
     private final byte[] pending = new byte[PENDING_CAPACITY];
+    /** 量化前真实浮点峰值（按输出帧累计，允许 > 1）。 */
+    private float truePeak;
     private int pendingLength;
     private int pendingRead;
 
@@ -88,7 +101,7 @@ final class OpusPcmSource implements PcmSource {
         this.channels = head.channels();
         this.preSkip = head.preSkip();
         this.preSkipRemaining = head.preSkip();
-        this.framePcm = new short[MAX_FRAME_SAMPLES * channels];
+        this.frameFloat = new float[MAX_FRAME_SAMPLES * channels];
         try {
             this.decoder = new OpusDecoder(SAMPLE_RATE, channels);
         } catch (OpusException e) {
@@ -229,11 +242,15 @@ final class OpusPcmSource implements PcmSource {
         }
         int samples;
         try {
-            samples = decoder.decode(packet.packet_base, packet.packet, length,
-                framePcm, 0, MAX_FRAME_SAMPLES, false);
+            samples = decoder.decodeFloat(packet.packet_base, packet.packet, length,
+                frameFloat, 0, MAX_FRAME_SAMPLES, false);
         } catch (OpusException e) {
             // 中途撞到坏包：按接口约定抛 RuntimeException，上层当"这首播完了"处理
             throw new IllegalStateException("Opus 解码失败（第 " + emittedFrames + " 帧处）", e);
+        } catch (IllegalArgumentException e) {
+            // decodeFloat 对非法参数或库内 OPUS_BAD_ARG 抛 IAE：同样归为流损坏，
+            // 让 ChunkProducer / DecodeAnalyzer 统一按 RuntimeException 兜住
+            throw new IllegalStateException("Opus 解码参数错误（第 " + emittedFrames + " 帧处）", e);
         } catch (AssertionError e) {
             // Concentus 用的 Inlines.OpusAssert 抛 AssertionError（Error 不是 Exception）：畸形包
             // 触发内部断言时转成 RuntimeException，让播放线程、曲目分析（只 catch Exception）等
@@ -269,16 +286,19 @@ final class OpusPcmSource implements PcmSource {
         if (pendingLength + needed > pending.length) {
             // 只可能发生在畸形文件上（单包上限已经算过）；宁可少解几十毫秒，也不越界
             frames = (pending.length - pendingLength) / frameBytes;
-            needed = frames * frameBytes;
             if (frames <= 0) {
                 return;
             }
         }
         int sourceIndex = startFrame * channels;
         for (int i = 0; i < frames * channels; i++) {
-            short sample = framePcm[sourceIndex + i];
-            pending[pendingLength++] = (byte) (sample & 0xFF);
-            pending[pendingLength++] = (byte) ((sample >> 8) & 0xFF);
+            float raw = frameFloat[sourceIndex + i];
+            float magnitude = Math.abs(raw);
+            if (magnitude > truePeak) {
+                truePeak = magnitude;
+            }
+            writeRawSample16(pending, pendingLength, raw);
+            pendingLength += 2;
         }
         emittedFrames += frames;
     }
@@ -309,5 +329,20 @@ final class OpusPcmSource implements PcmSource {
 
     int preSkip() {
         return preSkip;
+    }
+
+    /** 把原始浮点样本经固定余量 + 软限幅 + 16 位量化写入（包内单测直接断言）。 */
+    static void writeRawSample16(byte[] out, int offset, float raw) {
+        PcmSoftClip.writeSample16(out, offset, raw / PLAYBACK_SCALE);
+    }
+
+    @Override
+    public float truePeak() {
+        return truePeak;
+    }
+
+    @Override
+    public float playbackScale() {
+        return PLAYBACK_SCALE;
     }
 }

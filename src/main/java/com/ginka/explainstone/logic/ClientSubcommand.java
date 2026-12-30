@@ -38,6 +38,7 @@ public enum ClientSubcommand {
     QUERY("query"),
     NEAR("near"),
     UPLOAD("upload"),
+    FETCH("fetch"),
     RELOAD("reload"),
     ADOPTCACHE("adoptcache"),
     SERVER("server", "admin");

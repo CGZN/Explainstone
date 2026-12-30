@@ -27,16 +27,24 @@ import org.junit.Test;
 public class AudioStoreLruTest {
 
     private File dir;
+    private ManualTasks.ManualQueue queue;
 
     @Before
     public void setUp() throws Exception {
-        AudioStore.endTick();
+        queue = new ManualTasks.ManualQueue();
+        AudioStore.setTaskQueueForTest(queue);
+        // 下载清理现在也是异步的：先把上一轮残留的句柄清干净，但任务只在测试线程上跑
+        AudioStore.reset();
+        queue.runAll();
         dir = Files.createTempDirectory("explainstone-audiostore").toFile();
     }
 
     @After
     public void tearDown() {
-        AudioStore.endTick();
+        AudioStore.reset();
+        queue.runAll();
+        AudioStore.setTaskQueueForTest(null);
+        AudioStore.setReplySinkForTest(null);
         File[] files = dir.listFiles();
         if (files != null) {
             for (File file : files) {
@@ -133,8 +141,13 @@ public class AudioStoreLruTest {
         Object handleB = openHandle(b);
         assertEquals(2, handles().size());
 
+        // endTick 只把清理排进读线程队列：入队后主线程不碰句柄，读完队列才关闭
         AudioStore.endTick();
+        assertEquals("endTick 不得在调用线程直接关句柄", 2, handles().size());
+        assertEquals(1, queue.size());
+        assertFalse("队列还没跑，句柄不应被关", isClosed(handleA));
 
+        queue.runAll();
         assertTrue(handles().isEmpty());
         assertTrue(isClosed(handleA));
         assertTrue(isClosed(handleB));

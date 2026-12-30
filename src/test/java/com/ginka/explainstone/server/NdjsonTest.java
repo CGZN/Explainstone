@@ -2,9 +2,12 @@ package com.ginka.explainstone.server;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
@@ -165,5 +168,31 @@ public class NdjsonTest {
         File file = temp("empty.ndjson");
         Ndjson.append(file, new byte[0]);
         assertTrue(!file.exists());
+    }
+
+    /**
+     * `writeTemp` 失败清理要覆盖 `Error`：只捕获 `IOException` / `RuntimeException` 时，
+     * 编码过程抛出的 `Error` 会在盘上留下半份 `.tmp` 且原异常照常上抛。
+     */
+    @Test
+    public void writeTempCleansTempOnError() throws Exception {
+        File file = temp("write-temp-error.ndjson");
+        Files.write(file.toPath(), bytes("old\n"));
+        final Error boom = new Error("boom");
+        Error caught = null;
+        try {
+            Ndjson.writeTemp(file, new Ndjson.Writer() {
+                @Override
+                public void writeTo(OutputStream out) throws IOException {
+                    out.write(bytes("partial"));
+                    throw boom;
+                }
+            });
+        } catch (Error e) {
+            caught = e;
+        }
+        assertSame(boom, caught);
+        assertFalse(new File(file.getPath() + ".tmp").exists());
+        assertEquals("old\n", read(file));
     }
 }

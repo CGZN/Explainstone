@@ -13,6 +13,7 @@ import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
 import com.ginka.explainstone.net.PacketSpeakerList;
 import com.ginka.explainstone.net.PacketSpeakerState;
+import com.ginka.explainstone.playback.PlaybackClock;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.playback.SnapshotClock;
 import com.ginka.explainstone.speaker.PlayMode;
@@ -44,6 +45,8 @@ import net.minecraft.world.World;
  * 的差就是**这一包在路上花了多久**，起播时把这一段补上——否则客户端总比服务端晚出发，
  * 曲末永远是服务端先到（实测的"没播完就切"）。补偿**限幅 0..20 tick**：两端世界时间可能差
  * 几百 tick（"晚加入 908 tick"），无限制相减会让进度一次跳几十秒；只采信像正常网络延迟的那一段。
+ * 这个差值只在收到快照那一刻算一次并换算成毫秒存入 {@code packetAgeMs}；之后本设备经过了多久
+ * 只认单调毫秒（{@link PlaybackClock}），不再读世界 tick。
  */
 public final class ClientSpeakerCache {
 
@@ -71,10 +74,10 @@ public final class ClientSpeakerCache {
         public final List<String> tracks;
         /** 最后一个操作者（玩家名）；空串 = 不知道。**只用于显示**。 */
         public final String operator;
-        /** 收到时的本设备 tick，用来累加。 */
-        private final long receivedAtTick;
-        /** 这一包在路上的时间（tick），限幅 0..{@link #MAX_PACKET_AGE_TICKS}。 */
-        private final long packetAgeTicks;
+        /** 收到时的本设备单调毫秒（{@link PlaybackClock#nowMs()}），用来累加经过时间。 */
+        private final long receivedAtMonoMs;
+        /** 这一包在路上的时间（毫秒），接收时按世界 tick 差限幅 0..{@link #MAX_PACKET_AGE_TICKS} 后算一次。 */
+        private final long packetAgeMs;
         /**
          * 这一轮起播的准备期（毫秒）：锚点比发包时刻晚多久；0 = 发的时候就已经在播（决策 BI ②）。
          *
@@ -82,12 +85,10 @@ public final class ClientSpeakerCache {
          * 详见 {@link SnapshotClock}。
          */
         private final long startDelayMs;
-        /** 收到时的墙上时间，只用于淘汰。 */
-        private final long receivedAtWallClock;
-
         Snapshot(PlaybackState state, boolean playing, long elapsedMs, long durationMs, int current,
                  int volume, int audibleRange, PlayMode mode, List<String> tracks,
-                 long receivedAtTick, long serverTick, long anchorTick, String operator) {
+                 long receivedAtMonoMs, long receivedAtTick, long serverTick, long anchorTick,
+                 String operator) {
             this.state = state;
             this.playing = playing;
             this.elapsedMs = elapsedMs;
@@ -103,12 +104,12 @@ public final class ClientSpeakerCache {
             // 引擎还会当成"没有可播曲目"把声源拆掉——听感就是卡一下再恢复。
             this.tracks = Collections.unmodifiableList(new ArrayList<String>(safe));
             this.operator = operator == null ? "" : operator;
-            this.receivedAtTick = receivedAtTick;
+            this.receivedAtMonoMs = receivedAtMonoMs;
             long age = serverTick > 0L ? receivedAtTick - serverTick : 0L;
-            this.packetAgeTicks = Math.max(0L, Math.min(MAX_PACKET_AGE_TICKS, age));
+            long clampedTicks = Math.max(0L, Math.min(MAX_PACKET_AGE_TICKS, age));
+            this.packetAgeMs = clampedTicks * 50L;
             this.startDelayMs = SnapshotClock.startDelayMs(anchorTick, serverTick,
                 MAX_START_DELAY_TICKS);
-            this.receivedAtWallClock = System.currentTimeMillis();
         }
 
         /**
@@ -117,11 +118,11 @@ public final class ClientSpeakerCache {
          * <p>起播准备期（锚点在未来）那一段**不算已播**：曲目还没出声。少了这层扣除，
          * 每首歌的起播点都会凭空多出准备期那么长，开头就被吞掉一段。
          */
-        public long elapsedMs(long nowTick) {
+        public long elapsedMs(long nowMs) {
             if (state != PlaybackState.PLAYING) {
                 return elapsedMs;
             }
-            long sinceSend = (Math.max(0L, nowTick - receivedAtTick) + packetAgeTicks) * 50L;
+            long sinceSend = SnapshotClock.sinceSendMs(nowMs, receivedAtMonoMs, packetAgeMs);
             long value = SnapshotClock.elapsedMs(elapsedMs, sinceSend, startDelayMs);
             return durationMs > 0L ? Math.min(value, durationMs) : value;
         }
@@ -132,22 +133,26 @@ public final class ClientSpeakerCache {
          * <p>服务端起播会留 1.7 秒准备时间（决策 BI ②）。各客户端解码/填缓冲的快慢不同，
          * 谁先建好谁就先出声——所以统一按锚点排队，而不是"收到快照就播"。
          */
-        public long msUntilStart(long nowTick) {
+        public long msUntilStart(long nowMs) {
             if (startDelayMs <= 0L) {
                 return 0L;
             }
-            long sinceSend = (Math.max(0L, nowTick - receivedAtTick) + packetAgeTicks) * 50L;
+            long sinceSend = SnapshotClock.sinceSendMs(nowMs, receivedAtMonoMs, packetAgeMs);
             return SnapshotClock.untilStartMs(startDelayMs, sinceSend);
         }
 
         /**
-         * 这份快照是多久以前收到的（tick）。
+         * 这份快照是多久以前收到的（毫秒，单调时钟）。
          *
-         * <p>界面打开时用它决定"要不要再问一次"：几十 tick 内的快照足够新，进度本来就是本机时钟
-         * 累加出来的，再问一次只是多一次往返。
+         * <p>界面打开时用它决定"要不要再问一次"：2 秒内的快照足够新，进度本来就是本机时钟
+         * 累加出来的，再问一次只是多一次往返。时钟倒退按 0，极大差值饱和。
          */
-        public long ageTicks(long nowTick) {
-            return Math.max(0L, nowTick - receivedAtTick);
+        public long ageMs(long nowMs) {
+            if (nowMs <= receivedAtMonoMs) {
+                return 0L;
+            }
+            long age = nowMs - receivedAtMonoMs;
+            return age < 0L ? Long.MAX_VALUE : age;
         }
 
         /** 服务端正在播的那首；列表为空返回 null。 */
@@ -158,7 +163,7 @@ public final class ClientSpeakerCache {
         /**
          * 名单后到时用它换掉列表，**其余字段（尤其是收到时刻）原样保留**。
          *
-         * <p>不能重新走一遍构造函数：那会把 {@code receivedAtTick} 刷成"现在"，
+         * <p>不能重新走一遍构造函数：那会把 {@code receivedAtMonoMs} 刷成"现在"，
          * 于是已经走过的时间被抹掉、进度会往回跳一下。
          */
         Snapshot withTracks(List<String> names) {
@@ -179,10 +184,9 @@ public final class ClientSpeakerCache {
             this.rawCurrent = base.rawCurrent;
             this.current = clampCurrent(rawCurrent, safe.size());
             this.operator = base.operator;
-            this.receivedAtTick = base.receivedAtTick;
-            this.packetAgeTicks = base.packetAgeTicks;
+            this.receivedAtMonoMs = base.receivedAtMonoMs;
+            this.packetAgeMs = base.packetAgeMs;
             this.startDelayMs = base.startDelayMs;
-            this.receivedAtWallClock = base.receivedAtWallClock;
         }
 
         /** 把原始下标夹进这份名单；空表返回 0（调用方据此显示"—"）。 */
@@ -206,12 +210,11 @@ public final class ClientSpeakerCache {
          * 引擎拿不到曲目名就会把声源拆掉——等名单拼回来再重建，听感是"卡一下"。
          */
         List<String> lastComplete = Collections.<String>emptyList();
-        /** 已经为哪个版本发过请求；{@code -1} = 没发过。 */
-        int requestedVersion = -1;
         /** 服务端快照里最新看到的版本（想拉到这一版；0 = 还没有人说要）。 */
         int wantedVersion;
-        long requestedAtMs;
-        /** 最近一次收到状态快照 / 名单批次或发起请求的墙上时间，仅用于超限时淘汰最旧条目。 */
+        /** 上次请求时刻（单调毫秒）；{@link Long#MIN_VALUE} = 还没请求过。 */
+        long requestedAtMs = Long.MIN_VALUE;
+        /** 最近一次收到状态快照 / 名单批次或发起请求的单调毫秒时刻，仅用于超限时淘汰最旧条目。 */
         long lastTouchedMs;
 
         boolean complete() {
@@ -275,16 +278,18 @@ public final class ClientSpeakerCache {
      */
     public static void accept(PacketSpeakerState message) {
         BlockPos key = message.pos().toImmutable();
-        long now = Minecraft.getMinecraft().world == null
+        // 本包的世界 tick 只在这里读一次：算包年龄限幅（0..20 tick → 毫秒）用
+        long receivedAtTick = Minecraft.getMinecraft().world == null
             ? 0L
             : Minecraft.getMinecraft().world.getTotalWorldTime();
+        long receivedAtMonoMs = PlaybackClock.nowMs();
         CACHE.put(key, new Snapshot(message.state(), message.isPlaying(),
             message.elapsedMs(), message.durationMs(), message.currentIndex(),
             message.volume(), message.audibleRange(), PlayMode.byOrdinal(message.mode()),
-            namesFor(key), now, message.serverTick(),
+            namesFor(key), receivedAtMonoMs, receivedAtTick, message.serverTick(),
             message.anchorTick(), message.operator()));
-        requestListIfStale(key, message.listVersion());
-        evictIfNeeded();
+        requestListIfStale(key, message.listVersion(), receivedAtMonoMs);
+        evictIfNeeded(receivedAtMonoMs);
     }
 
     /**
@@ -306,6 +311,7 @@ public final class ClientSpeakerCache {
         if (total < 0 || total > TrackListLimits.MAX_TRACKS) {
             return;
         }
+        long nowMs = PlaybackClock.nowMs();
         TrackList list = LISTS.get(key);
         if (list == null || list.version != message.version()) {
             // 换版本时把上一份"能用的名单"带过来：新版本正在分批到达，这期间对外仍是旧名字。
@@ -315,11 +321,11 @@ public final class ClientSpeakerCache {
             list.version = message.version();
             list.total = total;
             list.lastComplete = previous;
-            list.lastTouchedMs = System.currentTimeMillis();
+            list.lastTouchedMs = nowMs;
             LISTS.put(key, list);
             evictListsIfNeeded(key);
         }
-        list.lastTouchedMs = System.currentTimeMillis();
+        list.lastTouchedMs = nowMs;
         // 拼装规则在 TrackListAssembly（纯逻辑 + 单测）：offset 必须接在尾部，否则整份作废
         TrackListAssembly.Result result =
             TrackListAssembly.accept(total, message.offset(), message.names(), list.names);
@@ -327,10 +333,9 @@ public final class ClientSpeakerCache {
             // 拼接不上 / 超限：整份作废，从头再要。留半个名单比没有更难查
             list.names.clear();
             list.total = total;
-            list.requestedVersion = -1;
             list.wantedVersion = list.version;
-            list.requestedAtMs = 0L;
-            requestListIfStale(key, list.version);
+            list.requestedAtMs = Long.MIN_VALUE;
+            requestListIfStale(key, list.version, nowMs);
             return;
         }
         list.names.clear();
@@ -367,7 +372,7 @@ public final class ClientSpeakerCache {
      * 同一版本 2 秒内不重复发；版本连续变化也只会在间隔到点后要最新的一版（见 {@link #tick()}）。
      */
     static void requestListIfStale(BlockPos pos, int version) {
-        requestListIfStale(pos, version, System.currentTimeMillis());
+        requestListIfStale(pos, version, PlaybackClock.nowMs());
     }
 
     /** 同上，但由调用方给出现在时刻（毫秒），单测可喂假时钟。 */
@@ -392,7 +397,7 @@ public final class ClientSpeakerCache {
      * 没有这一拍，节流期间到的最后一个版本可能不再有快照来触发请求，名单就会一直缺着。
      */
     public static void tick() {
-        tick(System.currentTimeMillis());
+        tick(PlaybackClock.nowMs());
     }
 
     /** 同上，单测可喂假时钟。 */
@@ -413,12 +418,11 @@ public final class ClientSpeakerCache {
         if (list.version == wanted && list.complete()) {
             return;
         }
-        if (list.requestedAtMs > 0L
+        if (list.requestedAtMs != Long.MIN_VALUE
             && nowMs - list.requestedAtMs < LIST_REQUEST_INTERVAL_MS) {
             // 节流窗口内：不发新请求；想要的版本已记在 wantedVersion，等 tick 到点后拉最新
             return;
         }
-        list.requestedVersion = wanted;
         list.requestedAtMs = nowMs;
         LISTS.put(pos, list);
         SENDER.sendRequest(pos);
@@ -467,6 +471,29 @@ public final class ClientSpeakerCache {
     public static void clear() {
         CACHE.clear();
         LISTS.clear();
+    }
+
+    /**
+     * 取回预取可用的快照（决策 DQ：只认未过期、{@code PLAYING} / {@code PAUSED} 且名单非空）。
+     *
+     * <p>过期口径沿用 {@link #STALE_MS}；{@code STOPPED}、名单为空或未到的快照不产生自动需求。
+     * 返回只读快照引用，供客户端主线程每 tick 生成 {@code FetchPlanner.Playlist}。
+     */
+    static List<Snapshot> prefetchSnapshots(long nowMs) {
+        List<Snapshot> result = new ArrayList<Snapshot>();
+        for (Snapshot snapshot : CACHE.values()) {
+            if (snapshot == null || snapshot.tracks.isEmpty()) {
+                continue;
+            }
+            if (snapshot.state != PlaybackState.PLAYING && snapshot.state != PlaybackState.PAUSED) {
+                continue;
+            }
+            if (snapshot.ageMs(nowMs) >= STALE_MS) {
+                continue;
+            }
+            result.add(snapshot);
+        }
+        return result;
     }
 
     /** 清掉没有对应状态快照的名单条目（{@code forgetMissing} 与快照淘汰后调用）。 */
@@ -526,13 +553,13 @@ public final class ClientSpeakerCache {
      * 快照随时会被下一次 `sync()` 重新推来，清空的代价只是短暂回到"没有快照"，
      * 比无界增长好得多。名单表 {@link #LISTS} 同样受坐标上限约束：快照被淘汰或缺失时一并清孤儿。
      */
-    private static void evictIfNeeded() {
+    private static void evictIfNeeded(long nowMs) {
         boolean prunedCache = false;
         if (CACHE.size() > MAX_ENTRIES) {
-            long cutoff = System.currentTimeMillis() - STALE_MS;
+            long cutoff = nowMs - STALE_MS;
             Iterator<Map.Entry<BlockPos, Snapshot>> iterator = CACHE.entrySet().iterator();
             while (iterator.hasNext()) {
-                if (iterator.next().getValue().receivedAtWallClock < cutoff) {
+                if (iterator.next().getValue().receivedAtMonoMs < cutoff) {
                     iterator.remove();
                     prunedCache = true;
                 }

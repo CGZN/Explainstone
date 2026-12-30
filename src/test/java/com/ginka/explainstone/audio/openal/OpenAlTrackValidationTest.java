@@ -46,4 +46,22 @@ public class OpenAlTrackValidationTest {
         }
         assertTrue("被拒的解码源必须关闭", closed[0]);
     }
+
+    @Test
+    public void zeroIdsAndAlErrorAreRejectedByAllocationCheck() {
+        // AL_NO_ERROR == 0；分配成功时非零声源与非零缓冲应全部通过
+        OpenAlTrack.requireAllocated(5, new int[] {1, 2, 3}, 0);
+        expectRejected("声源 ID 为 0 应按创建失败处理", 0, new int[] {1, 2}, 0);
+        expectRejected("任一缓冲 ID 为 0 应按创建失败处理", 5, new int[] {1, 0, 3}, 0);
+        expectRejected("AL 分配返回错误码应按创建失败处理", 5, new int[] {1, 2}, 0xA003);
+    }
+
+    private static void expectRejected(String message, int sourceId, int[] bufferIds, int alError) {
+        try {
+            OpenAlTrack.requireAllocated(sourceId, bufferIds, alError);
+            fail(message);
+        } catch (IllegalStateException expected) {
+            // 期望：交给构造函数的 catch (RuntimeException) 释放并转成 UNAVAILABLE
+        }
+    }
 }

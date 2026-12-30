@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
@@ -34,6 +35,7 @@ import net.minecraft.util.math.BlockPos;
 public class TrackAnalysisCacheFingerprintTest {
 
     private final List<Runnable> mainTasks = new ArrayList<Runnable>();
+    private final List<Runnable> workerTasks = new ArrayList<Runnable>();
     private FakeBackend backend;
     private File dirA;
     private File dirB;
@@ -49,7 +51,13 @@ public class TrackAnalysisCacheFingerprintTest {
             }
         });
         backend = new FakeBackend();
-        TrackAnalysisCache.install(backend);
+        // 后台解码执行器也换成手动队列：整条"后台解码 → 主线程落表"链由测试同步推完
+        TrackAnalysisCache.installWithWorkerForTest(backend, new Executor() {
+            @Override
+            public void execute(Runnable command) {
+                workerTasks.add(command);
+            }
+        });
         dirA = Files.createTempDirectory("explainstone-analysis-a").toFile();
         dirB = Files.createTempDirectory("explainstone-analysis-b").toFile();
     }
@@ -89,16 +97,16 @@ public class TrackAnalysisCacheFingerprintTest {
 
     private TrackAnalysis await(String track, File file) throws Exception {
         TrackAnalysisCache.request(track, file);
-        long deadline = System.currentTimeMillis() + 5000L;
-        while (System.currentTimeMillis() < deadline) {
-            drainMain();
-            TrackAnalysis analysis = TrackAnalysisCache.get(track, file);
-            if (analysis != null) {
-                return analysis;
-            }
-            Thread.sleep(5L);
+        // 手动推进：先跑后台解码任务（结果投回主线程队列），再跑主线程任务（落表）
+        while (!workerTasks.isEmpty()) {
+            workerTasks.remove(0).run();
         }
-        throw new AssertionError("分析未在限时内完成: " + file.getAbsolutePath());
+        drainMain();
+        TrackAnalysis analysis = TrackAnalysisCache.get(track, file);
+        if (analysis == null) {
+            throw new AssertionError("分析应已同步完成: " + file.getAbsolutePath());
+        }
+        return analysis;
     }
 
     @Test
@@ -135,9 +143,12 @@ public class TrackAnalysisCacheFingerprintTest {
 
     @SuppressWarnings("unchecked")
     private static Map<BlockPos, SourceGroup> groups() throws Exception {
-        Field field = SpeakerPlayback.class.getDeclaredField("GROUPS");
+        Field stateField = SpeakerPlayback.class.getDeclaredField("STATE");
+        stateField.setAccessible(true);
+        Object state = stateField.get(null);
+        Field field = state.getClass().getDeclaredField("GROUPS");
         field.setAccessible(true);
-        return (Map<BlockPos, SourceGroup>) field.get(null);
+        return (Map<BlockPos, SourceGroup>) field.get(state);
     }
 
     @Test

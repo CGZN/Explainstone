@@ -66,4 +66,23 @@ public final class SnapshotClock {
     public static long untilStartMs(long startDelayMs, long sinceSendMs) {
         return Math.max(0L, Math.max(0L, startDelayMs) - Math.max(0L, sinceSendMs));
     }
+
+    /**
+     * 从服务端发包到现在过了多久（毫秒）：本设备收到后停留的时长 + 包在路上的年龄。
+     *
+     * <p>本设备停留时长只认单调时钟的差值：时钟倒退或同一刻按 0，不读世界 tick，也不读墙钟。
+     * 包年龄是接收时算好的固定值（0..1000ms）；两端相加饱和，外来极值不能溢出成负数。
+     *
+     * @param nowMs            当前单调毫秒
+     * @param receivedAtMonoMs 收到快照那一刻的单调毫秒
+     * @param packetAgeMs      包在路上的时间（毫秒；负数按 0）
+     */
+    public static long sinceSendMs(long nowMs, long receivedAtMonoMs, long packetAgeMs) {
+        long waited = nowMs <= receivedAtMonoMs ? 0L : nowMs - receivedAtMonoMs;
+        if (waited < 0L) {
+            waited = Long.MAX_VALUE;
+        }
+        long age = Math.max(0L, packetAgeMs);
+        return waited > Long.MAX_VALUE - age ? Long.MAX_VALUE : waited + age;
+    }
 }

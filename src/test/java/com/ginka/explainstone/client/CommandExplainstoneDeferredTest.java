@@ -34,9 +34,16 @@ public class CommandExplainstoneDeferredTest {
 
     @SuppressWarnings("unchecked")
     private static List<Object> pending() throws Exception {
-        Field field = CommandExplainstone.class.getDeclaredField("DEFERRED_DURATION");
+        Object state = state();
+        Field field = state.getClass().getDeclaredField("DEFERRED_DURATION");
         field.setAccessible(true);
-        return (List<Object>) field.get(null);
+        return (List<Object>) field.get(state);
+    }
+
+    private static Object state() throws Exception {
+        Field field = CommandExplainstone.class.getDeclaredField("STATE");
+        field.setAccessible(true);
+        return field.get(null);
     }
 
     private static void schedule(CommandExplainstone command, BlockPos pos, String track)
@@ -69,13 +76,14 @@ public class CommandExplainstoneDeferredTest {
     public void resetClearsPendingWaitsAndSelectedTarget() throws Exception {
         CommandExplainstone command = new CommandExplainstone(new File("."));
         schedule(command, POS, "song.ogg");
-        Field target = CommandExplainstone.class.getDeclaredField("target");
+        Object state = state();
+        Field target = state.getClass().getDeclaredField("target");
         target.setAccessible(true);
-        target.set(null, POS);
-        assertNotNull(target.get(null));
+        target.set(state, POS);
+        assertNotNull(target.get(state));
 
         CommandExplainstone.reset();
         assertTrue("断线 / 换世界应清掉等待表", pending().isEmpty());
-        assertNull("断线 / 换世界应清掉选中的目标", target.get(null));
+        assertNull("断线 / 换世界应清掉选中的目标", target.get(state));
     }
 }

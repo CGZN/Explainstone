@@ -39,18 +39,30 @@ public class UploaderQueueTest {
     }
 
     private static Field field(String name) throws Exception {
-        Field field = Uploader.class.getDeclaredField(name);
+        try {
+            Field field = Uploader.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (java.lang.NoSuchFieldException e) {
+            Field field = state().getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        }
+    }
+
+    private static Object state() throws Exception {
+        Field field = Uploader.class.getDeclaredField("STATE");
         field.setAccessible(true);
-        return field;
+        return field.get(null);
     }
 
     @SuppressWarnings("unchecked")
     private static void clearState() throws Exception {
-        field("job").set(null, null);
-        ((Deque<Object>) field("queue").get(null)).clear();
-        ((Deque<Object>) field("confirmQueue").get(null)).clear();
-        field("sessionBytes").setLong(null, 0L);
-        field("sessionTracks").setInt(null, 0);
+        field("job").set(state(), null);
+        ((Deque<Object>) field("queue").get(state())).clear();
+        ((Deque<Object>) field("confirmQueue").get(state())).clear();
+        field("sessionBytes").setLong(state(), 0L);
+        field("sessionTracks").setInt(state(), 0);
     }
 
     private static Object newJob(String name, long size) throws Exception {
@@ -63,12 +75,12 @@ public class UploaderQueueTest {
 
     @SuppressWarnings("unchecked")
     private static Deque<Object> queue() throws Exception {
-        return (Deque<Object>) field("queue").get(null);
+        return (Deque<Object>) field("queue").get(state());
     }
 
     @SuppressWarnings("unchecked")
     private static Deque<Object> confirmQueue() throws Exception {
-        return (Deque<Object>) field("confirmQueue").get(null);
+        return (Deque<Object>) field("confirmQueue").get(state());
     }
 
     private static UploadQuota.Verdict admit(long size) throws Exception {
@@ -86,7 +98,7 @@ public class UploaderQueueTest {
     @Test
     public void admitCountsTheJobCurrentlyOnTheWire() throws Exception {
         // 正在传的那一首已经占了通道，配额的"已占用"必须把它算进去
-        field("job").set(null, newJob("current.ogg", 190L * MB));
+        field("job").set(state(), newJob("current.ogg", 190L * MB));
         assertEquals("190 MiB + 11 MiB 已超 200 MiB，应判字节超限",
             UploadQuota.Verdict.BYTES, admit(11L * MB));
         assertEquals("190 MiB + 10 MiB 仍在 200 MiB 内",
@@ -97,7 +109,7 @@ public class UploaderQueueTest {
     public void admitCountsJobTracksForTheTrackLimit() throws Exception {
         Deque<Object> queue = queue();
         // 当前 1 首 + 队里 48 首 = 49，再排一首就到 50（恰好满额）
-        field("job").set(null, newJob("current.ogg", 1L));
+        field("job").set(state(), newJob("current.ogg", 1L));
         for (int i = 0; i < UploadQuota.PER_PLAYER_TRACKS - 2; i++) {
             queue.addLast(newJob("q" + i + ".ogg", 1L));
         }
@@ -112,7 +124,7 @@ public class UploaderQueueTest {
     @Test
     public void pruneDropsJobsThatOverflowWithCurrentAndClearsConfirmQueue() throws Exception {
         // 当前 120 MiB + 队里 A 90 MiB（合计 210 超）→ 应摘掉 A、保留 B 70 MiB（合计 190）
-        field("job").set(null, newJob("current.ogg", 120L * MB));
+        field("job").set(state(), newJob("current.ogg", 120L * MB));
         Object a = newJob("a.ogg", 90L * MB);
         Object b = newJob("b.ogg", 70L * MB);
         queue().addLast(a);

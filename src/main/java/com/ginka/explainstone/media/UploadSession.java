@@ -19,6 +19,10 @@ import com.ginka.explainstone.net.ChunkPlan;
  * 让客户端重来一次——**比"收下了但拼错位置"安全得多**。
  *
  * <p>纯逻辑 + `java.io`，不引用任何 Minecraft 类型，可以直接单测（写临时文件）。
+ *
+ * <p>线程（决策 DN）：`begin` / `accept` / `finish` / `abort` 这些碰句柄与磁盘的方法只由
+ * 服务端上传 IO 队列单线程调用；`received` / `nextIndex` 允许主线程读（用于超时/取消日志），
+ * 写成 volatile，写入仍只在 IO 线程。
  */
 public final class UploadSession {
 
@@ -41,8 +45,8 @@ public final class UploadSession {
 
     private RandomAccessFile out;
     private MessageDigest digest;
-    private long received;
-    private int nextIndex;
+    private volatile long received;
+    private volatile int nextIndex;
     private boolean open;
     /** 中止过就不能再用：调用方拿到 false 时应当直接丢弃这个会话。 */
     private boolean closed;

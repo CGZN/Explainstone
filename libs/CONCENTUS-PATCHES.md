@@ -1,39 +1,27 @@
-# Concentus（`libs/concentus-1.0.2-explainstone1.jar`）——已本地修改
+# Concentus 1.2 上游 fork 说明（无本地补丁）
 
-这个第三方 jar **不是上游原样产物**：我们在其中打了一个安全补丁（P1），并在 jar 内写入
-`META-INF/explainstone/concentus-patch.txt` 作为机器可查的标记。
+`libs/concentus-1.2.jar` 是 **Concentus 1.2 发布物原样副本**，Explainstone **不再做本地修改**，
+也不在 jar 内写补丁标记。原 P1（CVE-2017-0381，`NLSF.silk_NLSF_stabilize` 饱和回退）已由
+Concentus 1.2（libopus 1.3.1 基线）自带，并有库侧 `NlsfStabilizeTest` 与本仓库 `NLSFPatchTest` 守住。
 
-## 原件与来源
+## 来源
 
-- Maven 坐标：`io.github.jaredmdobson:concentus:1.0.2`（纯 Java Opus 解码器，BSD-3-Clause）。
-- 原 jar 文件（仓库历史中曾以 `libs/concentus-1.0.2.jar` 提交）：
-  - SHA-256 `3584da8a1ac7e0814a03ce3c1b1e70250bf7b07668bc39eea1048796d6471ce3`
-  - MD5 `acbe932e26d09c43a721ac8816819652`
-  - SHA-1 `3658ef53df76c1fb635617c03320cd56dfdd49f3`（与 Maven Central 的 `.sha1` 一致）
-- 该构件是从 `github.com/jaredmdobson/concentus` 发布的 fork；该源码仓库现已 404。
-  上游 Java 移植在 `github.com/lostromb/concentus`（master `9edc8dc`）。
+- 发布仓库：`Concentus-for-Explainstone-Release`（Gitee 公开仓），tag `v1.2`，commit `a52cd0a`
+- 源码工作副本：`C:\Users\CGZN_Tablet\Source_code\concentus-lostromb-float`（`build\Concentus.jar` 与发布物同哈希）
+- 上游起点：`github.com/lostromb/concentus` master `9edc8dc`；libopus 基线 **1.3.1**（`v1.3.1`，`e85ed77`）
+- 包名：`org.concentus`（旧包名 `io.github.jaredmdobson.concentus` 不再使用）
+- 许可：BSD-3-Clause；许可正文随主 jar 根分发（`LICENSE-concentus.txt`）
+- 库侧现行台账：`C:\Users\CGZN_Tablet\Source_code\concentus-lostromb-float\PLAN.md` §1–§2（决策表 D1–D20）
 
-## 本地修改清单
+## jar 校验值
 
-| 补丁 | 日期 | 改动 | 依据 |
-|---|---|---|---|
-| **P1** | 2026-12-18 | `io/github/jaredmdobson/concentus/NLSF.class`：`silk_NLSF_stabilize()` 的回退循环把 `NLSF_Q15[i-1] + NDeltaMin_Q15[i]` 改为 `Inlines.silk_ADD_SAT16(NLSF_Q15[i-1], NDeltaMin_Q15[i])` | **CVE-2017-0381**；libopus 修复提交 `79e8f527b0344b0897a65be35e77f7885bd99409`（v1.2 起） |
+- 文件：`libs/concentus-1.2.jar`
+- 字节数：383,847
+- SHA-256：`7af5ae39cefcdcfe3f0be635b37dd2240b0cb2c07285902cfc3956fec1b1eb81`
+- MD5：`17173097f0ff5236f750458179b0c56a`
+- MANIFEST：`Implementation-Title: Concentus`、`Implementation-Version: 1.2`
+- 内容：Java 8 字节码；jar 内仅 `META-INF/MANIFEST.MF` 与 `org/concentus/**`（无 LICENSE 文件、无本地补丁标记、无 maven 元数据）
 
-改动的类用 JDK 8 `javac -g` 重新编译自上游 `lostromb/concentus` 的 `NLSF.java`
-（包名改为 `io.github.jaredmdobson.concentus`）。编译前先与 jar 里的原 class 做过归一化
-字节码对比：除这一处饱和加法外完全一致。jar 内其余全部 class 与资源都未改动。
+## 本地修改
 
-## 修改后的 jar
-
-- 文件：`libs/concentus-1.0.2-explainstone1.jar`，426,785 字节
-- SHA-256：`83ef077da5fc3c07efd4230920fa83910c46a9c6434073b71341795985a7f6fb`
-- MD5：`05b95c203e731380e97c5998c78bfbc1`
-- 内含新增标记：`META-INF/explainstone/concentus-patch.txt`
-
-## 配套代码加固（非库内修改）
-
-- `audio/openal/OpusPcmSource.java`：解码时把 Concentus `Inlines.OpusAssert` 抛出的
-  `AssertionError`（`Error`，不是 `RuntimeException`）转成 `IllegalStateException`，
-  让播放、曲目分析（只 catch `Exception`）等全部按“文件损坏”路径处理。
-- `audio/openal/ChunkProducer.java`：解码线程对 `RuntimeException | AssertionError` 兜底，
-  畸形曲目只结束当前曲目，不让 `Error` 逃出线程变成未捕获异常。
+**无**。项目侧只做 import 切换与接入（批次 A 只换依赖与包名）；若以后发现库缺陷，按决策 DD 的照查照修流程在库仓修复并重新发布版本，不直接改本 jar。

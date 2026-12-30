@@ -6,6 +6,7 @@ import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.audio.openal.OpenAlBackend;
 import com.ginka.explainstone.client.gui.ConfirmScreen;
 import com.ginka.explainstone.client.gui.UploadScreen;
+import com.ginka.explainstone.logic.LocalServerKey;
 import com.ginka.explainstone.logic.RejectGate;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketClientHello;
@@ -14,6 +15,7 @@ import com.ginka.explainstone.util.Log;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.multiplayer.ServerData;
 import net.minecraftforge.client.ClientCommandHandler;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
@@ -32,34 +34,49 @@ import net.minecraftforge.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public final class ClientSetup {
 
-    /**
-     * 投放口：config/explainstone/music。
-     *
-     * <p>**它不是播放源**。放进来只是让扫描按名字登记；播放、提交前判"本机有没有"
-     * 都按内容 id 走曲库（{@link TrackLibrary#fileOf}）。单人存档里这个目录同时是服务端的投放口
-     * ——两端共用同一个 config。
-     */
-    public static File musicDir;
-    /**
-     * 从别的服取回来的曲库：config/explainstone/cache/{@code <sha1>.ogg}。
-     *
-     * <p>为什么不再下进 {@code music/}：那里是"玩家自己的歌"，混进别人服里下发的东西之后
-     * 就分不清哪些是本地曲源、哪些是缓存，`/es reload` 与上传源也会互相污染。
-     *
-     * <p>为什么单人不用它：单人存档里服务端就在同一进程，它的实体库（{@code store/}）就是本机
-     * 曲库，客户端直读即可（{@link TrackLibrary#setStoreDir}）；再抄一份到 {@code cache/}
-     * 只是白占一倍盘。
-     */
-    public static File cacheDir;
-    /**
-     * 这次连接上报过 {@code ClientHello} 没有。
-     *
-     * <p>不用登录事件而用 tick 里的"第一次看到玩家"：1.12.2 的登录事件在单人/多人两条路径上
-     * 触发时机不一样，而 {@code player != null} 是所有路径的共同点。离开世界时清掉。
-     */
-    private static boolean helloSent;
-    /** 注册进客户端命令表的那个实例：延迟时长的那条等待队列由它推进（见 {@code tickDeferred}）。 */
-    private static CommandExplainstone commands;
+    /** 配置目录与连接期状态：init 装好目录，tick 按会话读写。 */
+    private static final class State {
+        /**
+         * 投放口：config/explainstone/music。
+         *
+         * <p>**它不是播放源**。放进来只是让扫描按名字登记；播放、提交前判"本机有没有"
+         * 都按内容 id 走曲库（{@link TrackLibrary#fileOf}）。单人存档里这个目录同时是服务端的投放口
+         * ——两端共用同一个 config。
+         */
+        File musicDir;
+        /**
+         * 从别的服取回来的曲库：config/explainstone/cache/{@code <sha1>.ogg}。
+         *
+         * <p>为什么不再下进 {@code music/}：那里是"玩家自己的歌"，混进别人服里下发的东西之后
+         * 就分不清哪些是本地曲源、哪些是缓存，`/es reload` 与上传源也会互相污染。
+         *
+         * <p>为什么单人不用它：单人存档里服务端就在同一进程，它的实体库（{@code store/}）就是本机
+         * 曲库，客户端直读即可（{@link TrackLibrary#setStoreDir}）；再抄一份到 {@code cache/}
+         * 只是白占一倍盘。
+         */
+        File cacheDir;
+        /**
+         * 这次连接上报过 {@code ClientHello} 没有。
+         *
+         * <p>不用登录事件而用 tick 里的"第一次看到玩家"：1.12.2 的登录事件在单人/多人两条路径上
+         * 触发时机不一样，而 {@code player != null} 是所有路径的共同点。离开世界时清掉。
+         */
+        boolean helloSent;
+        /** 注册进客户端命令表的那个实例：延迟时长的那条等待队列由它推进（见 {@code tickDeferred}）。 */
+        CommandExplainstone commands;
+    }
+
+    private static final State STATE = new State();
+
+    /** 投放口目录（{@code config/explainstone/music}）。 */
+    public static File musicDir() {
+        return STATE.musicDir;
+    }
+
+    /** 取回缓存目录（{@code config/explainstone/cache}）。 */
+    public static File cacheDir() {
+        return STATE.cacheDir;
+    }
 
     private ClientSetup() {
     }
@@ -68,15 +85,14 @@ public final class ClientSetup {
         // S→C 的落点表：必须在收到任何包之前登记好（init 早于进世界）
         ClientPackets.register();
         File modDir = new File(configDir, Explainstone.MODID);
-        musicDir = new File(modDir, Explainstone.MUSIC_DIR);
-        if (!musicDir.exists() && !musicDir.mkdirs()) {
-            Log.error("无法创建音频文件目录: " + musicDir.getAbsolutePath());
+        STATE.musicDir = new File(modDir, Explainstone.MUSIC_DIR);
+        if (!STATE.musicDir.exists() && !STATE.musicDir.mkdirs()) {
+            Log.error("无法创建音频文件目录: " + STATE.musicDir.getAbsolutePath());
         }
-        cacheDir = new File(modDir, Explainstone.CACHE_DIR);
-        if (!cacheDir.exists() && !cacheDir.mkdirs()) {
-            Log.error("无法创建下载缓存目录: " + cacheDir.getAbsolutePath());
+        STATE.cacheDir = new File(modDir, Explainstone.CACHE_DIR);
+        if (!STATE.cacheDir.exists() && !STATE.cacheDir.mkdirs()) {
+            Log.error("无法创建下载缓存目录: " + STATE.cacheDir.getAbsolutePath());
         }
-        discardPartialDownloads();
         // 音频层与播放调度只在这里装一次：解码/出声归 audio 包，扫描/对账/粒子归 SpeakerPlayback。
         // 顺序有讲究——onTrackDirChanged() 清的是解码缓存，必须在分析器装好之后才有意义。
         OpenAlBackend backend = new OpenAlBackend();
@@ -85,43 +101,24 @@ public final class ClientSetup {
         // 方块播放（扫描驱动）与命令行播放都要从这里找曲目
         SpeakerPlayback.onTrackDirChanged();
         // 界面列表的数据源（扫目录，不再生成资源包）；缓存目录给它，用来按 id 找已下载的文件
-        TrackLibrary.setMusicDir(musicDir);
-        TrackLibrary.setCacheDir(cacheDir);
+        TrackLibrary.setMusicDir(STATE.musicDir);
+        TrackLibrary.setCacheDir(STATE.cacheDir);
+        // 启动清理交给下载落地线程（决策 DQ ⑥）：主线程只交路径，不 listFiles、不删文件；
+        // 清的是上次进程遗留的 *.ogg.part，已完成 <sha1>.ogg 不动
+        CacheStore.cleanupPartials();
         // 内容实体库：单人里就是服务端那份（共用一个 config，客户端只读）；多人下命中能省一次下载
         TrackLibrary.setStoreDir(new File(modDir, Explainstone.STORE_DIR));
         // 本机目录索引（上传界面 / 自动上传共用的后台扫描）
-        LocalMusicIndex.setDir(musicDir);
+        LocalMusicIndex.setDir(STATE.musicDir);
         // 拒收区只给上传页看"不见了的那几首"去哪了（§4.13 U32）：直接读 music/ 旁边那一格，
         // 不建目录——多人服上本机没有它，快照就是空的
-        LocalMusicIndex.setRejectDir(new File(musicDir.getParentFile(), "rejected"));
-        commands = new CommandExplainstone(musicDir);
-        ClientCommandHandler.instance.registerCommand(commands);
+        LocalMusicIndex.setRejectDir(new File(STATE.musicDir.getParentFile(), "rejected"));
+        // 本地音频索引（决策 DO）：只交路径，读盘 / 写盘都在 LocalIndexStore 的后台线程异步完成，
+        // init 主线程不碰索引文件；加载完成后再由 LocalMusicIndex 对账与预哈希
+        LocalMusicIndex.setIndexFile(new File(modDir, "local-index.ndjson"));
+        STATE.commands = new CommandExplainstone(STATE.musicDir);
+        ClientCommandHandler.instance.registerCommand(STATE.commands);
         MinecraftForge.EVENT_BUS.register(new Ticker());
-    }
-
-    /**
-     * 清掉上次进程留下的半成品（决策 AP）：续传要靠内存里的摘要器，退出游戏之后就接不上了。
-     *
-     * <p>留着它们只会占盘（一首 32MB 的半成品很显眼），而且下次下载会先删再建。
-     * 只删 {@code *.ogg.part}，不动已完成的 {@code <sha1>.ogg}。
-     */
-    private static void discardPartialDownloads() {
-        if (cacheDir == null) {
-            return;
-        }
-        File[] files = cacheDir.listFiles();
-        if (files == null) {
-            return;
-        }
-        int removed = 0;
-        for (File file : files) {
-            if (file.isFile() && file.getName().endsWith(".ogg.part") && file.delete()) {
-                removed++;
-            }
-        }
-        if (removed > 0) {
-            Log.info("清掉 " + removed + " 个上次没下完的临时文件");
-        }
     }
 
     /**
@@ -167,6 +164,70 @@ public final class ClientSetup {
             }));
     }
 
+    /**
+     * 远端连接对应的本地音频索引作用域键（拿不到 / 非法返回 null）。
+     *
+     * <p>1.12.2 的 ServerData 没有独立端口字段，地址与端口都写在 {@code serverIP} 里
+     * （{@code host} / {@code host:port} / {@code [ipv6]:port}）；这里只做纯字符串解析，
+     * 不走 {@code ServerAddress.fromString}（它会做 SRV DNS 查询，不能在 tick 主线程阻塞）。
+     */
+    private static String remoteScope(ServerData data) {
+        if (data == null || data.serverIP == null) {
+            return null;
+        }
+        String address = data.serverIP.trim();
+        if (address.isEmpty()) {
+            return null;
+        }
+        String host = address;
+        int port = 0;
+        if (address.startsWith("[")) {
+            int close = address.indexOf(']');
+            if (close < 0) {
+                return null;
+            }
+            host = address.substring(1, close);
+            String rest = address.substring(close + 1).trim();
+            if (!rest.isEmpty()) {
+                if (!rest.startsWith(":")) {
+                    return null;
+                }
+                port = parseScopePort(rest.substring(1).trim());
+                if (port < 0) {
+                    return null;
+                }
+            }
+        } else {
+            int colon = address.indexOf(':');
+            if (colon >= 0) {
+                if (address.indexOf(':', colon + 1) >= 0) {
+                    // 未加方括号的裸 IPv6 无法区分主机与端口：按无效地址处理（绝不猜键）
+                    return null;
+                }
+                host = address.substring(0, colon);
+                port = parseScopePort(address.substring(colon + 1).trim());
+                if (port < 0) {
+                    return null;
+                }
+            }
+        }
+        return LocalServerKey.remote(host, port);
+    }
+
+    /** 解析端口文字；非数字 / 空串返 -1（越界值交给 LocalServerKey.remote 判 null）。 */
+    private static int parseScopePort(String text) {
+        if (text.isEmpty() || text.length() > 5) {
+            return -1;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+        }
+        return Integer.parseInt(text);
+    }
+
     private static final class Ticker {
         @SubscribeEvent
         public void onClientTick(TickEvent.ClientTickEvent event) {
@@ -174,6 +235,15 @@ public final class ClientSetup {
                 Minecraft minecraft = Minecraft.getMinecraft();
                 boolean inWorld = minecraft != null && minecraft.world != null
                     && minecraft.player != null;
+                // 本地音频索引按服务器分账（决策 DO）：进世界 / 换服时切活动账本，离开世界置空。
+                // 必须赶在 ClientCatalog.tick 之前：新服的首个目录包要在正确的账本上对账；
+                // 单人固定 local，远端按 ServerData 地址与端口，拿不到 / 非法时为 null（不猜键混账）。
+                String scope = null;
+                if (inWorld) {
+                    scope = minecraft.isSingleplayer()
+                        ? LocalServerKey.local() : remoteScope(minecraft.getCurrentServerData());
+                }
+                LocalMusicIndex.setActiveScope(scope);
                 // 换服 / 回主菜单：**先**推进会话代次并清掉尚未补投的旧回调，再 flushPending。
                 // 顺序反过来的话，上一会话排队的回调会在本 tick 被补投到 Minecraft 调度队列里，
                 // 随后 reset 清不到它们，旧世界回调就会在新会话里执行（G9-C3）。
@@ -190,6 +260,8 @@ public final class ClientSetup {
                 // 上传任务：换世界/断线时作废，其余时候推进分片
                 if (!inWorld) {
                     Uploader.reset();
+                    // 断线 / 换服：取消活动取回任务、清手动等待表并作废缓存令牌（决策 DQ 第 4 批）
+                    FileFetcher.reset();
                     // 删除账本只属于**当前这台服务器**：换服/回主菜单即作废（A 服删过不代表 B 服删过）
                     DeletedMirror.reset();
                     // 当前操作目标与"等时长"的等待队列都属于上一个世界/连接
@@ -200,14 +272,14 @@ public final class ClientSetup {
                     // 同时清掉 RUNNING，避免取消在途后同一首永远被挡在"正在算"外面（G9-C3）
                     CacheVerifier.reset();
                     // 换服/回主菜单时把上一个服的身份清掉，否则单人里的 OP 会带进别人的服
-                    if (helloSent || ClientSession.isKnown()) {
-                        helloSent = false;
+                    if (STATE.helloSent || ClientSession.isKnown()) {
+                        STATE.helloSent = false;
                         ClientSession.reset();
                     }
                 } else {
                     // 每次连接报一次协议版本。服务端据此提醒"两侧版本不一致"
-                    if (!helloSent) {
-                        helloSent = true;
+                    if (!STATE.helloSent) {
+                        STATE.helloSent = true;
                         ModNetwork.sendToServer(
                             new PacketClientHello(Protocol.PROTOCOL_VERSION, Explainstone.VERSION));
                     }
@@ -221,8 +293,8 @@ public final class ClientSetup {
                     // 投放口新文件自动上传：一趟只处理一个，与手工上传共用同一条通道
                     AutoUploader.tick();
                     // `/es status` 没量到时长时排的那条等待：在本 tick 上查结果、补报（不再另起线程）
-                    if (commands != null) {
-                        commands.tickDeferred();
+                    if (STATE.commands != null) {
+                        STATE.commands.tickDeferred();
                     }
                     // "服务端删过这首"的确认框：在这里弹而不是在上传页里弹——
                     // 玩家可能已经把上传页关掉去干别的了，那一首仍然等着他回答

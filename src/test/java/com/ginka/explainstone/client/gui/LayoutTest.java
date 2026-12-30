@@ -181,4 +181,38 @@ public class LayoutTest {
         assertEquals(199, Layout.rowsBottom(240, 2));
         assertEquals(199, Layout.rowsBottomFrom(listTop, 240, 2));
     }
+
+    @Test
+    public void pageButtonsSitRightAboveTheDividerAboveTheVolumeField() {
+        // 分隔线块 = 音量输入块上方 9px（线上 4 + 线 1 + 线下 4），与整列其它分隔线同规格
+        assertEquals(9, Sidebar.DIV_H);
+        assertEquals(Layout.sideFieldsTop(262) - Sidebar.DIV_H, Layout.sidePageDividerTop(262));
+        assertEquals(213, Layout.sidePageDividerTop(262));
+        assertEquals(222, Layout.sideFieldsTop(262));
+        // 翻页按钮再钉在分隔线之上，中间只留按钮自己的 1px 缝（BTN_STEP 里的那 1px）
+        assertEquals(Layout.sidePageDividerTop(262) - Sidebar.BTN_STEP, Layout.sidePageBtnTop(262));
+        assertEquals(192, Layout.sidePageBtnTop(262));
+        // 240 高：分隔线块顶 191、按钮顶边 170
+        assertEquals(191, Layout.sidePageDividerTop(240));
+        assertEquals(170, Layout.sidePageBtnTop(240));
+        // 191 高（分页最小高度）：输入块顶边 151、分隔线块顶 142、按钮顶边 121、底边 141
+        assertEquals(151, Layout.sideFieldsTop(191));
+        assertEquals(142, Layout.sidePageDividerTop(191));
+        assertEquals(121, Layout.sidePageBtnTop(191));
+        assertEquals(Layout.sidePageDividerTop(191), Layout.sidePageBtnTop(191) + Sidebar.BTN_H + 1);
+        assertEquals(Layout.sideFieldsTop(191), Layout.sidePageDividerTop(191) + Sidebar.DIV_H);
+    }
+
+    @Test
+    public void pagedLayoutFitsOnlyWhenFixedPartsPageButtonsAndFirstPageAllFit() {
+        // 最高页（固定区 + 分隔线 + 勾选三键）下边界 119；翻页键顶边 = height - 70
+        assertTrue(Layout.fitsPaged(235, 191, 235, 119, 1));
+        assertFalse(Layout.fitsPaged(235, 190, 235, 119, 1));
+        // 宽度不够与完整排版同一下限 235
+        assertFalse(Layout.fitsPaged(234, 191, 235, 119, 1));
+        // 页内容再高 1px 就压到翻页按钮（119 + 2 是下限，120 + 2 > 121）
+        assertFalse(Layout.fitsPaged(235, 191, 235, 120, 1));
+        // 状态行折太多行、右侧列表一行不剩时同样不显示
+        assertFalse(Layout.fitsPaged(235, 191, 235, 119, 15));
+    }
 }

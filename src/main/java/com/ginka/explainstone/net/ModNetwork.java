@@ -3,6 +3,7 @@ package com.ginka.explainstone.net;
 import java.util.ArrayList;
 
 import com.ginka.explainstone.Explainstone;
+import com.ginka.explainstone.logic.InteractionRadius;
 
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -85,7 +86,7 @@ public final class ModNetwork {
         if (world == null || world.isRemote) {
             return;
         }
-        double limitSq = 64.0D * 64.0D;
+        double limitSq = InteractionRadius.BROADCAST_DISTANCE_SQ;
         for (EntityPlayer raw : new ArrayList<EntityPlayer>(world.playerEntities)) {
             if (!(raw instanceof EntityPlayerMP)) {
                 continue;

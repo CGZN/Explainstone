@@ -18,17 +18,24 @@ import java.net.URL;
  *   <li>夹具是用 ffmpeg 生成的正弦波（无版权素材）：<br>
  *       {@code ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=6.5" -c:a libvorbis -q:a 0 -ac 1 sample-vorbis.ogg}<br>
  *       {@code ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=6.5" -c:a libopus -b:a 8k -ac 1 -application audio sample-opus.ogg}</li>
+ *   <li>过幅 Vorbis 夹具 {@code sample-vorbis-over.ogg}（过幅路径：固定余量 + 软限幅 + 真峰值）由
+ *       {@code sample-vorbis.ogg} 重编码生成：<br>
+ *       {@code ffmpeg -i sample-vorbis.ogg -af "volume=27dB" -c:a libvorbis -q:a 6 -y sample-vorbis-over.ogg}<br>
+ *       真峰值约 2.9（>1），环境变量 {@code EXPLAINSTONE_TEST_VORBIS_OVER} 可指向外部过幅文件。</li>
  * </ul>
  */
 public final class TestAudioSamples {
 
     public static final String ENV_VORBIS = "EXPLAINSTONE_TEST_OGG";
     public static final String ENV_OPUS = "EXPLAINSTONE_TEST_OPUS";
+    public static final String ENV_VORBIS_OVER = "EXPLAINSTONE_TEST_VORBIS_OVER";
 
     /** 内置 Opus 夹具的实际时长（ffprobe：6.5065 秒，取整到毫秒附近的整数毫秒值，容差 100 ms）。 */
     public static final long BUNDLED_OPUS_MS = 6506L;
     /** 内置 Vorbis 夹具的实际时长（ffprobe：6.500 秒）。 */
     public static final long BUNDLED_VORBIS_MS = 6500L;
+    /** 内置过幅 Vorbis 夹具的实际时长（由同一 6.5 秒源重编码，ffprobe：6.500 秒）。 */
+    public static final long BUNDLED_VORBIS_OVER_MS = 6500L;
 
     private TestAudioSamples() {
     }
@@ -41,6 +48,11 @@ public final class TestAudioSamples {
     /** Opus 样本：环境变量优先，否则内置夹具。 */
     public static File opus() {
         return sample(ENV_OPUS, "/audio/sample-opus.ogg");
+    }
+
+    /** 过幅 Vorbis 样本（真峰值 >1）：环境变量优先，否则内置夹具。 */
+    public static File vorbisOver() {
+        return sample(ENV_VORBIS_OVER, "/audio/sample-vorbis-over.ogg");
     }
 
     /** 这一项是不是由环境变量指定的外部文件（判定"没有外部基准时长"时用）。 */

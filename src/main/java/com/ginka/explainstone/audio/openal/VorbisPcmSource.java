@@ -3,15 +3,18 @@ package com.ginka.explainstone.audio.openal;
 import java.io.IOException;
 
 import com.ginka.explainstone.audio.AudioException;
+import com.ginka.explainstone.audio.PcmPlaybackScale;
+import com.ginka.explainstone.audio.PcmSoftClip;
 import com.ginka.explainstone.audio.PcmSource;
-import com.jcraft.jogg.Packet;
-import com.jcraft.jogg.Page;
-import com.jcraft.jogg.StreamState;
-import com.jcraft.jogg.SyncState;
-import com.jcraft.jorbis.Block;
-import com.jcraft.jorbis.Comment;
-import com.jcraft.jorbis.DspState;
-import com.jcraft.jorbis.Info;
+import com.ginka.explainstone.audio.TruePeakSource;
+import com.ginka.explainstone.audio.jcraft.jogg.Packet;
+import com.ginka.explainstone.audio.jcraft.jogg.Page;
+import com.ginka.explainstone.audio.jcraft.jogg.StreamState;
+import com.ginka.explainstone.audio.jcraft.jogg.SyncState;
+import com.ginka.explainstone.audio.jcraft.jorbis.Block;
+import com.ginka.explainstone.audio.jcraft.jorbis.Comment;
+import com.ginka.explainstone.audio.jcraft.jorbis.DspState;
+import com.ginka.explainstone.audio.jcraft.jorbis.Info;
 
 /**
  * 增量式 Ogg Vorbis 解码：一次只产出一块 PCM，不在内存里留整首歌。
@@ -21,7 +24,15 @@ import com.jcraft.jorbis.Info;
  *
  * <p>线程安全：**不是**线程安全的。只在一个流自己的解码线程（或分析线程）里用。
  */
-final class VorbisPcmSource implements PcmSource {
+final class VorbisPcmSource implements PcmSource, TruePeakSource, PcmPlaybackScale {
+
+    /**
+     * 量化前的固定余量：原始浮点先除以它再写成 16 位 PCM，{@link OpenAlTrack} 在 AL 增益上乘回它。
+     *
+     * <p>与 Opus 侧共用 {@link PcmPlaybackScale#HEADROOM_SCALE}（4.0）：3 倍过幅素材在 16 位里保持线性，
+     * 超过 3.8 的极端样本由 {@link PcmSoftClip} 的 tanh 拐点兜底。
+     */
+    static final float PLAYBACK_SCALE = PcmPlaybackScale.HEADROOM_SCALE;
 
     /** 一次向解码器要的输入字节数。 */
     private static final int INPUT_CHUNK = 4096;
@@ -32,6 +43,20 @@ final class VorbisPcmSource implements PcmSource {
      * 不会出现"写不下只好丢样本"（那会造成听感上的爆音，比多占几十 KB 糟得多）。
      */
     private static final int PENDING_CAPACITY = 128 * 1024;
+
+    /**
+     * setup 头里单个 codebook 条目数上限。
+     *
+     * <p>JOrbis 0.0.17 会直接按 24 位字段分配 \u0060new int[entries]\u0060：畸形 setup 头写 0xFFFFFF
+     * 就能诱导它一次申请 64MB；多本 codebook 叠加会拖死堆。这里在交给 JOrbis 之前先做边界校验。
+     */
+    private static final int MAX_CODEBOOK_ENTRIES = 1 << 20;
+    /** 全部 codebook 声明条目总数上限（正常素材的实测值在 5 千以内）。 */
+    private static final long MAX_TOTAL_CODEBOOK_ENTRIES = 1L << 22;
+    /** codebook 维度上限（规范字段是 16 位；0 会让 maptype1_quantvals 失控，过大只是浪费循环）。 */
+    private static final int MAX_CODEBOOK_DIM = 1 << 10;
+    /** 全部 codebook lookup 量化值总数上限（quantlist 数组元素数）。 */
+    private static final long MAX_TOTAL_QUANT_VALUES = 1L << 22;
 
     private final byte[] ogg;
     private final SyncState syncState = new SyncState();
@@ -44,6 +69,8 @@ final class VorbisPcmSource implements PcmSource {
     private final Block block;
 
     private final byte[] pending = new byte[PENDING_CAPACITY];
+    /** 量化前真实浮点峰值（按输出帧累计，允许 > 1）。 */
+    private float truePeak;
     private int pendingLength;
     private int pendingRead;
 
@@ -75,12 +102,23 @@ final class VorbisPcmSource implements PcmSource {
                 // 继续 packetout 会把那个音频包读出来又丢掉（开头少一个 block，约 46ms）。
                 // 剩下的包留给 decodeMore 的 packetout 取。
                 while (headerPackets < 3) {
-                    if (streamState.packetout(packet) == 0) {
+                    int result = streamState.packetout(packet);
+                    if (result == 0) {
                         break;
                     }
-                    if (info.synthesis_headerin(comment, packet) < 0) {
+                    if (result < 0) {
                         throw new AudioException(AudioException.Kind.CORRUPT,
-                            "Vorbis 头部包不成立");
+                            "Vorbis 头部包不完整");
+                    }
+                    checkHeaderPacket(headerPackets);
+                    try {
+                        if (info.synthesis_headerin(comment, packet) < 0) {
+                            throw new AudioException(AudioException.Kind.CORRUPT,
+                                "Vorbis 头部包不成立");
+                        }
+                    } catch (RuntimeException e) {
+                        throw new AudioException(AudioException.Kind.CORRUPT,
+                            "Vorbis 头部包不成立", e);
                     }
                     headerPackets++;
                 }
@@ -92,8 +130,13 @@ final class VorbisPcmSource implements PcmSource {
 
         this.dspState = new DspState();
         this.block = new Block(dspState);
-        dspState.synthesis_init(info);
-        block.init(dspState);
+        try {
+            dspState.synthesis_init(info);
+            block.init(dspState);
+        } catch (RuntimeException e) {
+            throw new AudioException(AudioException.Kind.CORRUPT,
+                "Vorbis 解码器初始化失败", e);
+        }
         this.channels = info.channels;
         this.sampleRate = info.rate;
         if (channels <= 0 || sampleRate <= 0) {
@@ -170,36 +213,285 @@ final class VorbisPcmSource implements PcmSource {
 
     /** 把当前包合成进 pending。写不下就直接停——容量按"单包上限的四倍"给的，正常不会发生。 */
     private void synthesize(Packet dataPacket) {
-        if (block.synthesis(dataPacket) != 0) {
-            return;
-        }
-        // 这个版本的 jorbis 里 Block.synthesis 不负责送进 DspState，必须显式 blockin，
-        // 否则 pcmout 永远返回 0（解出 0 字节）
-        dspState.synthesis_blockin(block);
-        float[][][] pcm = new float[1][][];
-        int[] index = new int[channels];
-        int samples;
-        while ((samples = dspState.synthesis_pcmout(pcm, index)) > 0) {
-            int needed = samples * channels * 2;
-            if (pendingLength + needed > pending.length) {
-                // 理论上到不了这里；到了也只可能发生在畸形文件上，宁可少解一包也不越界
-                dspState.synthesis_read(samples);
-                break;
+        try {
+            if (block.synthesis(dataPacket) != 0) {
+                return;
             }
-            for (int i = 0; i < samples; i++) {
-                for (int channelIndex = 0; channelIndex < channels; channelIndex++) {
-                    float sample = pcm[0][channelIndex][index[channelIndex] + i];
-                    int scaled = (int) (sample * 32767f);
-                    if (scaled > 32767) {
-                        scaled = 32767;
-                    } else if (scaled < -32768) {
-                        scaled = -32768;
+            // 这个版本的 jorbis 里 Block.synthesis 不负责送进 DspState，必须显式 blockin，
+            // 否则 pcmout 永远返回 0（解出 0 字节）
+            dspState.synthesis_blockin(block);
+            float[][][] pcm = new float[1][][];
+            int[] index = new int[channels];
+            int samples;
+            while ((samples = dspState.synthesis_pcmout(pcm, index)) > 0) {
+                int needed = samples * channels * 2;
+                if (pendingLength + needed > pending.length) {
+                    // 理论上到不了这里；到了也只可能发生在畸形文件上，宁可少解一包也不越界
+                    dspState.synthesis_read(samples);
+                    break;
+                }
+                for (int i = 0; i < samples; i++) {
+                    for (int channelIndex = 0; channelIndex < channels; channelIndex++) {
+                        float sample = pcm[0][channelIndex][index[channelIndex] + i];
+                        float magnitude = Math.abs(sample);
+                        if (magnitude > truePeak) {
+                            truePeak = magnitude;
+                        }
+                        writeRawSample16(pending, pendingLength, sample);
+                        pendingLength += 2;
                     }
-                    pending[pendingLength++] = (byte) (scaled & 0xFF);
-                    pending[pendingLength++] = (byte) ((scaled >> 8) & 0xFF);
+                }
+                dspState.synthesis_read(samples);
+            }
+        } catch (RuntimeException e) {
+            // 中途撞到坏包：按 PcmSource 约定抛 RuntimeException，上层（ChunkProducer / DecodeAnalyzer）
+            // 统一按"这首播完了 / 文件损坏"处理；与 OpusPcmSource 的 IllegalStateException 同口径
+            throw new IllegalStateException("Vorbis 解码失败", e);
+        }
+    }
+
+    // ------------------------------------------------------------------ 头部边界校验
+
+    /**
+     * 在把头部包交给 JOrbis 之前先校验结构。
+     *
+     * <p>0.0.17 的 Comment.unpack / StaticCodeBook.unpack 直接相信头里的 32 位长度与 24 位条目数，
+     * 畸形头（几十字节）就能让它按声明去分配 GB 级数组或长时间循环。这里只做边界拒绝，不替代 JOrbis
+     * 的解析：合法文件照旧交给它，越界 / 结构不成立的直接按 CORRUPT 拒绝。
+     *
+     * @param headerIndex 0 = 标识头（type 1）、1 = 注释头（type 3）、2 = setup 头（type 5）
+     */
+    private void checkHeaderPacket(int headerIndex) throws AudioException {
+        byte[] base = packet.packet_base;
+        int start = packet.packet;
+        int length = packet.bytes;
+        if (base == null || start < 0 || length < 0 || start > base.length - length) {
+            throw corruptHeader("Vorbis 头部包越界");
+        }
+        int expectedType = headerIndex * 2 + 1;
+        if (length < 7 || (base[start] & 0xFF) != expectedType || !isVorbisMagic(base, start + 1)) {
+            throw corruptHeader("Vorbis 头部包类型不成立");
+        }
+        if (headerIndex == 0 && length < 30) {
+            throw corruptHeader("Vorbis 标识头太短");
+        }
+        if (headerIndex == 1) {
+            checkCommentHeader(base, start + 7, start + length);
+        } else if (headerIndex == 2) {
+            checkSetupHeader(base, start + 7, start + length);
+        }
+    }
+
+    /** 注释头：vendor / 每条评论的长度都必须落在包内，评论条数不能脱离剩余字节。 */
+    private static void checkCommentHeader(byte[] data, int offset, int end) throws AudioException {
+        int pos = offset;
+        requireRemaining(pos, 4, end);
+        long vendorLength = readU32(data, pos);
+        pos += 4;
+        if (vendorLength > (long) (end - pos) - 5L) {
+            throw corruptHeader("Vorbis 注释头的 vendor 长度越界");
+        }
+        pos += (int) vendorLength;
+        requireRemaining(pos, 5, end);
+        long comments = readU32(data, pos);
+        pos += 4;
+        if (comments > (long) (end - pos - 1) / 4L) {
+            throw corruptHeader("Vorbis 注释头的评论条数越界");
+        }
+        for (long i = 0; i < comments; i++) {
+            requireRemaining(pos, 4, end);
+            long commentLength = readU32(data, pos);
+            pos += 4;
+            if (commentLength > (long) (end - pos) - 1L) {
+                throw corruptHeader("Vorbis 注释头的评论长度越界");
+            }
+            pos += (int) commentLength;
+        }
+        requireRemaining(pos, 1, end);
+        if ((data[pos] & 0x01) == 0) {
+            throw corruptHeader("Vorbis 注释头缺少 framing 位");
+        }
+    }
+
+    /**
+     * setup 头：先只读 codebook 段（分配全发生在那里），校验 sync、维度、条目数、lookup 类型与
+     * 量化表规模；总量超过上限就拒绝。后续 floor / residue / mapping / mode 的字段都不驱动大数组分配，
+     * 留给 JOrbis 自己解析。
+     */
+    private static void checkSetupHeader(byte[] data, int offset, int end) throws AudioException {
+        BitCursor bits = new BitCursor(data, offset, end);
+        int bookCount = bits.read(8) + 1;
+        long totalEntries = 0L;
+        long totalQuantValues = 0L;
+        for (int book = 0; book < bookCount; book++) {
+            if (bits.read(24) != 0x564342) {
+                throw corruptHeader("Vorbis setup 头的 codebook 同步字不成立");
+            }
+            int dim = bits.read(16);
+            int entries = bits.read(24);
+            if (dim <= 0 || dim > MAX_CODEBOOK_DIM || entries <= 0 || entries > MAX_CODEBOOK_ENTRIES) {
+                throw corruptHeader("Vorbis setup 头的 codebook 规模越界");
+            }
+            totalEntries += entries;
+            if (totalEntries > MAX_TOTAL_CODEBOOK_ENTRIES) {
+                throw corruptHeader("Vorbis setup 头的 codebook 条目总数越界");
+            }
+            int ordered = bits.read(1);
+            if (ordered == 0) {
+                int sparse = bits.read(1);
+                for (int i = 0; i < entries; i++) {
+                    if (sparse != 0) {
+                        int present = bits.read(1);
+                        if (present != 0) {
+                            bits.read(5);
+                        }
+                    } else {
+                        bits.read(5);
+                    }
+                }
+            } else if (ordered == 1) {
+                bits.read(5);
+                int filled = 0;
+                int iterations = 0;
+                while (filled < entries) {
+                    if (++iterations > entries + 64) {
+                        throw corruptHeader("Vorbis setup 头存在异常长的定长码表");
+                    }
+                    int count = bits.read(ilog(entries - filled));
+                    filled += count;
+                    if (filled > entries) {
+                        throw corruptHeader("Vorbis setup 头的定长码表越界");
+                    }
+                }
+            } else {
+                throw corruptHeader("Vorbis setup 头的 codebook 有序标志不成立");
+            }
+            int lookupType = bits.read(4);
+            if (lookupType > 2) {
+                throw corruptHeader("Vorbis setup 头的 codebook lookup 类型不成立");
+            }
+            if (lookupType != 0) {
+                bits.read(32);
+                bits.read(32);
+                int valueBits = bits.read(4) + 1;
+                bits.read(1);
+                long quantValues = lookupType == 1
+                    ? mapType1QuantValues(entries, dim) : (long) entries * (long) dim;
+                if (quantValues <= 0L || quantValues > MAX_TOTAL_QUANT_VALUES) {
+                    throw corruptHeader("Vorbis setup 头的量化表规模越界");
+                }
+                totalQuantValues += quantValues;
+                if (totalQuantValues > MAX_TOTAL_QUANT_VALUES) {
+                    throw corruptHeader("Vorbis setup 头的量化表总数越界");
+                }
+                if (!bits.skip(quantValues * (long) valueBits)) {
+                    throw corruptHeader("Vorbis setup 头不完整");
                 }
             }
-            dspState.synthesis_read(samples);
+        }
+    }
+
+    private static long mapType1QuantValues(int entries, int dim) throws AudioException {
+        long vals = (long) Math.floor(Math.pow(entries, 1.0D / dim));
+        if (vals < 1L) {
+            vals = 1L;
+        }
+        for (int attempt = 0; attempt < 64; attempt++) {
+            long low = powCapped(vals, dim);
+            long high = powCapped(vals + 1L, dim);
+            if (low <= entries && high > entries) {
+                return vals;
+            }
+            if (low > entries) {
+                vals--;
+            } else {
+                vals++;
+            }
+            if (vals <= 0L) {
+                throw corruptHeader("Vorbis setup 头无法推出量化表大小");
+            }
+        }
+        throw corruptHeader("Vorbis setup 头无法推出量化表大小");
+    }
+
+    private static long powCapped(long base, int exponent) {
+        long result = 1L;
+        for (int i = 0; i < exponent; i++) {
+            if (base != 0L && result > Long.MAX_VALUE / base) {
+                return Long.MAX_VALUE;
+            }
+            result *= base;
+            if (result > (1L << 40)) {
+                return 1L << 40;
+            }
+        }
+        return result;
+    }
+
+    private static int ilog(int value) {
+        int bits = 0;
+        while (value > 0) {
+            bits++;
+            value >>>= 1;
+        }
+        return bits;
+    }
+
+    private static void requireRemaining(int pos, int needed, int end) throws AudioException {
+        if (pos > end || needed < 0 || needed > end - pos) {
+            throw corruptHeader("Vorbis 头部包不完整");
+        }
+    }
+
+    private static long readU32(byte[] data, int offset) {
+        return (data[offset] & 0xFFL)
+            | ((data[offset + 1] & 0xFFL) << 8)
+            | ((data[offset + 2] & 0xFFL) << 16)
+            | ((data[offset + 3] & 0xFFL) << 24);
+    }
+
+    private static boolean isVorbisMagic(byte[] data, int offset) {
+        return data[offset] == 'v' && data[offset + 1] == 'o' && data[offset + 2] == 'r'
+            && data[offset + 3] == 'b' && data[offset + 4] == 'i' && data[offset + 5] == 's';
+    }
+
+    private static AudioException corruptHeader(String message) {
+        return new AudioException(AudioException.Kind.CORRUPT, message);
+    }
+
+    /** Vorbis 位流（LSB-first）的最小只读游标，只用于头部边界预检。 */
+    private static final class BitCursor {
+        private final byte[] data;
+        private final int endBit;
+        private long bit;
+
+        BitCursor(byte[] data, int startByte, int endByte) {
+            this.data = data;
+            this.endBit = endByte * 8;
+            this.bit = (long) startByte * 8L;
+        }
+
+        /** 读 {@code bits} 位（最多 32 位，与 jogg Buffer.read 的上限一致）；越界直接按 CORRUPT 拒绝。 */
+        int read(int bits) throws AudioException {
+            if (bits < 0 || bits > 32 || bit + bits > endBit) {
+                throw corruptHeader("Vorbis setup 头不完整");
+            }
+            int value = 0;
+            for (int i = 0; i < bits; i++) {
+                int b = (data[(int) (bit >> 3)] >> (int) (bit & 7)) & 1;
+                value |= b << i;
+                bit++;
+            }
+            return value;
+        }
+
+        /** 跳过 {@code count} 位；越界返回 false。 */
+        boolean skip(long count) {
+            if (count < 0L || bit + count > endBit) {
+                return false;
+            }
+            bit += count;
+            return true;
         }
     }
 
@@ -220,5 +512,20 @@ final class VorbisPcmSource implements PcmSource {
     @Override
     public void close() {
         // 故意留空
+    }
+
+    /** 把原始浮点样本经固定余量 + 软限幅 + 16 位量化写入（包内单测直接断言）。 */
+    static void writeRawSample16(byte[] out, int offset, float raw) {
+        PcmSoftClip.writeSample16(out, offset, raw / PLAYBACK_SCALE);
+    }
+
+    @Override
+    public float truePeak() {
+        return truePeak;
+    }
+
+    @Override
+    public float playbackScale() {
+        return PLAYBACK_SCALE;
     }
 }

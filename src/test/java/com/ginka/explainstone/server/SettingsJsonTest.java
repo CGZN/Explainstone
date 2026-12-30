@@ -33,20 +33,32 @@ public class SettingsJsonTest {
 
     private File originalConfigDir;
     private Path tempDir;
+    private ManualTasks.ManualQueue queue;
 
     @Before
     public void setUp() throws Exception {
         originalConfigDir = Explainstone.configDir;
         tempDir = Files.createTempDirectory("explainstone-settings");
         Explainstone.configDir = tempDir.toFile();
+        queue = new ManualTasks.ManualQueue();
+        ServerSettings.setTaskQueueForTest(queue);
         ServerSettings.reset();
     }
 
     @After
     public void tearDown() throws Exception {
-        Explainstone.configDir = originalConfigDir;
+        ServerSettings.setTaskQueueForTest(null);
         ServerSettings.reset();
+        Explainstone.configDir = originalConfigDir;
         delete(tempDir.toFile());
+    }
+
+    /** 异步加载的一次完整收口：入队 → 后台任务读盘 → 主线程应用（与启动后的 tick 同构）。 */
+    private void reload() {
+        ServerSettings.reset();
+        ServerSettings.loadAsync();
+        queue.runAll();
+        ServerSettings.applyLoaded();
     }
 
     @Test
@@ -157,6 +169,7 @@ public class SettingsJsonTest {
     /** 文件不存在：写一份默认的 `settings.json` 出来（管理员第一次打开就知道有哪些字段）。 */
     @Test
     public void missingFileIsWrittenWithDefaults() throws Exception {
+        reload();
         assertEquals(DropCapacity.DEFAULT_BYTES, ServerSettings.bytes());
         File file = new File(configDir(), "settings.json");
         assertTrue("首次读取应该落一份默认文件：" + file.getAbsolutePath(), file.isFile());
@@ -180,7 +193,7 @@ public class SettingsJsonTest {
         File legacy = new File(configDir(), "limit.json");
         assertTrue(configDir().isDirectory() || configDir().mkdirs());
         Files.write(legacy.toPath(), legacyJson.getBytes(StandardCharsets.UTF_8));
-        ServerSettings.reset();
+        reload();
 
         assertEquals(2147483648L, ServerSettings.bytes());
         assertEquals(123456789L, ServerSettings.storeBytes());
@@ -193,7 +206,7 @@ public class SettingsJsonTest {
         assertEquals("迁移不改内容（注释与旧字段都留着）", legacyJson,
             new String(Files.readAllBytes(settings.toPath()), StandardCharsets.UTF_8));
 
-        ServerSettings.reset();
+        reload();
         assertEquals("再次读取仍从 settings.json 取到同一个值", 2147483648L, ServerSettings.bytes());
         assertEquals(3, ServerSettings.hashThreads());
     }
@@ -206,7 +219,7 @@ public class SettingsJsonTest {
             "{ \"dropLimitBytes\": 2147483648 }".getBytes(StandardCharsets.UTF_8));
         Files.write(new File(configDir(), "settings.json").toPath(),
             "{ \"dropLimitBytes\": 3221225472 }".getBytes(StandardCharsets.UTF_8));
-        ServerSettings.reset();
+        reload();
 
         assertEquals(3221225472L, ServerSettings.bytes());
         assertTrue("旧文件留着不删", new File(configDir(), "limit.json").isFile());
@@ -252,7 +265,7 @@ public class SettingsJsonTest {
         File dir = configDir();
         assertTrue(dir.isDirectory() || dir.mkdirs());
         Files.write(new File(dir, "settings.json").toPath(), json.getBytes(StandardCharsets.UTF_8));
-        ServerSettings.reset();
+        reload();
     }
 
     private static void delete(File file) {

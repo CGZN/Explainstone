@@ -82,6 +82,19 @@ public class GainBudgetTest {
         assertEquals(1.0F, weighted, 1e-3F);
     }
 
+    /** 过幅素材（量化前真实峰值 >1）按峰值归一后，truePeak * gain 严格不超过 1（V107 口径）。 */
+    @Test
+    public void overdrivenPeakKeepsTruePeakTimesGainUnderUnity() {
+        float[] peaks = new float[] {3.048f, 3.044f, 1.470f, 1.358f, 1.260f};
+        for (float peak : peaks) {
+            float[] gains = GainBudget.gains(new double[] {1.0}, new float[] {peak}, 1f, 1.0f);
+            assertTrue("gain 应大于 0", gains[0] > 0f);
+            assertTrue("truePeak * gain 不得超过 1（peak=" + peak + "）",
+                (double) gains[0] * peak <= 1.0D);
+            assertEquals("应在 1.0 附近", 1.0D, (double) gains[0] * peak, 1.0e-5D);
+        }
+    }
+
     /** 安静素材不参与压缩时，加权总峰值应当小于 1（此时还留着余量）。 */
     @Test
     public void uncompressedTotalStaysBelowUnity() {

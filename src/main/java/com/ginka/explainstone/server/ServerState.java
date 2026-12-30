@@ -38,6 +38,15 @@ public final class ServerState {
 
     /** 由 {@code Explainstone#serverStopping} 调用；任何一段失败都不影响后面几段。 */
     public static void reset() {
+        // 推进代次前先把待写盘的内容落完：写队列任务携带取走时的代次，先推进会把停服前
+        // 最后一批"立即落盘"的索引变更当成旧代次任务丢掉（决策 DN 口径与 CatalogPersistence.reset 一致）
+        try {
+            CatalogPersistence.flushPendingWrites();
+        } catch (RuntimeException e) {
+            Log.error("server reset: flush pending writes failed", e);
+        }
+        // 统一会话代次（决策 DN）：先推进再清理任何子系统，旧代次的后台任务随后一律作废
+        ServerSessionEpoch.advance();
         try {
             UploadStore.reset();
         } catch (RuntimeException e) {

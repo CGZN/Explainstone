@@ -155,7 +155,7 @@ public final class DownloadJob {
             fail("分片长度不符：第 " + index + " 片应为 " + expectedLength + "，实际 " + length);
             return false;
         }
-        if ((long) receivedBytes + (long) length > totalBytes) {
+        if (receivedBytes + (long) length > totalBytes) {
             fail("累计字节超限：已收 " + receivedBytes + "，再收 " + length
                 + " 超过总长 " + totalBytes);
             return false;

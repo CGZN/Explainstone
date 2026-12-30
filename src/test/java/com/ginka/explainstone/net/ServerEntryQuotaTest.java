@@ -16,7 +16,8 @@ import com.ginka.explainstone.testutil.SourceTree;
 
 /**
  * 服务端入口的额度契约：{@code server/ServerPackets} 的每个 C→S 落点都必须扣某一种额度
- * （直接写 {@code ChunkBudget.allow*}，或交给 {@code PacketSpeakerAction.apply} 在 handle 开头扣）。
+ * （直接写 {@code ChunkBudget.allow*}、畸形分支交给 {@code dropMalformed} 在内部补扣，
+ * 或交给 {@code PacketSpeakerAction.apply} 在 handle 开头扣）。
  *
  * <p>与 {@code arch.ImportRulesTest} 同理：这里读源码文本，不启动服务端。新增一个 C→S 包时
  * 忘了扣额度，在一个人就能刷满主线程的网络入口上是回归；让它当场红，而不是等审计。
@@ -44,6 +45,7 @@ public class ServerEntryQuotaTest {
             + new File(".").getAbsolutePath(), blocks.size() >= 10);
         for (String block : blocks) {
             boolean guarded = block.contains("ChunkBudget.allow")
+                || block.contains("dropMalformed(player,")
                 || block.contains("PacketSpeakerAction.apply(");
             assertTrue("有 C→S 落点没有扣额度：" + block.substring(0, Math.min(120, block.length())),
                 guarded);

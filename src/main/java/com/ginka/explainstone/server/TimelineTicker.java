@@ -121,7 +121,7 @@ public final class TimelineTicker {
             }
             if (CatalogStore.isTrusted() && !CatalogStore.hasTrack(playingName)) {
                 Log.warn("曲目已不在目录，停止播放 pos=" + tile.getPos()
-                    + " name=" + playingName + " reason=catalog-missing");
+                    + " name=" + playingName + " why=catalog-missing");
                 tile.stop(now);
                 world.setBlockState(tile.getPos(),
                     state.withProperty(SpeakerBlock.PLAYING, Boolean.FALSE), 3);

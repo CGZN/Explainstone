@@ -19,7 +19,7 @@ import com.ginka.explainstone.util.Log;
  * <p>**为什么要有**：`store/` 是普通目录，实测有人当垃圾清过。清掉之后条目还挂在列表里，
  * 客户端点一次白等一次超时，症状是"列表里有歌、点下去没声音"，而管理员往往很久之后才发现。
  *
- * <p>**多久跑一次**：每 {@code CatalogStore.AUDIT_EVERY_SCANS} 次重扫（默认单人 5 秒、专用服 10 秒，
+ * <p>**多久跑一次**：每 {@code CatalogScanner.AUDIT_EVERY_SCANS} 次重扫（默认单人 5 秒、专用服 10 秒，
  * 随 {@code scanIntervalSeconds} 按比例变长），启动时另有一次。判"在不在"用的是一次目录遍历
  * （`list()` 拿名字集合），不是逐条 `isFile()`：
  * 5000 首时前者是一趟 `readdir`、后者是 5000 次 `stat`。

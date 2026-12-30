@@ -23,11 +23,22 @@ import java.util.Set;
  */
 final class TrackFiles {
 
-    /** 只放"确认存在"的；不存在的另记一张集合，免得用 {@code null} 当值。 */
-    private static final Map<String, File> MEMO = new HashMap<String, File>();
-    private static final Set<String> MISSING = new HashSet<String>();
-    /** 建表时 {@link TrackLibrary#resolution()} 的值。 */
-    private static long resolution = Long.MIN_VALUE;
+    /** 按名记忆的文件表：与 TrackLibrary 的分辨率版本同生命周期，分辨率一变整表作废。 */
+    private static final class State {
+        /** 只放"确认存在"的；不存在的另记一张集合，免得用 {@code null} 当值。 */
+        final Map<String, File> memo = new HashMap<String, File>();
+        final Set<String> missing = new HashSet<String>();
+        /** 建表时 {@link TrackLibrary#resolution()} 的值。 */
+        long resolution = Long.MIN_VALUE;
+
+        void clear() {
+            memo.clear();
+            missing.clear();
+            resolution = Long.MIN_VALUE;
+        }
+    }
+
+    private static final State STATE = new State();
 
     private TrackFiles() {
     }
@@ -37,30 +48,28 @@ final class TrackFiles {
             return null;
         }
         long current = TrackLibrary.resolution();
-        if (current != resolution) {
-            clear();
-            resolution = current;
+        if (current != STATE.resolution) {
+            STATE.clear();
+            STATE.resolution = current;
         }
-        if (MISSING.contains(track)) {
+        if (STATE.missing.contains(track)) {
             return null;
         }
-        if (MEMO.containsKey(track)) {
-            return MEMO.get(track);
+        if (STATE.memo.containsKey(track)) {
+            return STATE.memo.get(track);
         }
         File file = TrackLibrary.fileOf(track);
         File resolved = file != null && file.isFile() ? file : null;
         if (resolved == null) {
-            MISSING.add(track);
+            STATE.missing.add(track);
         } else {
-            MEMO.put(track, resolved);
+            STATE.memo.put(track, resolved);
         }
         return resolved;
     }
 
     /** 目录变了（重扫 / 下载完成 / {@code /es reload}）：整份记忆作废。 */
     static void clear() {
-        MEMO.clear();
-        MISSING.clear();
-        resolution = Long.MIN_VALUE;
+        STATE.clear();
     }
 }

@@ -66,7 +66,7 @@ public class PacketOpenSpeaker implements IMessage {
         if (!Protocol.isSourceImplemented(source)) {
             Log.warn("入口拒收 player=" + player.getName()
                 + " pos=" + pos + " source=" + Protocol.nameOfSource(source)
-                + " reason=source-not-implemented");
+                + " why=source-not-implemented");
             player.sendMessage(new TextComponentTranslation("msg.explainstone.entry_disabled"));
             return false;
         }

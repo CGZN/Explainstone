@@ -14,7 +14,8 @@ import com.ginka.explainstone.media.TrackId;
  *       文件（有人直接拷进来的 `周杰伦 - 晴天.mp3`）本来就不可能被发送路径认出来；</li>
  *   <li>**体积**必须大于 0：0 字节的实体发出去就是一次注定失败的超时；</li>
  *   <li>**页头**要能认出 Vorbis / Opus（判据由 {@link AdmissionRules} 给，结论有三态：
- *       白等一次。</li>
+ *       {@code ACCEPT} / {@code REJECT} / {@code UNDECIDED}；读到 {@code UNDECIDED} 按
+ *       {@code SKIP_UNREADABLE} 跳过，不删不认领，留待下一轮，不算合格也不算不合格）。</li>
  * </ol>
  *
  * <p><b>不校验内容哈希与文件名是否一致</b>：那要整读一遍文件，几百首就是几十 GB 的 IO，而这条

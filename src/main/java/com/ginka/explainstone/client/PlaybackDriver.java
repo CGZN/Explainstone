@@ -15,8 +15,10 @@ import com.ginka.explainstone.audio.AudioBackend;
 import com.ginka.explainstone.audio.AudioException;
 import com.ginka.explainstone.audio.AudioTrack;
 import com.ginka.explainstone.audio.PreparedAudio;
+import com.ginka.explainstone.logic.LocalPlayability;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
+import com.ginka.explainstone.playback.PlaybackClock;
 import com.ginka.explainstone.playback.SeekPlan;
 import com.ginka.explainstone.util.Log;
 import com.ginka.explainstone.util.Threads;
@@ -28,8 +30,10 @@ import com.ginka.explainstone.util.Threads;
  * **"怎么让这一组出声"全在这里**：对账追赶、建源、曲末自愈、失败归因。
  *
  * <p>它**不持有播放调度状态**：音频后端与"是否挂起"都从参数进来，也不保存按曲目 / 方块区分的
- * 静态表（唯一的静态成员是投递后台读盘任务的 {@link #OPENER} 队列）。打开失败的冷却（按文件指纹 +
- * {@code RetryBackoff} 退避）记在 {@link SourceGroup} 上。
+ * 静态表；静态共享状态收拢在 {@code State} 单例（{@code STATE}）内：投递后台读盘任务的
+ * {@code OPENER} 队列、打开批次锁 {@code OPEN_LOCK}、在途批次表 {@code OPEN_BATCHES} 与计数
+ * {@code outstandingBatches}（打开批次的收尾记账，见决策 DN 与 DY）。
+ * 打开失败的冷却（按文件指纹 + {@code RetryBackoff} 退避）记在 {@link SourceGroup} 上。
  *
  * <p>线程：{@link #drive} 只在客户端主线程调用（{@code SpeakerPlayback.tick}）。后台打开时
  * 只有读盘 / 解容器的 {@link AsyncAudioBackend#prepareTrack} 在 {@code explainstone-open}
@@ -70,9 +74,13 @@ final class PlaybackDriver {
     private static final ExecutorService OPENER = Threads.single("explainstone-open");
 
     /** 在途批次表与计数（客户端主线程与后台线程共用）。 */
-    private static final Object OPEN_LOCK = new Object();
-    private static final Map<String, OpenBatch> OPEN_BATCHES = new HashMap<String, OpenBatch>();
-    private static int outstandingBatches;
+    private static final class State {
+        final Object OPEN_LOCK = new Object();
+        final Map<String, OpenBatch> OPEN_BATCHES = new HashMap<String, OpenBatch>();
+        int outstandingBatches;
+    }
+
+    private static final State STATE = new State();
 
     /** 一次后台 prepare 批次：同文件的多个等待者共用一次读盘 / 解容器。 */
     private static final class OpenBatch {
@@ -109,7 +117,10 @@ final class PlaybackDriver {
         OpenBatch batch;
     }
 
-    /** 共享准备结果的引用计数包装：所有等待者都作废 / 放弃后才真正 discard 一次。 */
+    /**
+     * 共享准备结果的引用计数包装：每个等待者持有一份引用，成功建源（openTrack 返回独立声源）与
+     * 失败 / 作废都必须释放自己那份；最后一个引用释放时才真正 discard 底层一次。
+     */
     private static final class SharedPrepared implements PreparedAudio {
         private final PreparedAudio delegate;
         private int refs;
@@ -126,6 +137,7 @@ final class PlaybackDriver {
 
         @Override
         public void discard() {
+            // 每个等待者只释放一次：取出待办与作废路径都会在锁内把 PendingOpen.prepared 置空
             boolean last = false;
             synchronized (this) {
                 if (refs > 0 && --refs == 0) {
@@ -157,11 +169,11 @@ final class PlaybackDriver {
         }
         OpenBatch batch = pending.batch;
         if (batch != null) {
-            synchronized (OPEN_LOCK) {
+            synchronized (STATE.OPEN_LOCK) {
                 if (batch.waiters.remove(pending) && batch.waiters.isEmpty()
-                    && OPEN_BATCHES.get(batch.key) == batch) {
+                    && STATE.OPEN_BATCHES.get(batch.key) == batch) {
                     // 已开始的批次仍留在单线程队列里占着在途名额，等它跑到时看到空等待者直接跳过
-                    OPEN_BATCHES.remove(batch.key);
+                    STATE.OPEN_BATCHES.remove(batch.key);
                 }
             }
         }
@@ -169,7 +181,7 @@ final class PlaybackDriver {
 
     /** 让这个方块的那一路流在音频层里跑起来，并跟上当前增益与位置。 */
     static void drive(AudioBackend backend, SourceGroup group, float gain, boolean suspended) {
-        drive(backend, group, gain, suspended, System.nanoTime() / 1000000L);
+        drive(backend, group, gain, suspended, PlaybackClock.nowMs());
     }
 
     /**
@@ -237,12 +249,13 @@ final class PlaybackDriver {
             group.pos.getZ() + 0.5D);
         if (!suspended) {
             group.audio.play();
+            logPlaybackStart(group, gain);
         }
 
         // 曲末：单曲循环就从头再来，否则等服务器换歌（决策 N）
         if (group.audio.isFinished()) {
             if (group.repeatOne) {
-                group.restart();
+                group.restart(nowMs);
                 group.finishedTicks = 0;
                 return;
             }
@@ -254,7 +267,7 @@ final class PlaybackDriver {
                 group.finishedTicks = 0;
                 Log.warn("曲目「" + group.track
                     + "」本设备已放完但服务端仍在播，从头重来一次");
-                group.restart();
+                group.restart(nowMs);
                 return;
             }
             blocked(group, "本文件已播完，等待服务器换歌");
@@ -280,6 +293,7 @@ final class PlaybackDriver {
         long startMs = 0L;
         boolean timedOut = false;
         String timeoutReason = null;
+        LocalPlayability.Failure timeoutFailure = null;
         synchronized (pending) {
             if (!pending.done) {
                 OpenBatch batch = pending.batch;
@@ -291,12 +305,14 @@ final class PlaybackDriver {
                     if (nowMs - pending.runningSinceMs > OPEN_TIMEOUT_MS) {
                         timedOut = true;
                         timeoutReason = "音频打开超时";
+                        timeoutFailure = LocalPlayability.Failure.OPEN_TIMEOUT;
                     } else {
                         return false;
                     }
                 } else if (nowMs - pending.requestedAtMs > QUEUE_TIMEOUT_MS) {
                     timedOut = true;
                     timeoutReason = "后台打开排队超时";
+                    timeoutFailure = LocalPlayability.Failure.QUEUE_TIMEOUT;
                 } else {
                     return false;
                 }
@@ -314,6 +330,7 @@ final class PlaybackDriver {
             // 看门狗：准备卡住也不能让这一组永远停在"打开中"——取消任务并按打开失败冷却
             cancelPendingOpen(group);
             blocked(group, timeoutReason);
+            group.noteOpenFailure(timeoutFailure);
             group.noteOpenFailed(nowMs);
             return false;
         }
@@ -325,18 +342,20 @@ final class PlaybackDriver {
         if (prepared == null) {
             group.dispose();
             blocked(group, "音频打开结果为空");
+            group.noteOpenFailure(LocalPlayability.Failure.EMPTY_PREPARE);
             group.noteOpenFailed(nowMs);
             return false;
         }
         // 起播点在投出后台任务那一 tick 已定死：准备期间 elapsedMs 照常前进但没出声，
         // 按它起播才不会把开头几十到几百毫秒当成"已播"跳过。
         boolean opened = openPrepared(prepared, group, startMs);
+        // 无论建源成功与否，这个等待者都消费掉了自己那份引用：成功时声源已持有独立解码流，
+        // 共享包装在最后一个等待者释放时才 discard 底层，不能只在失败路径释放
+        prepared.discard();
         if (!opened) {
-            prepared.discard();
             group.noteOpenFailed(nowMs);
             return false;
         }
-        // 成功建源：声源自己持有解码数据，PreparedAudio 只是"打开前的准备结果"，用完即可失去引用
         group.noteOpenSucceeded();
         return true;
     }
@@ -348,12 +367,13 @@ final class PlaybackDriver {
     private static void failOpen(SourceGroup group, Throwable error) {
         // 先收掉这一组（dispose 会清 blockedReason），再把原因写回去，别让失败原因记完就被抹掉
         group.dispose();
+        LocalPlayability.Failure failure = failureOf(error);
         if (error instanceof IOException) {
             String cause = describe((Exception) error);
             blocked(group, "打不开音频文件：" + cause);
-            // 失败原因留在组上：界面上的"正在播放"说的是服务端，本设备为什么不出声是另一回事。
-            // 没有它，这次失败就只剩日志里的一行 WARN，玩家在界面上看不出任何异样。
-            group.openFailureReason = cause;
+            // 本机轴记结构化的失败枚举（绑定代次 + 文件指纹），不再把自由文本当状态；
+            // 日志与 blockedReason 仍保留原文，方便排错。
+            group.noteOpenFailure(failure);
             // 打不开的若是缓存文件，说明盘上那份已不是它该有的内容（决策 AQ）。
             // 只有"内容解不开"才去怀疑文件；"这一版不支持"或读盘失败都不能删玩家的歌。
             if (error instanceof AudioException && ((AudioException) error).isCorrupt()) {
@@ -363,8 +383,33 @@ final class PlaybackDriver {
             // 声卡一侧彻底崩了时不要把客户端拖崩
             String cause = String.valueOf(error);
             blocked(group, "创建音频源失败：" + cause);
-            group.openFailureReason = cause;
+            group.noteOpenFailure(failure);
         }
+    }
+
+    /**
+     * 把打开阶段的异常归到受限的失败枚举：上层只按枚举显示与去重，不再看自由文本。
+     * 包级可见：单测直接核对每一种异常到枚举的映射。
+     */
+    static LocalPlayability.Failure failureOf(Throwable error) {
+        if (error instanceof AudioException) {
+            switch (((AudioException) error).kind()) {
+                case CORRUPT:
+                    return LocalPlayability.Failure.CORRUPT;
+                case UNSUPPORTED:
+                    return LocalPlayability.Failure.UNSUPPORTED;
+                case UNAVAILABLE:
+                    return LocalPlayability.Failure.DEVICE_UNAVAILABLE;
+                case IO:
+                    return LocalPlayability.Failure.IO;
+                default:
+                    return LocalPlayability.Failure.INTERNAL;
+            }
+        }
+        if (error instanceof IOException) {
+            return LocalPlayability.Failure.IO;
+        }
+        return LocalPlayability.Failure.INTERNAL;
     }
 
     /** 同文件去重键：路径 + 大小 + 修改时间（文件被替换后不与旧准备结果合并）。 */
@@ -374,15 +419,15 @@ final class PlaybackDriver {
 
     /** 在途批次的收尾记账（调用方持有 OPEN_LOCK）。 */
     private static void releaseBatchLocked(OpenBatch batch) {
-        if (OPEN_BATCHES.get(batch.key) == batch) {
-            OPEN_BATCHES.remove(batch.key);
+        if (STATE.OPEN_BATCHES.get(batch.key) == batch) {
+            STATE.OPEN_BATCHES.remove(batch.key);
         }
-        outstandingBatches = Math.max(0, outstandingBatches - 1);
+        STATE.outstandingBatches = Math.max(0, STATE.outstandingBatches - 1);
     }
 
     /** 后台 prepare 批次：读盘、解容器（不含任何 AL 调用），完成后把结果分给所有等待者。 */
     private static void runOpenBatch(final AsyncAudioBackend backend, final OpenBatch batch) {
-        synchronized (OPEN_LOCK) {
+        synchronized (STATE.OPEN_LOCK) {
             boolean anyLive = false;
             for (PendingOpen waiter : batch.waiters) {
                 if (!waiter.cancelled) {
@@ -402,12 +447,14 @@ final class PlaybackDriver {
         Throwable error = null;
         try {
             prepared = backend.prepareTrack(batch.file);
-        } catch (Exception e) {
-            // 只把常规失败（IO / 运行时异常）当作打开失败；Error 不吞（不进入退避重试）
-            error = e;
+        } catch (Throwable t) {
+            // Error（OOM / 断言 / 链接错误）也要走完下面的批次收尾与等待者通知，
+            // 否则在途名额和 OPEN_BATCHES 永久卡住，之后所有打开都报 QUEUE_FULL；
+            // 常规异常作为打开失败交给主线程，Error 在收尾后再抛回后台线程（不吞，不进入退避重试）
+            error = t;
         }
         List<PendingOpen> waiters;
-        synchronized (OPEN_LOCK) {
+        synchronized (STATE.OPEN_LOCK) {
             waiters = new ArrayList<PendingOpen>(batch.waiters);
             batch.waiters.clear();
             releaseBatchLocked(batch);
@@ -428,6 +475,7 @@ final class PlaybackDriver {
             } else if (prepared != null) {
                 Log.debug("后台打开任务已作废，丢弃已备好的结果 文件「" + batch.file.getName() + "」");
             }
+            rethrowIfFatal(error);
             return;
         }
         PreparedAudio shared = prepared == null ? null : new SharedPrepared(prepared, live);
@@ -442,7 +490,24 @@ final class PlaybackDriver {
                 waiter.prepared = shared;
                 waiter.error = error;
                 waiter.done = true;
+                // 单测按事件等"后台批次完成"（Test 里在 waiter 上 wait），不靠轮询 sleep
+                waiter.notifyAll();
             }
+        }
+        rethrowIfFatal(error);
+    }
+
+    /**
+     * 后台 prepare 抛出的 {@link Error} 在批次收尾、等待者通知之后再还给工作线程：
+     * 常规异常已经作为打开失败交给等待者，Error 不能被吞；其它非 Exception 的 Throwable
+     * 同样包成 RuntimeException。
+     */
+    private static void rethrowIfFatal(Throwable error) {
+        if (error instanceof Error) {
+            throw (Error) error;
+        }
+        if (error != null && !(error instanceof Exception)) {
+            throw new RuntimeException(error);
         }
     }
 
@@ -457,8 +522,8 @@ final class PlaybackDriver {
         final File file = group.file;
         final String key = openKeyOf(file);
         final OpenBatch batch;
-        synchronized (OPEN_LOCK) {
-            OpenBatch existing = OPEN_BATCHES.get(key);
+        synchronized (STATE.OPEN_LOCK) {
+            OpenBatch existing = STATE.OPEN_BATCHES.get(key);
             if (existing != null) {
                 // 同一个文件已经在准备：合并等待，不再多排一个后台任务
                 existing.waiters.add(pending);
@@ -466,19 +531,20 @@ final class PlaybackDriver {
                 group.pendingOpen = pending;
                 return;
             }
-            if (outstandingBatches >= MAX_PENDING_OPENS) {
+            if (STATE.outstandingBatches >= MAX_PENDING_OPENS) {
                 // 队头卡住 / 慢盘积压：明确拒绝这一次打开并进入冷却，不再把队列越堆越长
                 blocked(group, "后台打开排队已满（前一个任务可能卡住）");
+                group.noteOpenFailure(LocalPlayability.Failure.QUEUE_FULL);
                 group.noteOpenFailed(nowMs);
-                Log.warn("后台打开排队已满 batches=" + outstandingBatches
+                Log.warn("后台打开排队已满 batches=" + STATE.outstandingBatches
                     + " 曲目「" + group.track + "」");
                 return;
             }
             batch = new OpenBatch(key, file);
             batch.waiters.add(pending);
             pending.batch = batch;
-            OPEN_BATCHES.put(key, batch);
-            outstandingBatches++;
+            STATE.OPEN_BATCHES.put(key, batch);
+            STATE.outstandingBatches++;
             group.pendingOpen = pending;
         }
         try {
@@ -490,7 +556,7 @@ final class PlaybackDriver {
             });
         } catch (RejectedExecutionException e) {
             // 关停中：按打开失败处理（走冷却，不每 tick 重投）
-            synchronized (OPEN_LOCK) {
+            synchronized (STATE.OPEN_LOCK) {
                 releaseBatchLocked(batch);
                 batch.waiters.clear();
             }
@@ -498,6 +564,9 @@ final class PlaybackDriver {
             if (group.pendingOpen == pending) {
                 group.pendingOpen = null;
             }
+            // 执行器拒绝受理（客户端正在关停）：归入内部失败，仍按打开失败走冷却
+            group.noteOpenFailure(LocalPlayability.Failure.INTERNAL);
+            blocked(group, "后台打开任务被拒绝（客户端正在关闭）");
             group.noteOpenFailed(nowMs);
         }
     }
@@ -574,6 +643,21 @@ final class PlaybackDriver {
         Log.warn("曲目「" + group.track + "」本设备不出声：" + reason
             + "（gain=" + group.gain + " elapsed=" + group.elapsedMs
             + " pos=" + group.pos + "）");
+    }
+
+    /**
+     * 每次建源后首次实际播放打一行 info：真实浮点峰值与本次实际增益（V107 验收用）。
+     *
+     * <p>分析还没到位时先不打，等下一 tick 拿到摘要后再打，免得把保守占位值 1.0 当成 truePeak；
+     * 同一声源只打一次（重启 / 重新建源后 {@link SourceGroup#playbackLogged} 归零）。
+     */
+    private static void logPlaybackStart(SourceGroup group, float gain) {
+        if (group.playbackLogged || group.analysis == null) {
+            return;
+        }
+        group.playbackLogged = true;
+        Log.info("playback start name=" + group.track + " truePeak=" + group.analysis.peak
+            + " gain=" + gain);
     }
 
     /** 时长上报：服务端手上没有文件，曲末推进需要它（现由 index.ndjson 提供）。 */

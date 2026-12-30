@@ -11,10 +11,10 @@ import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.media.OpusHeadInfo;
 import com.ginka.explainstone.media.VorbisHeadInfo;
-import com.jcraft.jogg.Packet;
-import com.jcraft.jogg.Page;
-import com.jcraft.jogg.StreamState;
-import com.jcraft.jogg.SyncState;
+import com.ginka.explainstone.audio.jcraft.jogg.Packet;
+import com.ginka.explainstone.audio.jcraft.jogg.Page;
+import com.ginka.explainstone.audio.jcraft.jogg.StreamState;
+import com.ginka.explainstone.audio.jcraft.jogg.SyncState;
 
 /**
  * 一个 Ogg 文件：读进内存，认出编码，并能反复开出解码流。
@@ -182,7 +182,7 @@ public final class OggFile {
             throw OpusHead.errorOf(info);
         }
         // Vorbis 的标识头：与探针 / 时长解析共用完整 30 字节校验；不合格按解码异常类别抛出
-        if (length >= 1 && base[start] == 1
+        if (base[start] == 1
             && matches(base, start + 1, length - 1, "vorbis")) {
             VorbisHeadInfo info = VorbisHeadInfo.parse(base, start, length);
             if (info.isValid()) {

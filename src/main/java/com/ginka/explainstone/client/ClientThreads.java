@@ -18,11 +18,12 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  * 收在这里之后：
  * <ul>
  *   <li>{@link #postToMain(Runnable)} 是唯一入口：能调度就交给 {@code Minecraft.addScheduledTask}；
- *       实例为空时先排进 {@link #PENDING_MAIN}，等实例恢复后由 {@link #flushPending()} 按原顺序补投
+ *       实例为空时先排进待投队列，等实例恢复后由 {@link #flushPending()} 按原顺序补投
  *       （不静默丢任务；队列有上界，超出时记一行 WARN 再丢弃最旧的）；</li>
  *   <li>{@link #execute(ExecutorService, Runnable)} 是任务提交口子：默认交给各自线程池，单测可经
  *       {@code setSchedulerForTest} 换成手动队列 / 立即执行，不必靠真实线程与轮询 wait；</li>
- *   <li>{@link #reset()} 在换服 / 回主菜单时清掉 {@link #PENDING_MAIN} 里尚未投出的旧世界回调（由 {@code ClientSetup} 的 tick 调用；已交给 {@code Minecraft.addScheduledTask} 的任务清不到，见附录 G.9）。</li>
+ *   <li>{@link #reset()} 在换服 / 回主菜单时清掉待投队列里尚未投出的旧世界回调（由 {@code ClientSetup}
+ *       的 tick 调用；已交给 {@code Minecraft.addScheduledTask} 的任务清不到，见附录 G.9）。</li>
  * </ul>
  */
 @SideOnly(Side.CLIENT)
@@ -41,18 +42,24 @@ public final class ClientThreads {
     /** 排队中的主线程任务上限：防止 Minecraft 实例长期为空时无限增长。 */
     static final int MAX_PENDING_MAIN = 256;
 
-    private static final Object POST_LOCK = new Object();
-
-    private static final Queue<Runnable> PENDING_MAIN = new ConcurrentLinkedQueue<Runnable>();
-
-    private static volatile Scheduler scheduler;
-    private static volatile MainPoster mainPoster;
     /**
-     * 会话代次：{@link #reset()} 在换服 / 回主菜单时先递增它再清排队。投给主线程的任务在
-     * {@link #postToMain(Runnable)} 时捕获当时的代次，执行前发现代次变了就直接丢弃——
-     * 已经交给 {@code Minecraft.addScheduledTask} 的旧会话回调也拦得住（G9-C3）。
+     * 主线程投递的全部可变状态：排队、注入口子与会话代次同属一次客户端会话，
+     * 清理与换服时一起处理（排队读写都在 {@link #lock} 下）。
      */
-    private static volatile int sessionEpoch;
+    private static final class State {
+        final Object lock = new Object();
+        final Queue<Runnable> pending = new ConcurrentLinkedQueue<Runnable>();
+        volatile Scheduler scheduler;
+        volatile MainPoster mainPoster;
+        /**
+         * 会话代次：{@link #reset()} 在换服 / 回主菜单时先递增它再清排队。投给主线程的任务在
+         * {@link #postToMain(Runnable)} 时捕获当时的代次，执行前发现代次变了就直接丢弃——
+         * 已经交给 {@code Minecraft.addScheduledTask} 的旧会话回调也拦得住（G9-C3）。
+         */
+        volatile int sessionEpoch;
+    }
+
+    private static final State STATE = new State();
 
     private static final MainPoster DEFAULT_POSTER = new MainPoster() {
         @Override
@@ -70,24 +77,24 @@ public final class ClientThreads {
     }
 
     static void setSchedulerForTest(Scheduler value) {
-        scheduler = value;
+        STATE.scheduler = value;
     }
 
     static void setMainPosterForTest(MainPoster value) {
-        mainPoster = value;
+        STATE.mainPoster = value;
     }
 
     /** 单测清理：恢复真实线程池 / 真实主线程投递并清空排队任务。 */
     static void clearForTest() {
-        scheduler = null;
-        mainPoster = null;
-        PENDING_MAIN.clear();
-        sessionEpoch = 0;
+        STATE.scheduler = null;
+        STATE.mainPoster = null;
+        STATE.pending.clear();
+        STATE.sessionEpoch = 0;
     }
 
     /** 提交一个后台任务：单测可经注入的 {@link Scheduler} 接管（同步执行 / 手动队列）。 */
     static void execute(ExecutorService fallback, Runnable task) {
-        Scheduler hook = scheduler;
+        Scheduler hook = STATE.scheduler;
         if (hook != null) {
             hook.execute(fallback, task);
         } else {
@@ -99,36 +106,36 @@ public final class ClientThreads {
      * 把任务投回客户端主线程。
      *
      * <p>先在锁内把此前排队的任务按原顺序补投，再投新任务；仍然投不出去就排进
-     * {@link #PENDING_MAIN}（不静默丢），等 {@link #flushPending()} 或下一次投递再补。
+     * 待投队列（不静默丢），等 {@link #flushPending()} 或下一次投递再补。
      */
     static void postToMain(final Runnable task) {
         if (task == null) {
             return;
         }
-        // 代次在**投递时**捕获：reset() 之后这条任务若还在 Minecraft 调度队列 / PENDING_MAIN 里，
+        // 代次在**投递时**捕获：reset() 之后这条任务若还在 Minecraft 调度队列 / 待投队列里，
         // 执行前会因代次不符被丢弃，不会在下一个会话里操作旧世界的文件或界面（G9-C3）
-        final int epoch = sessionEpoch;
+        final int epoch = STATE.sessionEpoch;
         Runnable guarded = new Runnable() {
             @Override
             public void run() {
-                if (epoch != sessionEpoch) {
+                if (epoch != STATE.sessionEpoch) {
                     Log.debug("client main task dropped: stale session epoch=" + epoch
-                        + " current=" + sessionEpoch);
+                        + " current=" + STATE.sessionEpoch);
                     return;
                 }
                 task.run();
             }
         };
-        synchronized (POST_LOCK) {
-            MainPoster poster = mainPoster != null ? mainPoster : DEFAULT_POSTER;
+        synchronized (STATE.lock) {
+            MainPoster poster = STATE.mainPoster != null ? STATE.mainPoster : DEFAULT_POSTER;
             drain(poster);
-            if (!PENDING_MAIN.isEmpty()) {
-                PENDING_MAIN.add(guarded);
+            if (!STATE.pending.isEmpty()) {
+                STATE.pending.add(guarded);
                 trimOverflow();
                 return;
             }
             if (!poster.post(guarded)) {
-                PENDING_MAIN.add(guarded);
+                STATE.pending.add(guarded);
                 trimOverflow();
             }
         }
@@ -136,39 +143,39 @@ public final class ClientThreads {
 
     /** 客户端每 tick 调一次（{@code ClientSetup}）：Minecraft 实例可用时把排队的任务按顺序投出去。 */
     public static void flushPending() {
-        synchronized (POST_LOCK) {
-            drain(mainPoster != null ? mainPoster : DEFAULT_POSTER);
+        synchronized (STATE.lock) {
+            drain(STATE.mainPoster != null ? STATE.mainPoster : DEFAULT_POSTER);
         }
     }
 
     private static void drain(MainPoster poster) {
-        while (!PENDING_MAIN.isEmpty()) {
-            Runnable head = PENDING_MAIN.peek();
+        while (!STATE.pending.isEmpty()) {
+            Runnable head = STATE.pending.peek();
             if (head == null) {
-                PENDING_MAIN.poll();
+                STATE.pending.poll();
                 continue;
             }
             if (!poster.post(head)) {
                 return;
             }
-            PENDING_MAIN.poll();
+            STATE.pending.poll();
         }
     }
 
     private static void trimOverflow() {
-        while (PENDING_MAIN.size() > MAX_PENDING_MAIN) {
-            PENDING_MAIN.poll();
+        while (STATE.pending.size() > MAX_PENDING_MAIN) {
+            STATE.pending.poll();
             Log.warn("client main queue overflow: dropped oldest task (max=" + MAX_PENDING_MAIN + ")");
         }
     }
 
-    /** 换服 / 回主菜单：清掉 {@link #PENDING_MAIN} 里尚未投出的旧世界回调（已交给 Minecraft 调度或正在执行的不清）。 */
+    /** 换服 / 回主菜单：清掉待投队列里尚未投出的旧世界回调（已交给 Minecraft 调度或正在执行的不清）。 */
     public static void reset() {
-        synchronized (POST_LOCK) {
+        synchronized (STATE.lock) {
             // 先推进代次再清排队：已经投到 Minecraft 调度队列的旧回调也会在运行时被代次检查拦下
-            sessionEpoch++;
-            int dropped = PENDING_MAIN.size();
-            PENDING_MAIN.clear();
+            STATE.sessionEpoch++;
+            int dropped = STATE.pending.size();
+            STATE.pending.clear();
             if (dropped > 0) {
                 Log.debug("client main queue cleared on session reset dropped=" + dropped);
             }
@@ -177,6 +184,6 @@ public final class ClientThreads {
 
     /** 当前排队中的主线程任务数（单测断言用）。 */
     static int pendingMainCount() {
-        return PENDING_MAIN.size();
+        return STATE.pending.size();
     }
 }

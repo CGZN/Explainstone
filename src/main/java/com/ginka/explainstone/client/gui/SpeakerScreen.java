@@ -7,10 +7,14 @@ import com.ginka.explainstone.block.SpeakerBlock;
 import com.ginka.explainstone.client.ClientCatalog;
 import com.ginka.explainstone.client.ClientRefresh;
 import com.ginka.explainstone.client.ClientSpeakerCache;
+import com.ginka.explainstone.client.LocalStatusText;
+import com.ginka.explainstone.client.SpeakerPlayback;
 import com.ginka.explainstone.client.TrackLibrary;
 import com.ginka.explainstone.logic.RejectGate;
+import com.ginka.explainstone.playback.PlaybackClock;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.speaker.PlayMode;
+import com.ginka.explainstone.tile.SpeakerTileEntity;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
 
@@ -35,14 +39,18 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  * </ol>
  *
  * <p><b>布局</b>：动作全部在左栏（{@link Sidebar}），右侧只剩列表 + 状态行。左栏自上而下分四组：
- * 刷新 / 播放三键 → 勾选三键 → 提交 / 提交并播放 → 播放模式 / 新增音频文件。
+ * 全局刷新 / 播放三键 → 勾选三键 → 提交 / 提交并播放 → 播放模式 / 新增音频文件。
  *
  * <p>左栏按钮与文字使用原版尺寸（20px 高、9px 字，与 Esc 菜单的按钮同大），三连按钮铺满整列、
  * 与其它按钮左右边缘对齐；音量 / 范围在**左栏底部**；播放模式在「新增音频文件」之上
  * （左栏没有再加分隔线）。按钮列的位置由 {@link Sidebar} 算，内容区由 {@link Layout} 算，
  * 这个类只管"点下去做什么"。
  *
- * <p>不做的事：分页（Edit / Latest / NowPlaying 三合一）、本地独有曲目进列表、「应用更改」/
+ * <p><b>左栏分页</b>：完整左栏放得下时与上面完全一致；放不下时音量 / 范围与「全局刷新 +
+ * 播放三键」保持原状，分隔线后的三组各占一页，用音量输入框上方并排的「上一页 / 下一页」
+ * 切换；连分页也放不下时仍只画「窗口太小」。几何见 {@link Layout} 与 {@link Sidebar}。
+ *
+ * <p>不做的事：三模式界面（Edit / Latest / NowPlaying 三合一）、本地独有曲目进列表、「应用更改」/
  * 「加载当前播放列表」/「全部缓存」、冲突子页面、删除记录提示。完整界面见 PLAN 的 U13。
  */
 @SideOnly(Side.CLIENT)
@@ -66,6 +74,23 @@ public class SpeakerScreen extends GuiScreen {
     private static final int BTN_ADD_AUDIO = 10;
     /** 播放模式切换（顺序 / 单曲循环）：在左栏、「新增音频文件」之上。 */
     private static final int BTN_MODE = 11;
+    /** 左栏分页：上一页 / 下一页（只在完整左栏放不下、改用分页时出现）。 */
+    private static final int BTN_PAGE_PREV = 12;
+    private static final int BTN_PAGE_NEXT = 13;
+
+    /** 左栏分页的页数：分隔线后的三组各一页（勾选三键 / 提交两键 / 播放模式与新增音频文件）。 */
+    private static final int PAGE_COUNT = 3;
+    /**
+     * 完整左栏（不分页）的下边界：8 行按钮格 + 3 条分隔线 = 221（{@code SidebarTest} 钉着它）。
+     */
+    private static final int FULL_SIDEBAR_BOTTOM = Layout.SIDE_TOP + 8 * Sidebar.BTN_STEP
+        + 3 * Sidebar.DIV_H + Sidebar.BTN_H;
+    /**
+     * 分页时最高的那一页内容的下边界：固定区两行 + 分隔线 + 第 1 页三个勾选按钮 = 119。
+     * 翻页按钮与页内容之间要留 {@link Layout#SIDE_PAGE_CONTENT_GAP}，两者都不许压住。
+     */
+    private static final int PAGED_CONTENT_BOTTOM = Layout.SIDE_TOP + 4 * Sidebar.BTN_STEP
+        + Sidebar.DIV_H + Sidebar.BTN_H;
 
     private static final int ROW_H = Layout.ROW_H;
     private static final int LINE_H = Layout.LINE_H;
@@ -85,14 +110,15 @@ public class SpeakerScreen extends GuiScreen {
     private static final int STATUS_LONG_TICKS = 200;
     /** 重建列表行的间隔（tick）：20 = 1 秒。 */
     private static final int REFRESH_TICKS = 20;
-    /** 快照超过这么久没更新，打开界面时才补问一次状态（tick）：2 秒。 */
-    private static final int STATE_REFRESH_AGE_TICKS = 40;
+    /** 快照超过这么久没更新，打开界面时才补问一次状态（单调毫秒）：2 秒。 */
+    private static final long STATE_REFRESH_AGE_MS = 2000L;
     /**
-     * 低于这个尺寸不再排版，只画一句「窗口太小」。
+     * 完整左栏的最低尺寸；低于 {@link #MIN_H} 时改用分页，连分页也放不下才只画「窗口太小」。
      *
-     * <p>左栏 9 个按钮格 + 3 条分隔线的下边界是 221（`SidebarTest` 钉着它），而底部还要钉两个
+     * <p>左栏 8 行按钮格 + 3 条分隔线的下边界是 221（`SidebarTest` 钉着它），而底部还要钉两个
      * 输入框（块高 34，块顶在 {@code height-40}，{@code GuiTextField} 的外框还要再上探 1px）：
-     * 262 高时块顶 222、外框 221，正好不压住最下面那个按钮（底边 221）。再矮就会叠上。
+     * 262 高时块顶 222、外框 221，正好不压住最下面那个按钮（底边 221）。再矮就不再按完整版式排，
+     * 改为分页（见 {@link #pagedFits()}）；分页能否放下由 {@link Layout#fitsPaged} 判。
      *
      * <p>标题竖排到最左边，左栏整体让出 {@link Layout#TITLE_W} 一列，左栏宽 98：两侧留白各 6、
      * 右侧内容区至少留 107 → 6 + 12 + 98 + 6 + 107 + 6 = 235。
@@ -101,13 +127,26 @@ public class SpeakerScreen extends GuiScreen {
     private static final int MIN_H = 262;
 
     /** 当前打开着的那个界面（回执要找到它）。同一时刻最多一个。 */
-    private static SpeakerScreen opened;
+    private static final class State {
+        SpeakerScreen opened;
+    }
+
+    private static final State STATE = new State();
 
     private final BlockPos pos;
     /** 勾选（草稿）与显示行：全在 {@link TrackSelection} 里，这里只问结论。 */
     private final TrackSelection selection = new TrackSelection();
     /** 左栏。位置由它自己算，见 {@link Sidebar}。 */
     private Sidebar sidebar;
+    /** 分页时当前页（0 起）；完整左栏放得下时不用它。 */
+    private int page;
+    /**
+     * 点了翻页按钮、要在本轮鼠标事件结束后重建左栏：{@code GuiScreen.mouseClicked}
+     * 正按 {@code buttonList} 派发点击，处理中不能就地清空 / 重排按钮列表。
+     */
+    private boolean sidebarDirty;
+    private GuiButton prevPageButton;
+    private GuiButton nextPageButton;
     /** 播放模式按钮：文案随快照变，所以要留引用（在左栏里）。 */
     private GuiButton modeButton;
     /**
@@ -153,9 +192,9 @@ public class SpeakerScreen extends GuiScreen {
     /**
      * 这两个框**被玩家改过**没有。
      *
-     * <p>为什么必须记：打开界面时框里的值来自快照，快照没到就填的是默认值（100 / 16）。
+     * <p>为什么必须记：打开界面时框里的值来自快照，快照没到就填的是默认值（100 / 32）。
      * 若关闭时无条件把框里的值发回去，**等于用默认值覆盖玩家在服务端设好的音量**。
-     * 所以只有"玩家真的敲过"才发包。
+     * 所以只有"玩家真的敲过"才发包；窗口重排时也要把未提交的编辑一起带过去（见 {@link #initGui()}）。
      */
     private boolean volumeEdited;
     private boolean rangeEdited;
@@ -170,31 +209,29 @@ public class SpeakerScreen extends GuiScreen {
 
     @Override
     public void initGui() {
-        opened = this;
+        STATE.opened = this;
         buttonList.clear();
         // 窗口尺寸一变 initGui 会重跑：先摘掉旧引用，别让 updateScreen 去改一个已经不在列表里的按钮
         sendPlayButton = null;
         modeButton = null;
-        sidebar = buildSidebar();
+        prevPageButton = null;
+        nextPageButton = null;
+        sidebarDirty = false;
+        // 重排会重建输入框：先把玩家还没提交的编辑文本记下来，重建后再放回去，
+        // 否则编辑标志还在、框里的字却回到快照值，关闭界面时就会用旧值把服务端配置覆盖掉（A-2）
+        String pendingVolume = volumeEdited && volumeField != null ? volumeField.getText() : null;
+        String pendingRange = rangeEdited && rangeField != null ? rangeField.getText() : null;
         if (!fits()) {
-            // 太小：按钮与输入框都不建（看不见的按钮最容易被误点），字段置空让其余入口统一短路
+            // 太小：按钮与输入框都不建（看不见的按钮最容易被误点），字段置空让其余入口统一短路。
+            // 输入框已经没了，编辑标志也一起清掉：之后放大回来不会拿默认值/旧文本误发覆盖（A-2）
+            sidebar = buildSidebar();
             volumeField = null;
             rangeField = null;
+            volumeEdited = false;
+            rangeEdited = false;
             return;
         }
-        for (Sidebar.Slot slot : sidebar.slots()) {
-            if (!slot.isButton()) {
-                continue;
-            }
-            // 原版 GuiButton：按钮高 20、9px 字，与 Esc 菜单的按钮同大
-            GuiButton button = new GuiButton(slot.id, slot.x, slot.y, slot.w, slot.h, slot.label);
-            buttonList.add(button);
-            if (slot.id == BTN_SEND_PLAY) {
-                sendPlayButton = button;
-            } else if (slot.id == BTN_MODE) {
-                modeButton = button;
-            }
-        }
+        rebuildSidebar();
 
         // 打开界面时补一份状态：服务端只在"状态变化"时推快照，方块静止时永远不推，于是刚进服、
         // 或者一块停着的方块，界面会一直写着"还没收到方块的状态"。
@@ -202,16 +239,23 @@ public class SpeakerScreen extends GuiScreen {
         // **只在手上没有、或者太旧时才问**：刚播过的快照（2 秒内）进度本来就靠本机时钟累加，
         // 再问一次只是多一次往返。界面打开这一下不该让服务端白干一遍。
         ClientSpeakerCache.Snapshot existing = ClientSpeakerCache.get(pos);
-        if (existing == null || existing.ageTicks(currentTick()) > STATE_REFRESH_AGE_TICKS) {
+        if (existing == null || existing.ageMs(PlaybackClock.nowMs()) > STATE_REFRESH_AGE_MS) {
             ModNetwork.sendToServer(PacketSpeakerAction.requestState(pos));
         }
 
         buildFields();
+        // 玩家在重排前敲过、还没提交的值原样放回，编辑标志保持为真（A-2）
+        if (pendingVolume != null) {
+            volumeField.setText(pendingVolume);
+        }
+        if (pendingRange != null) {
+            rangeField.setText(pendingRange);
+        }
         seedCheckedFromSnapshot();
         refreshRows(true);
         // 首帧就可能被画出来（updateScreen 晚一帧），所以这里先算一次；
         // 之后每 tick 由 updateScreen 跟着勾选刷新
-        sendPlayButton.enabled = !selection.isEmpty();
+        updateSendPlayEnabled();
         // 目录：服务端变化会主动 ANNOUNCE，这里只在"未知 / 答案太旧"时兜底问一次
         ClientCatalog.requestRefreshIfStale();
         // 行尾状态交给后台线程算（界面只读内存，见 TrackLibrary#playableStatus）
@@ -219,7 +263,7 @@ public class SpeakerScreen extends GuiScreen {
     }
 
     /**
-     * 左栏：9 个按钮格、3 条分隔线（版式见 {@link Sidebar}）。
+     * 不分页时的完整左栏：8 行按钮格、3 条分隔线（版式见 {@link Sidebar}）。
      *
      * <p>播放模式夹在最后一条分隔线与「新增音频文件」之间，**不再单独加线**：它和"新增音频文件"
      * 都属于"准备下一首"这一组，中间再切一刀只会让本来就短的一列更碎。
@@ -243,6 +287,79 @@ public class SpeakerScreen extends GuiScreen {
     }
 
     /**
+     * 分页时的左栏：固定区（全局刷新 + 播放三键 + 分隔线）原样保留，后面只放当前页那一组；
+     * 翻页两键并排钉在音量输入块上方的那条分组线之上（见 {@link Sidebar#row2At}、
+     * {@link Sidebar#dividerAt} 与 {@link Layout#sidePageBtnTop}）。
+     */
+    private Sidebar buildPagedSidebar() {
+        Sidebar bar = new Sidebar(Layout.sideLeft(), Layout.SIDE_TOP)
+            .button(BTN_REFRESH, GuiText.format("gui.explainstone.sidebar.refresh"))
+            .row3(BTN_PLAY, GuiText.format("gui.explainstone.play"),
+                BTN_PAUSE, GuiText.format("gui.explainstone.pause"),
+                BTN_STOP, GuiText.format("gui.explainstone.stop"))
+            .divider();
+        switch (page) {
+            case 1:
+                bar.button(BTN_SEND, GuiText.format("gui.explainstone.send"))
+                    .button(BTN_SEND_PLAY, GuiText.format("gui.explainstone.send_play"));
+                break;
+            case 2:
+                bar.button(BTN_MODE, modeLabel())
+                    .button(BTN_ADD_AUDIO, GuiText.format("gui.explainstone.sidebar.add_audio"));
+                break;
+            default:
+                bar.button(BTN_SELECT_ALL, GuiText.format("gui.explainstone.sidebar.select_all"))
+                    .button(BTN_SELECT_NONE, GuiText.format("gui.explainstone.sidebar.select_none"))
+                    .button(BTN_SELECT_INVERT, GuiText.format("gui.explainstone.sidebar.select_invert"));
+                break;
+        }
+        bar.dividerAt(Layout.sidePageDividerTop(height));
+        return bar.row2At(Layout.sidePageBtnTop(height),
+            BTN_PAGE_PREV, GuiText.format("gui.explainstone.sidebar.page_prev"),
+            BTN_PAGE_NEXT, GuiText.format("gui.explainstone.sidebar.page_next"));
+    }
+
+    /**
+     * 按当前尺寸与页号重建左栏和按钮列表：完整左栏放得下 → 全部（与分页前逐项一致）；
+     * 否则分页 → 固定区 + 当前页那一组 + 音量框上方两个翻页按钮。
+     */
+    private void rebuildSidebar() {
+        if (page < 0 || page >= PAGE_COUNT) {
+            page = 0;
+        }
+        sidebar = paged() ? buildPagedSidebar() : buildSidebar();
+        sendPlayButton = null;
+        modeButton = null;
+        prevPageButton = null;
+        nextPageButton = null;
+        buttonList.clear();
+        for (Sidebar.Slot slot : sidebar.slots()) {
+            if (!slot.isButton()) {
+                continue;
+            }
+            // 原版 GuiButton：按钮高 20、9px 字，与 Esc 菜单的按钮同大
+            GuiButton button = new GuiButton(slot.id, slot.x, slot.y, slot.w, slot.h, slot.label);
+            buttonList.add(button);
+            if (slot.id == BTN_SEND_PLAY) {
+                sendPlayButton = button;
+            } else if (slot.id == BTN_MODE) {
+                modeButton = button;
+            } else if (slot.id == BTN_PAGE_PREV) {
+                prevPageButton = button;
+            } else if (slot.id == BTN_PAGE_NEXT) {
+                nextPageButton = button;
+            }
+        }
+        if (prevPageButton != null) {
+            prevPageButton.enabled = page > 0;
+        }
+        if (nextPageButton != null) {
+            nextPageButton.enabled = page < PAGE_COUNT - 1;
+        }
+        updateSendPlayEnabled();
+    }
+
+    /**
      * 音量 / 范围两个框：钉在**左栏底部**，上下排两行。
      *
      * <p>用原版 {@code GuiTextField}（16px 高、9px 字），坐标就是界面坐标。
@@ -254,23 +371,38 @@ public class SpeakerScreen extends GuiScreen {
         rangeField = newTextField(1, x, Layout.sideFieldY(height, 1));
         rangeField.setMaxStringLength(2);
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
-        volumeField.setText(String.valueOf(snapshot == null ? 100 : snapshot.volume));
-        rangeField.setText(String.valueOf(snapshot == null ? 16 : snapshot.audibleRange));
+        volumeField.setText(String.valueOf(snapshot == null
+            ? SpeakerTileEntity.VOLUME_DEFAULT : snapshot.volume));
+        rangeField.setText(String.valueOf(snapshot == null
+            ? SpeakerTileEntity.RANGE_DEFAULT : snapshot.audibleRange));
     }
 
     private GuiTextField newTextField(int id, int x, int y) {
         return new GuiTextField(id, fontRenderer, x, y, FIELD_W, FIELD_H);
     }
 
-    /**
-     * 当前尺寸放得下吗（见 {@link Layout#fits}）。
-     *
-     * <p>除了固定下限，还要求左栏排得完、状态行折完之后列表至少剩一行：服务端拒收的文案可以很长，
-     * 窄窗口里折成好几行会一路向上长，长到吃掉整个列表时就该停手。
-     */
-    private boolean fits() {
+    /** 完整左栏（不分页）放得下吗：与分页前同一判据（见 {@link Layout#fits}）。 */
+    private boolean fullFits() {
         return Layout.fits(width, height, MIN_W, MIN_H,
-            sidebar == null ? 0 : sidebar.bottom(), Layout.SIDE_FIELDS_H, statusLines().size());
+            FULL_SIDEBAR_BOTTOM, Layout.SIDE_FIELDS_H, statusLines().size());
+    }
+
+    /**
+     * 分页排版放得下吗：固定区 + 最高那一页 + 翻页两键 + 底部两个输入框都要排得下，
+     * 并且状态行折完之后右侧列表至少剩一行（见 {@link Layout#fitsPaged}）。
+     */
+    private boolean pagedFits() {
+        return Layout.fitsPaged(width, height, MIN_W, PAGED_CONTENT_BOTTOM, statusLines().size());
+    }
+
+    /** 空间不足以放下完整左栏、但分页排得下 → 左栏分页。 */
+    private boolean paged() {
+        return !fullFits() && pagedFits();
+    }
+
+    /** 当前尺寸能不能画：完整左栏或分页至少有一种排得下。 */
+    private boolean fits() {
+        return fullFits() || pagedFits();
     }
 
     /** 快照到了就把勾选填成方块的当前列表（只填一次，且只在玩家没动过时）。 */
@@ -285,11 +417,36 @@ public class SpeakerScreen extends GuiScreen {
         }
     }
 
+    /**
+     * 快照晚到或服务端改了值：把未被玩家编辑、也不在输入中的框回填成服务端值（A-1）。
+     *
+     * <p>两个条件都成立才写框：玩家敲过（{@code Edited}）或正聚焦在框里时，
+     * 回填会把手上的输入顶掉。
+     */
+    private void syncFieldsFromSnapshot() {
+        ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
+        if (snapshot == null) {
+            return;
+        }
+        if (!volumeEdited && !volumeField.isFocused()) {
+            String text = String.valueOf(snapshot.volume);
+            if (!text.equals(volumeField.getText())) {
+                volumeField.setText(text);
+            }
+        }
+        if (!rangeEdited && !rangeField.isFocused()) {
+            String text = String.valueOf(snapshot.audibleRange);
+            if (!text.equals(rangeField.getText())) {
+                rangeField.setText(text);
+            }
+        }
+    }
+
     @Override
     public void onGuiClosed() {
         commitFields();
-        if (opened == this) {
-            opened = null;
+        if (STATE.opened == this) {
+            STATE.opened = null;
         }
     }
 
@@ -300,7 +457,7 @@ public class SpeakerScreen extends GuiScreen {
 
     /** 服务端回执：以它为准换掉勾选（不做乐观更新，所以这里才是"成功"的唯一证据）。 */
     public static void onCommitted(BlockPos pos, List<String> tracks) {
-        SpeakerScreen screen = opened;
+        SpeakerScreen screen = STATE.opened;
         if (screen != null && screen.pos.equals(pos)) {
             screen.applyCommitted(tracks);
         }
@@ -316,7 +473,7 @@ public class SpeakerScreen extends GuiScreen {
      * 避免 A 方块的拒收把刚打开的 B 方块界面回滚。
      */
     public static void onRejected(String message) {
-        SpeakerScreen screen = opened;
+        SpeakerScreen screen = STATE.opened;
         if (screen == null) {
             return;
         }
@@ -356,9 +513,7 @@ public class SpeakerScreen extends GuiScreen {
         selection.replaceWith(snapshot.tracks);
         // 缺失项又回到列表末尾：重排一次（scroll 由 refreshRows 一起夹回范围）
         refreshRows(true);
-        if (sendPlayButton != null) {
-            sendPlayButton.enabled = !selection.isEmpty();
-        }
+        updateSendPlayEnabled();
     }
 
     private void applyCommitted(List<String> tracks) {
@@ -418,7 +573,7 @@ public class SpeakerScreen extends GuiScreen {
     }
 
     /**
-     * 行右端那个"已缓存 / 未下载 / 检查中"（每帧每行一次）。
+     * 行右端那个"已下载 / 未下载 / 检查中"（每帧每行一次）。
      *
      * <p><b>不落盘</b>：每帧调 {@code TrackLibrary.hasPlayable} 的话，一帧十几行就是几十次
      * {@code stat}，机械盘 / 杀软下能把主线程按几十毫秒，听感就是"卡一下"。这里只读
@@ -448,6 +603,12 @@ public class SpeakerScreen extends GuiScreen {
     @Override
     public void updateScreen() {
         super.updateScreen();
+        if (sidebarDirty) {
+            sidebarDirty = false;
+            if (fits()) {
+                rebuildSidebar();
+            }
+        }
         // 输入框为空 = 打开时窗口太小（initGui 提前返回）。这里不能再补建：尺寸没变之前
         // fits() 也可能因为状态行变短而转真，届时按 null 处理比临时造两个框更安全
         if (volumeField == null || rangeField == null) {
@@ -456,6 +617,7 @@ public class SpeakerScreen extends GuiScreen {
         if (!fits()) {
             return;
         }
+        syncFieldsFromSnapshot();
         volumeField.updateCursorCounter();
         rangeField.updateCursorCounter();
         long now = currentTick();
@@ -473,12 +635,10 @@ public class SpeakerScreen extends GuiScreen {
                 modeButton.displayString = label;
             }
         }
-        if (sendPlayButton != null) {
-            // 勾选是"点一行就变"的，所以每 tick 同步一次（initGui 里算一次不够）。
-            // 服务端也会拒收空列表（PacketRejected.EMPTY_TRACKS）——这里是第一道，
-            // 目的只是别让人按下去之后才看到一句"不行"。
-            sendPlayButton.enabled = !selection.isEmpty();
-        }
+        // 勾选是"点一行就变"的，所以每 tick 同步一次（initGui 里算一次不够）。
+        // 服务端也会拒收空列表（PacketRejected.EMPTY_TRACKS）——这里是第一道，
+        // 目的只是别让人按下去之后才看到一句"不行"。
+        updateSendPlayEnabled();
         if (submitting && now > submitDeadline) {
             submitting = false;
             submitPlays = false;
@@ -535,6 +695,15 @@ public class SpeakerScreen extends GuiScreen {
                 setStatus(GuiText.format("gui.explainstone.mode", GuiText.format(next.getTranslationKey())));
                 break;
             }
+            case BTN_PAGE_PREV:
+            case BTN_PAGE_NEXT: {
+                int target = page + (button.id == BTN_PAGE_PREV ? -1 : 1);
+                if (target >= 0 && target < PAGE_COUNT) {
+                    page = target;
+                    sidebarDirty = true;
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -560,9 +729,7 @@ public class SpeakerScreen extends GuiScreen {
         // resetDraft() 一并放掉 seeded，下面的快照（或界面 tick 里补的那份）把它填回来。
         selection.resetDraft();
         seedCheckedFromSnapshot();
-        if (sendPlayButton != null) {
-            sendPlayButton.enabled = !selection.isEmpty();
-        }
+        updateSendPlayEnabled();
         nextRefresh = 0L;
         refreshRows(true);
         setStatus(GuiText.format("gui.explainstone.sidebar.refreshing"));
@@ -571,9 +738,21 @@ public class SpeakerScreen extends GuiScreen {
     /** 三个勾选按钮点完：重排一次（缺失项状态会变）、刷新按钮置灰状态、回一句已选几首。 */
     private void selectionChanged() {
         scroll = RowList.clampScroll(scroll, selection.rows().size(), visibleRows());
-        sendPlayButton.enabled = !selection.isEmpty();
+        updateSendPlayEnabled();
         setStatus(GuiText.format("gui.explainstone.sidebar.selected",
             String.valueOf(selection.size())));
+    }
+
+    /**
+     * 刷新「提交并播放」的可用性：勾选为空时置灰。
+     *
+     * <p>分页时第 0 / 2 页没有这个按钮（{@code sendPlayButton == null}），空引用直接跳过；
+     * 否则缩小窗口触发 {@code initGui} 重排，或在这两页勾选列表时会崩。
+     */
+    private void updateSendPlayEnabled() {
+        if (sendPlayButton != null) {
+            sendPlayButton.enabled = !selection.isEmpty();
+        }
     }
 
     /** 方块当前的播放模式；快照还没到就先按顺序显示（与方块实体的默认值一致）。 */
@@ -645,6 +824,10 @@ public class SpeakerScreen extends GuiScreen {
     @Override
     protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws java.io.IOException {
         super.mouseClicked(mouseX, mouseY, mouseButton);
+        if (sidebarDirty) {
+            sidebarDirty = false;
+            rebuildSidebar();
+        }
         if (volumeField == null || rangeField == null) {
             return;
         }
@@ -687,7 +870,7 @@ public class SpeakerScreen extends GuiScreen {
             return;
         }
         selection.toggle(name);
-        sendPlayButton.enabled = !selection.isEmpty();
+        updateSendPlayEnabled();
     }
 
     /**
@@ -708,7 +891,7 @@ public class SpeakerScreen extends GuiScreen {
      */
     private void removeMissing(String name) {
         selection.toggle(name);
-        sendPlayButton.enabled = !selection.isEmpty();
+        updateSendPlayEnabled();
         scroll = RowList.clampScroll(scroll, selection.rows().size(), visibleRows());
         send(PacketSpeakerAction.tracks(pos, selection.list()));
         submitting = true;
@@ -751,7 +934,7 @@ public class SpeakerScreen extends GuiScreen {
             super.keyTyped(typedChar, keyCode);
             return;
         }
-        // 只收数字：音量 0–100、范围 1–64，多打的字符直接丢
+        // 只收数字：音量 0–100、范围 8–48，多打的字符直接丢
         if (typedChar >= '0' && typedChar <= '9') {
             if (volumeField.isFocused()) {
                 volumeField.textboxKeyTyped(typedChar, keyCode);
@@ -793,13 +976,17 @@ public class SpeakerScreen extends GuiScreen {
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
         if (volumeEdited) {
             volumeEdited = false;
-            int volume = parse(volumeField, snapshot == null ? 100 : snapshot.volume, 0, 100);
+            int volume = parse(volumeField, snapshot == null
+                ? SpeakerTileEntity.VOLUME_DEFAULT : snapshot.volume,
+                SpeakerTileEntity.VOLUME_MIN, SpeakerTileEntity.VOLUME_MAX);
             volumeField.setText(String.valueOf(volume));
             send(PacketSpeakerAction.volume(pos, volume));
         }
         if (rangeEdited) {
             rangeEdited = false;
-            int range = parse(rangeField, snapshot == null ? 16 : snapshot.audibleRange, 1, 64);
+            int range = parse(rangeField, snapshot == null
+                ? SpeakerTileEntity.RANGE_DEFAULT : snapshot.audibleRange,
+                SpeakerTileEntity.RANGE_MIN, SpeakerTileEntity.RANGE_MAX);
             rangeField.setText(String.valueOf(range));
             send(PacketSpeakerAction.range(pos, range));
         }
@@ -872,7 +1059,7 @@ public class SpeakerScreen extends GuiScreen {
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         drawDefaultBackground();
-        if (!fits()) {
+        if (!fits() || volumeField == null || rangeField == null) {
             drawCenteredString(fontRenderer, GuiText.format("gui.explainstone.window_too_small"),
                 width / 2, height / 2 - 4, 0xD0D0D0);
             return;
@@ -1012,6 +1199,11 @@ public class SpeakerScreen extends GuiScreen {
         // 「由 X 暂停」：只在真的暂停且知道是谁的时候加。播放中/停止时没有归属可谈
         if (snapshot.state == PlaybackState.PAUSED && !snapshot.operator.isEmpty()) {
             line = line + " " + GuiText.format("gui.explainstone.simple.by", snapshot.operator);
+        }
+        // 本机轴单独一行：服务端在播不代表这台机器可播 / 在出声（决策 DM）
+        if (snapshot.state == PlaybackState.PLAYING) {
+            line = line + "\n" + GuiText.format("gui.explainstone.simple.local",
+                LocalStatusText.summary(SpeakerPlayback.localState(pos)));
         }
         return line;
     }

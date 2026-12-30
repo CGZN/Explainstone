@@ -103,4 +103,50 @@ public class SnapshotClockTest {
         assertEquals(0L, SnapshotClock.untilStartMs(startDelay, sinceSend + 600L));
         assertEquals(0L, SnapshotClock.elapsedMs(0L, sinceSend + 600L, startDelay));
     }
+
+    /** 距发包时长 = 收到后停留的单调毫秒 + 接收时算好的包年龄。 */
+    @Test
+    public void sinceSendAddsWaitAndPacketAge() {
+        assertEquals(2250L, SnapshotClock.sinceSendMs(3000L, 1000L, 250L));
+        assertEquals(250L, SnapshotClock.sinceSendMs(1000L, 1000L, 250L));
+        assertEquals(0L, SnapshotClock.sinceSendMs(1000L, 1000L, 0L));
+    }
+
+    /** 单调时钟倒退或同一刻：停留时长按 0，包年龄仍照算。 */
+    @Test
+    public void sinceSendClampsBackwardsClock() {
+        assertEquals(250L, SnapshotClock.sinceSendMs(900L, 1000L, 250L));
+        assertEquals(0L, SnapshotClock.sinceSendMs(1000L, 1000L, 0L));
+    }
+
+    /** 负的包年龄按 0；毫秒差值不再量化成 50ms 整数倍。 */
+    @Test
+    public void sinceSendKeepsMillisecondResolution() {
+        assertEquals(1L, SnapshotClock.sinceSendMs(1001L, 1000L, 0L));
+        assertEquals(999L, SnapshotClock.sinceSendMs(1999L, 1000L, 0L));
+        assertEquals(1000L, SnapshotClock.sinceSendMs(2000L, 1000L, 0L));
+        assertEquals(1000L, SnapshotClock.sinceSendMs(2000L, 1000L, -500L));
+    }
+
+    /** 毫秒加法饱和：极大值不能溢出成负数。 */
+    @Test
+    public void sinceSendSaturatesOnExtremeValues() {
+        assertEquals(Long.MAX_VALUE, SnapshotClock.sinceSendMs(Long.MAX_VALUE, 0L, 10L));
+        assertEquals(Long.MAX_VALUE, SnapshotClock.sinceSendMs(Long.MAX_VALUE, Long.MIN_VALUE, 0L));
+        assertEquals(Long.MAX_VALUE, SnapshotClock.sinceSendMs(1L, 0L, Long.MAX_VALUE));
+        assertEquals(Long.MAX_VALUE, SnapshotClock.sinceSendMs(10L, 0L, Long.MAX_VALUE - 10L));
+        assertEquals(Long.MAX_VALUE - 1L, SnapshotClock.sinceSendMs(10L, 0L, Long.MAX_VALUE - 11L));
+    }
+
+    /** 准备期在毫秒刻度上的边界：差 1 毫秒不吞不吐，跨过锚点才走 1 毫秒。 */
+    @Test
+    public void startBoundaryAtMillisecondResolution() {
+        long startDelay = 1700L;
+        assertEquals(0L, SnapshotClock.elapsedMs(0L, 1699L, startDelay));
+        assertEquals(1L, SnapshotClock.untilStartMs(startDelay, 1699L));
+        assertEquals(0L, SnapshotClock.elapsedMs(0L, 1700L, startDelay));
+        assertEquals(0L, SnapshotClock.untilStartMs(startDelay, 1700L));
+        assertEquals(1L, SnapshotClock.elapsedMs(0L, 1701L, startDelay));
+        assertEquals(0L, SnapshotClock.untilStartMs(startDelay, 1701L));
+    }
 }

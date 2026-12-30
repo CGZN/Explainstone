@@ -34,7 +34,7 @@ public class ClientSpeakerCacheTest {
 
     private static ClientSpeakerCache.Snapshot snapshot(int current, List<String> tracks) {
         return new ClientSpeakerCache.Snapshot(PlaybackState.PLAYING, true, 1000L, 600000L,
-            current, 100, 32, PlayMode.SEQUENCE, tracks, 10L, 10L, 0L, "");
+            current, 100, 32, PlayMode.SEQUENCE, tracks, 10L, 10L, 10L, 0L, "");
     }
 
     @Test

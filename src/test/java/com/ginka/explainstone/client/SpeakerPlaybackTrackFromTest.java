@@ -20,7 +20,7 @@ public class SpeakerPlaybackTrackFromTest {
     private static ClientSpeakerCache.Snapshot snapshot(int current) {
         return new ClientSpeakerCache.Snapshot(PlaybackState.PLAYING, true, 0L, 5000L,
             current, 80, 32, PlayMode.SEQUENCE, Collections.<String>emptyList(),
-            0L, 0L, 0L, "Steve");
+            0L, 0L, 0L, 0L, "Steve");
     }
 
     @Test

@@ -43,51 +43,56 @@ public final class TrackLibrary {
     /** "本机有没有这一首"的结果保留多久；过期后先沿用旧值，同时排一次后台复查。 */
     private static final long PLAYABLE_TTL_MS = 1000L;
 
-    private static volatile File musicDir;
-    /** 从别的服取回来的曲库（{@code cache/<sha1>.ogg}）；没设置时这一档为空。 */
-    private static volatile File cacheDir;
-    /** 内容实体库（{@code store/<sha1>.ogg}）：单人里就是服务端那份（只读），多人下命中省一次下载。 */
-    private static volatile File storeDir;
-    /** 当前曲目名单（不可变快照，只由后台扫描线程替换）。 */
-    private static volatile List<String> tracks = Collections.emptyList();
-    private static volatile long lastCheckMs;
-    private static volatile long lastModified = Long.MIN_VALUE;
-    /**
-     * 解析代次：目录重扫、换目录、缓存目录变化时 +1。
-     *
-     * <p>它只给"曲目名 → 本设备文件"的记忆表用（见 {@code SpeakerPlayback#trackFile}）：
-     * 那条路径每 5 tick 对每块在播方块都要问一次"文件还在不在"，每次都做 stat 的话，
-     * 几十块方块就是每秒上百次 stat 压在客户端主线程上。代次一变，记忆整表作废、重新问一次。
-     */
-    private static volatile long resolution;
+    /** 目录、名单、解析代次与可播缓存：目录 / 缓存目录一换就一起作废。 */
+    private static final class State {
+        volatile File musicDir;
+        /** 从别的服取回来的曲库（{@code cache/<sha1>.ogg}）；没设置时这一档为空。 */
+        volatile File cacheDir;
+        /** 内容实体库（{@code store/<sha1>.ogg}）：单人里就是服务端那份（只读），多人下命中省一次下载。 */
+        volatile File storeDir;
+        /** 当前曲目名单（不可变快照，只由后台扫描线程替换）。 */
+        volatile List<String> tracks = Collections.emptyList();
+        volatile long lastCheckMs;
+        volatile long lastModified = Long.MIN_VALUE;
+        /**
+         * 解析代次：目录重扫、换目录、缓存目录变化时 +1。
+         *
+         * <p>它只给"曲目名 → 本设备文件"的记忆表用（见 {@code SpeakerPlayback#trackFile}）：
+         * 那条路径每 5 tick 对每块在播方块都要问一次"文件还在不在"，每次都做 stat 的话，
+         * 几十块方块就是每秒上百次 stat 压在客户端主线程上。代次一变，记忆整表作废、重新问一次。
+         */
+        volatile long resolution;
 
-    /** 目录扫描线程：{@code listFiles()} 在机械盘 / 网络盘上同样会卡，不能放主线程。 */
-    private static final ExecutorService SCANNER = Threads.single("explainstone-scan");
-    /** 文件存在性检查线程：与扫描分开，免得一次大目录扫描把行状态拖住。 */
-    private static final ExecutorService STATTER = Threads.single("explainstone-stat");
-    private static final AtomicBoolean SCAN_QUEUED = new AtomicBoolean(false);
+        /** 目录扫描线程：{@code listFiles()} 在机械盘 / 网络盘上同样会卡，不能放主线程。 */
+        final ExecutorService scanner = Threads.single("explainstone-scan");
+        /** 文件存在性检查线程：与扫描分开，免得一次大目录扫描把行状态拖住。 */
+        final ExecutorService statter = Threads.single("explainstone-stat");
+        final AtomicBoolean scanQueued = new AtomicBoolean(false);
 
-    /** 名字 → "能不能播"（含检查时刻）；只由后台线程写，主线程读。 */
-    private static final Map<String, Playable> PLAYABLE = new ConcurrentHashMap<String, Playable>();
-    /** 已经在排队、还没算完的名字，避免同一帧重复提交。 */
-    private static final Set<String> PENDING = Collections.newSetFromMap(
-        new ConcurrentHashMap<String, Boolean>());
+        /** 名字 → "能不能播"（含检查时刻）；只由后台线程写，主线程读。 */
+        final Map<String, Playable> playable = new ConcurrentHashMap<String, Playable>();
+        /** 已经在排队、还没算完的名字，避免同一帧重复提交。 */
+        final Set<String> pending = Collections.newSetFromMap(
+            new ConcurrentHashMap<String, Boolean>());
+    }
+
+    private static final State STATE = new State();
 
     private TrackLibrary() {
     }
 
     public static void setMusicDir(File dir) {
-        musicDir = dir;
-        lastModified = Long.MIN_VALUE;
-        resolution++;
-        PLAYABLE.clear();
+        STATE.musicDir = dir;
+        STATE.lastModified = Long.MIN_VALUE;
+        STATE.resolution++;
+        STATE.playable.clear();
         rescan();
     }
 
     public static void setCacheDir(File dir) {
-        cacheDir = dir;
+        STATE.cacheDir = dir;
         // 缓存目录换了，"哪一首在缓存里"的答案全变了
-        resolution++;
+        STATE.resolution++;
     }
 
     /**
@@ -97,31 +102,40 @@ public final class TrackLibrary {
      * （它属于单人存档的服务端），那边靠 {@code cache/}。
      */
     public static void setStoreDir(File dir) {
-        storeDir = dir;
-        resolution++;
+        STATE.storeDir = dir;
+        STATE.resolution++;
     }
 
     /** 解析代次：变了就说明"曲目名 → 文件"的答案可能不再是上次那个（见字段注释）。 */
     public static long resolution() {
-        return resolution;
+        return STATE.resolution;
     }
 
     /** 下载缓存目录；没初始化时返回 null（调用方据此跳过缓存）。 */
     public static File cacheDir() {
-        return cacheDir;
+        return STATE.cacheDir;
     }
 
     /**
      * 某个 id 的缓存文件路径（不一定存在）。缓存是**内容寻址**的：同一份内容换个名字也算一份。
      */
     public static File cachedFileOf(TrackId id) {
-        return LibraryFiles.child(cacheDir, id);
+        return LibraryFiles.child(STATE.cacheDir, id);
     }
 
     /** 这个 id 的内容在本设备上已经有了（缓存里有一份非空文件）。 */
     public static boolean hasCached(TrackId id) {
         File cached = cachedFileOf(id);
         return cached != null && cached.isFile() && cached.length() > 0L;
+    }
+
+    /**
+     * 这个 id 的内容在本设备上能不能播：按 {@link LibraryFiles#resolve} 的顺序先找缓存、
+     * 再找内容实体库（都存在且非空才算）。取回预取据此跳过已经能播的曲目，不把 {@code store/}
+     * 里已有的内容再抄进 {@code cache/}。
+     */
+    public static boolean hasPlayable(TrackId id) {
+        return LibraryFiles.resolve(STATE.cacheDir, STATE.storeDir, id) != null;
     }
 
     /**
@@ -149,7 +163,7 @@ public final class TrackLibrary {
         if (name == null) {
             return Boolean.FALSE;
         }
-        Playable entry = PLAYABLE.get(name);
+        Playable entry = STATE.playable.get(name);
         long now = System.currentTimeMillis();
         if (entry == null) {
             requestPlayable(name);
@@ -163,17 +177,17 @@ public final class TrackLibrary {
 
     /** 排一次后台检查（已在排队或刚查过的名字会被跳过）。 */
     public static void requestPlayable(String name) {
-        if (name == null || !PENDING.add(name)) {
+        if (name == null || !STATE.pending.add(name)) {
             return;
         }
-        ClientThreads.execute(STATTER, new Runnable() {
+        ClientThreads.execute(STATE.statter, new Runnable() {
             @Override
             public void run() {
                 try {
                     boolean ok = hasPlayable(name);
-                    PLAYABLE.put(name, new Playable(ok, System.currentTimeMillis()));
+                    STATE.playable.put(name, new Playable(ok, System.currentTimeMillis()));
                 } finally {
-                    PENDING.remove(name);
+                    STATE.pending.remove(name);
                 }
             }
         });
@@ -182,7 +196,7 @@ public final class TrackLibrary {
     /** 当前可用曲目（不可变快照）。目录有变化时会在后台重扫，主线程不等它。 */
     public static List<String> tracks() {
         maybeRescan();
-        return tracks;
+        return STATE.tracks;
     }
 
     /**
@@ -200,29 +214,29 @@ public final class TrackLibrary {
         if (entry == null) {
             return null;
         }
-        return LibraryFiles.resolve(cacheDir, storeDir, entry.id());
+        return LibraryFiles.resolve(STATE.cacheDir, STATE.storeDir, entry.id());
     }
 
     /** 最多每 {@link #CHECK_INTERVAL_MS} 让后台查一次目录 mtime；主线程只读一个时间戳。 */
     private static void maybeRescan() {
-        if (musicDir == null) {
+        if (STATE.musicDir == null) {
             return;
         }
         long now = System.currentTimeMillis();
-        if (now - lastCheckMs < CHECK_INTERVAL_MS) {
+        if (now - STATE.lastCheckMs < CHECK_INTERVAL_MS) {
             return;
         }
-        lastCheckMs = now;
-        if (!SCAN_QUEUED.compareAndSet(false, true)) {
+        STATE.lastCheckMs = now;
+        if (!STATE.scanQueued.compareAndSet(false, true)) {
             return;
         }
-        ClientThreads.execute(SCANNER, new Runnable() {
+        ClientThreads.execute(STATE.scanner, new Runnable() {
             @Override
             public void run() {
                 try {
                     checkAndScan();
                 } finally {
-                    SCAN_QUEUED.set(false);
+                    STATE.scanQueued.set(false);
                 }
             }
         });
@@ -230,28 +244,28 @@ public final class TrackLibrary {
 
     /** 后台线程：目录 mtime 变了就重扫。 */
     private static void checkAndScan() {
-        File dir = musicDir;
+        File dir = STATE.musicDir;
         long modified = dir != null && dir.isDirectory() ? dir.lastModified() : 0L;
-        if (modified != lastModified) {
-            lastModified = modified;
+        if (modified != STATE.lastModified) {
+            STATE.lastModified = modified;
             scanNow();
         }
     }
 
     /** 立刻重扫（也走后台；界面开「添加音乐」之后调它不会卡帧）。 */
     public static void rescan() {
-        if (!SCAN_QUEUED.compareAndSet(false, true)) {
+        if (!STATE.scanQueued.compareAndSet(false, true)) {
             return;
         }
-        ClientThreads.execute(SCANNER, new Runnable() {
+        ClientThreads.execute(STATE.scanner, new Runnable() {
             @Override
             public void run() {
                 try {
-                    File dir = musicDir;
-                    lastModified = dir != null && dir.isDirectory() ? dir.lastModified() : 0L;
+                    File dir = STATE.musicDir;
+                    STATE.lastModified = dir != null && dir.isDirectory() ? dir.lastModified() : 0L;
                     scanNow();
                 } finally {
-                    SCAN_QUEUED.set(false);
+                    STATE.scanQueued.set(false);
                 }
             }
         });
@@ -259,16 +273,16 @@ public final class TrackLibrary {
 
     /** 只在后台线程调用：整表替换，主线程看到的永远是一份完整的不可变列表。 */
     private static void scanNow() {
-        File dir = musicDir;
+        File dir = STATE.musicDir;
         if (dir == null || !dir.isDirectory()) {
-            tracks = Collections.emptyList();
-            PLAYABLE.clear();
+            STATE.tracks = Collections.emptyList();
+            STATE.playable.clear();
             return;
         }
         File[] files = dir.listFiles();
         if (files == null) {
-            tracks = Collections.emptyList();
-            PLAYABLE.clear();
+            STATE.tracks = Collections.emptyList();
+            STATE.playable.clear();
             return;
         }
         List<String> names = new ArrayList<String>();
@@ -282,11 +296,11 @@ public final class TrackLibrary {
             }
         }
         Collections.sort(names, String.CASE_INSENSITIVE_ORDER);
-        tracks = Collections.unmodifiableList(names);
+        STATE.tracks = Collections.unmodifiableList(names);
         // 目录变了：旧的行状态可能把"刚下好的歌"记成未下载，整表作废让界面重新查；
         // 解析代次一起涨，让引擎那份"名字 → 文件"的记忆也重算
-        resolution++;
-        PLAYABLE.clear();
+        STATE.resolution++;
+        STATE.playable.clear();
     }
 
     /** 后台复查一份名单（上传页那种"一次要看很多行"的场景用）。 */

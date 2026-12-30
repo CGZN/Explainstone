@@ -12,7 +12,7 @@ import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 
@@ -119,11 +119,11 @@ public class CatalogRobustnessTest {
 
         queue.runNext();
         assertTrue("旧代次的 finally 不能删掉新世界同 id 的在途标记",
-            restorePending().contains(id.hex()));
+            restorePending().containsKey(id.hex()));
 
         queue.runNext();
         assertFalse("新代次自己的 finally 仍要清掉在途标记",
-            restorePending().contains(id.hex()));
+            restorePending().containsKey(id.hex()));
     }
 
     @Test
@@ -225,10 +225,10 @@ public class CatalogRobustnessTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static Set<String> restorePending() throws Exception {
-        Field field = CatalogStore.class.getDeclaredField("RESTORES");
+    private static Map<String, Integer> restorePending() throws Exception {
+        Field field = CatalogRegistry.class.getDeclaredField("RESTORES");
         field.setAccessible(true);
-        return (Set<String>) field.get(null);
+        return (Map<String, Integer>) field.get(null);
     }
 
     private static HashPipeline hashPipeline() throws Exception {

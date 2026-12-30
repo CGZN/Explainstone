@@ -1,13 +1,19 @@
 package com.ginka.explainstone.net;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import java.lang.reflect.Field;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 
 import net.minecraft.util.math.BlockPos;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
+import net.minecraftforge.fml.relauncher.Side;
 
 import org.junit.After;
 import org.junit.Before;
@@ -125,6 +131,34 @@ public class ClientLandingMalformedTest {
         sink.accept(list);
         assertEquals("版本 -1 的删除账本不该改镜像版本", versionBefore, DeletedMirror.version());
         assertEquals("版本 -1 的删除账本不该改镜像条数", sizeBefore, DeletedMirror.size());
+    }
+
+    /**
+     * 覆盖契约：带 {@code malformed} 字段的每条 S→C 包都要有落点畸形用例；故意不丢或没法在裸 JVM
+     * 里跑落点的必须列进 {@code withoutLandingTest} 并写清原因；其余包由反射确认确实没有 malformed 字段。
+     */
+    @Test
+    public void everyMalformedClientPacketHasALandingTest() {
+        Set<String> withLandingTest = new HashSet<String>(Arrays.asList(
+            "PacketSpeakerState", "PacketSpeakerList", "PacketFileChunk",
+            "PacketOpenSpeaker", "PacketPlaylistCommitted", "PacketSyncState",
+            "PacketUploadReply", "PacketDeletedList"));
+        // PacketCatalogDigest 的畸形分支故意不丢：解析时 total 退化成 ANNOUNCE，
+        // ClientCatalog.accept 按"服务端有新版"重问一次；重问要走网络通道，裸 JVM 测不了。
+        Set<String> withoutLandingTest = new HashSet<String>(Arrays.asList("PacketCatalogDigest"));
+        for (PacketIds.Entry entry : PacketIds.ENTRIES) {
+            if (entry.side != Side.CLIENT) {
+                continue;
+            }
+            String name = entry.type.getSimpleName();
+            if (TestMalformed.hasMalformedField(entry.type)) {
+                assertTrue(name + " 带 malformed 字段，却没有落点畸形用例（或未声明无法脱游戏测试的原因）",
+                    withLandingTest.contains(name) || withoutLandingTest.contains(name));
+            } else {
+                assertFalse(name + " 没有 malformed 字段，不该出现在落点畸形用例名单里",
+                    withLandingTest.contains(name) || withoutLandingTest.contains(name));
+            }
+        }
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {

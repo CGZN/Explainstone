@@ -37,6 +37,8 @@ public final class PeakScanner {
      * 把一路解码流从当前位置读到末尾，给出摘要。
      *
      * <p>调用方负责开流与关流——这样"用哪个后端解"与"怎么算峰值"互不认识。
+     * 若源实现 {@link TruePeakSource}，峰值取量化前的真实浮点峰值（允许 >1）；否则回退到
+     * 流过的 16 位量化峰值（0..1）。
      */
     public static TrackAnalysis scan(PcmSource source) {
         byte[] buffer = new byte[SCAN_CHUNK];
@@ -54,6 +56,8 @@ public final class PeakScanner {
         int sampleRate = Math.max(1, source.sampleRate());
         long frames = bytes / (2L * channels);
         long durationMs = frames * 1000L / sampleRate;
-        return TrackAnalysis.of(durationMs, peak);
+        float reportedPeak = source instanceof TruePeakSource
+            ? ((TruePeakSource) source).truePeak() : peak;
+        return TrackAnalysis.of(durationMs, reportedPeak);
     }
 }

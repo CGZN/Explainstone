@@ -6,11 +6,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.logic.DropCapacity;
 import com.ginka.explainstone.logic.DropFormats;
 import com.ginka.explainstone.util.Log;
+import com.ginka.explainstone.util.Threads;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
@@ -50,7 +54,7 @@ import com.google.gson.GsonBuilder;
  *     "scanIntervalSeconds": 0 }
  * </pre>
  */
-final class ServerSettings {
+public final class ServerSettings {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
@@ -94,8 +98,44 @@ final class ServerSettings {
         }
     }
 
-    /** 缓存；{@code null} = 还没读过。{@link #reset()} 之后重新读。 */
-    private static Values cached;
+    /** 设置加载线程名（不会在 tick 线程读盘，固定成一条 daemon 便于排查）。 */
+    static final String THREAD_NAME = "explainstone-settings";
+
+    private static final ExecutorService WORKER = Threads.single(THREAD_NAME);
+
+    /** 调度口子：把执行器换成测试自己的手动队列，验证加载任务不乱跑。 */
+    interface TaskQueue {
+        void execute(ExecutorService fallback, Runnable task);
+    }
+
+    private static volatile TaskQueue taskQueue;
+
+    static void setTaskQueueForTest(TaskQueue queue) {
+        taskQueue = queue;
+    }
+
+    /** 加载完成但还没应用的设置（后台只放结果，共享值只由 {@link #applyLoaded()} 改）。 */
+    private static final class Loaded {
+        final long generation;
+        final int epoch;
+        final Values values;
+
+        Loaded(long generation, int epoch, Values values) {
+            this.generation = generation;
+            this.epoch = epoch;
+            this.values = values;
+        }
+    }
+
+    /** 当前生效的值：加载完成前一直是默认值，读盘结果由主线程在 {@link #applyLoaded()} 应用。 */
+    private static volatile Values current = defaults();
+
+    /** 每次 {@link #reset()} 递增：旧任务回来时按代次丢弃，避免把上一个存档的设置写回来。 */
+    private static final AtomicLong GENERATION = new AtomicLong();
+
+    /** 后台已读完、等主线程应用的设置（跨代次结果由 {@link #applyLoaded()} 丢弃）。 */
+    private static final ConcurrentLinkedQueue<Loaded> COMPLETED =
+        new ConcurrentLinkedQueue<Loaded>();
 
     private ServerSettings() {
     }
@@ -110,23 +150,23 @@ final class ServerSettings {
     }
 
     /** 投放口总上限（字节），已过 {@link DropCapacity#sanitizeLimit}。 */
-    static synchronized long bytes() {
-        return values().dropBytes;
+    static long bytes() {
+        return current.dropBytes;
     }
 
     /** 曲库（`store/`）总上限（字节）；**0 = 不限**。 */
-    static synchronized long storeBytes() {
-        return values().storeBytes;
+    static long storeBytes() {
+        return current.storeBytes;
     }
 
     /** 拒收区总上限（字节），已过 {@link DropCapacity#sanitizeRejectLimit}。 */
-    static synchronized long rejectBytes() {
-        return values().rejectBytes;
+    static long rejectBytes() {
+        return current.rejectBytes;
     }
 
     /** 投放口认的格式（小写、不带点、至少一项）。 */
-    static synchronized List<String> formats() {
-        return values().formats;
+    static List<String> formats() {
+        return current.formats;
     }
 
     /**
@@ -136,8 +176,8 @@ final class ServerSettings {
      * "服主按自己的机器该改的那一栏"——机械盘 / 网络盘上把它设成 1，NVMe 上可以到 4–8。
      * 超过 8 一律按 8 算：再多只会让磁盘排队，还会和游戏抢核。
      */
-    static synchronized int hashThreads() {
-        return values().hashThreads;
+    static int hashThreads() {
+        return current.hashThreads;
     }
 
     /**
@@ -147,8 +187,8 @@ final class ServerSettings {
      * 多趟 IO 加逐文件 stat，耗时随 `music/` 里的文件数增长；几百首以内默认值无感，几千首或网络盘上
      * 就该由服主把间隔调大。它同样是"服主按自己的盘与曲库规模该改的那一栏"，和容量放一起。
      */
-    static synchronized int scanIntervalSeconds() {
-        return values().scanIntervalSeconds;
+    static int scanIntervalSeconds() {
+        return current.scanIntervalSeconds;
     }
 
     /** 哈希线程数：缺项 / 负数 / 0 都是"自动"；上限 8。 */
@@ -186,34 +226,102 @@ final class ServerSettings {
         return value;
     }
 
-    /** 服务端关停时清缓存：换存档 / 重进世界后重新读一次盘，行为不依赖"上一次进程里读到了什么"。 */
-    static synchronized void reset() {
-        cached = null;
+    /**
+     * 服务端关停 / 换存档：立即回到默认值并作废在途加载（决策 DN：不读盘、不阻塞）。
+     *
+     * <p>先把代次推上去，后台旧任务回来时看到代次不符就不写默认文件、也不入结果队列；
+     * {@link #current} 回到默认值，加载完成前所有调用方按默认值继续跑。
+     */
+    static void reset() {
+        GENERATION.incrementAndGet();
+        current = defaults();
+        COMPLETED.clear();
     }
 
-    private static Values values() {
-        if (cached == null) {
-            cached = load();
+    /**
+     * 启动时异步加载设置（{@code Explainstone#serverStarting} 调）：只入队，不在调用线程碰盘。
+     *
+     * <p>后台线程只做读文件 / 迁移 / 写默认，并把结果放进 {@link #COMPLETED}；真正生效由主线程
+     * 每 tick 的 {@link #applyLoaded()} 完成——共享值 {@link #current} 不在后台写。
+     */
+    public static void loadAsync() {
+        final long generation = GENERATION.get();
+        final int epoch = ServerSessionEpoch.current();
+        final File file = file();
+        final File legacy = legacyFile();
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (!isStillValid(generation, epoch)) {
+                    return;
+                }
+                Values loaded = load(file, legacy, generation, epoch);
+                if (loaded == null || !isStillValid(generation, epoch)) {
+                    return;
+                }
+                COMPLETED.add(new Loaded(generation, epoch, loaded));
+            }
+        };
+        try {
+            TaskQueue queue = taskQueue;
+            if (queue != null) {
+                queue.execute(WORKER, task);
+            } else {
+                WORKER.execute(task);
+            }
+        } catch (RuntimeException e) {
+            Log.warn("settings load schedule failed", e);
         }
-        return cached;
     }
 
-    private static Values load() {
-        File file = file();
-        File legacy = legacyFile();
+    /**
+     * 主线程每 tick 应用后台加载结果（{@code CatalogTicker} 调）：代次或会话代次已变的结果丢弃。
+     * 常驻路径只是查一眼空队列，纯内存操作。
+     */
+    static void applyLoaded() {
+        Loaded loaded;
+        while ((loaded = COMPLETED.poll()) != null) {
+            if (!isStillValid(loaded.generation, loaded.epoch)) {
+                continue;
+            }
+            current = loaded.values;
+        }
+    }
+
+    private static boolean isStillValid(long generation, int epoch) {
+        return GENERATION.get() == generation && ServerSessionEpoch.isCurrent(epoch);
+    }
+
+    private static Values load(File file, File legacy, long generation, int epoch) {
+        if (!isStillValid(generation, epoch)) {
+            return null;
+        }
         // 迁移：只有旧文件时先把它改成新名字（内容一个字节不动）。改成了就按新文件继续读；
         // 改失败（只读目录 / 被占用）则退回读旧文件并告警——不能转而写一份默认 settings.json，
         // 那会让管理员原来的上限全部失效。
         if (!file.isFile() && legacy.isFile()) {
-            if (migrateLegacy(legacy, file)) {
+            // 迁移是磁盘副作用：动手前再核一次代次，旧任务不许把上一个存档的配置改名
+            if (!isStillValid(generation, epoch)) {
+                return null;
+            }
+            if (migrateLegacy(legacy, file, generation, epoch)) {
                 Log.info("settings migrated " + LEGACY_FILE_NAME + " -> " + FILE_NAME
                     + " file=" + file.getAbsolutePath());
             } else {
+                if (!isStillValid(generation, epoch)) {
+                    return null;
+                }
                 return loadLegacyFallback(legacy, file);
             }
         }
+        if (!isStillValid(generation, epoch)) {
+            return null;
+        }
         if (!file.isFile()) {
-            Values written = writeDefault(file);
+            Values written = writeDefault(file, generation, epoch);
+            if (written == null) {
+                return null;
+            }
             Log.info("settings defaults drop=" + written.dropBytes
                 + " reject=" + written.rejectBytes
                 + " formats=" + written.formats
@@ -268,15 +376,18 @@ final class ServerSettings {
             scanIntervalSeconds(model.scanIntervalSeconds, legacy));
     }
 
-    /** 把旧文件原地改名成新文件；目标已存在或改名失败返回 false（不覆盖已有的新文件）。 */
-    private static boolean migrateLegacy(File legacy, File target) {
-        if (target.isFile()) {
+    /** 把旧文件原地改名成新文件；目标已存在、代次已变或改名失败返回 false（不覆盖已有的新文件）。 */
+    private static boolean migrateLegacy(File legacy, File target, long generation, int epoch) {
+        if (target.isFile() || !isStillValid(generation, epoch)) {
             return false;
         }
         try {
             Files.move(legacy.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
             return true;
         } catch (IOException atomicFailed) {
+            if (!isStillValid(generation, epoch)) {
+                return false;
+            }
             try {
                 Files.move(legacy.toPath(), target.toPath());
                 return true;
@@ -396,8 +507,11 @@ final class ServerSettings {
      *
      * <p>写失败只记一行——配置读不到时会回默认值，容量治理照常工作，不该因此让服务端起不来。
      */
-    private static Values writeDefault(File file) {
+    private static Values writeDefault(File file, long generation, int epoch) {
         Values values = defaults();
+        if (!isStillValid(generation, epoch)) {
+            return null;
+        }
         File parent = file.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
             Log.warn("settings dir create failed: " + parent);
@@ -431,8 +545,15 @@ final class ServerSettings {
             + "  \"scanIntervalSeconds\": " + values.scanIntervalSeconds + "\n"
             + "}\n";
         File tmp = new File(file.getPath() + ".tmp");
+        if (!isStillValid(generation, epoch)) {
+            return null;
+        }
         try {
             Files.write(tmp.toPath(), json.getBytes(StandardCharsets.UTF_8));
+            if (!isStillValid(generation, epoch)) {
+                tmp.delete();
+                return null;
+            }
             try {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE);

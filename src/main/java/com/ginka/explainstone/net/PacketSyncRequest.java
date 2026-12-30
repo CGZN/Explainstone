@@ -8,6 +8,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 
+import com.ginka.explainstone.logic.InteractionRadius;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
 
 
@@ -29,7 +30,7 @@ import com.ginka.explainstone.tile.SpeakerTileEntity;
 public class PacketSyncRequest implements IMessage {
 
     /** 对账放行距离的平方：48 格（与 {@code REQUEST_STATE} 同一口径，见 PLAN 4.4 的"取数据的距离"）。 */
-    private static final double MAX_SYNC_DISTANCE_SQ = 48.0D * 48.0D;
+    private static final double MAX_SYNC_DISTANCE_SQ = InteractionRadius.DATA_DISTANCE_SQ;
 
     private long pos;
     private int seq;

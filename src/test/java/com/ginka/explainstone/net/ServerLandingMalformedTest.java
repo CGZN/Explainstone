@@ -3,14 +3,19 @@ package com.ginka.explainstone.net;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
+import net.minecraftforge.fml.relauncher.Side;
 
 import org.junit.After;
 import org.junit.Before;
@@ -120,6 +125,50 @@ public class ServerLandingMalformedTest {
         assertNotNull("服务端落点表里没有 PacketSyncRequest", sink);
         sink.accept(player, TestMalformed.malformed(PacketSyncRequest.class));
         assertEquals("畸形对账请求不该动上传状态", 0, UploadStore.reset());
+    }
+
+    @Test
+    public void malformedClientHelloIsDroppedAndConsumesMetaQuota() throws Exception {
+        PacketRouter.ServerSink sink = PacketRouter.serverSinkForTest(PacketClientHello.class);
+        assertNotNull("服务端落点表里没有 PacketClientHello", sink);
+        sink.accept(player, TestMalformed.malformed(PacketClientHello.class));
+        assertEquals("畸形 client hello 不该建上传会话", 0, UploadStore.reset());
+
+        // 元数据窗口每玩家每 tick 8 条：上面 1 条已扣，再灌 7 条正好耗尽
+        for (int i = 0; i < 7; i++) {
+            sink.accept(player, TestMalformed.malformed(PacketClientHello.class));
+        }
+        assertFalse("畸形 client hello 也要扣元数据额度", ChunkBudget.allowMeta(PLAYER_ID));
+    }
+
+    /**
+     * 覆盖契约：带 {@code malformed} 字段的每条 C→S 包都要有落点畸形用例；没法在裸 JVM 里跑落点的
+     * 必须列进 {@code withoutLandingTest} 并写清原因；其余包由反射确认确实没有 malformed 字段。
+     * 将来给某条包加了 malformed 字段却忘了补落点用例，这里当场红。
+     */
+    @Test
+    public void everyMalformedServerPacketHasALandingTest() {
+        Set<String> withLandingTest = new HashSet<String>(Arrays.asList(
+            "PacketClientHello", "PacketCatalogRequest", "PacketUploadQuery",
+            "PacketUploadChunk", "PacketUploadDone", "PacketFileRequest",
+            "PacketSyncRequest"));
+        // PacketSpeakerAction 的畸形分支要回一条 PacketRejected（走 ModNetwork.sendTo），
+        // 裸 JVM 没有 FML 通道；解码层由 PacketDecodeFuzzTest / PacketTruncationTest 钉住，
+        // 落点行为归实机验收。
+        Set<String> withoutLandingTest = new HashSet<String>(Arrays.asList("PacketSpeakerAction"));
+        for (PacketIds.Entry entry : PacketIds.ENTRIES) {
+            if (entry.side != Side.SERVER) {
+                continue;
+            }
+            String name = entry.type.getSimpleName();
+            if (TestMalformed.hasMalformedField(entry.type)) {
+                assertTrue(name + " 带 malformed 字段，却没有落点畸形用例（或未声明无法脱游戏测试的原因）",
+                    withLandingTest.contains(name) || withoutLandingTest.contains(name));
+            } else {
+                assertFalse(name + " 没有 malformed 字段，不该出现在落点畸形用例名单里",
+                    withLandingTest.contains(name) || withoutLandingTest.contains(name));
+            }
+        }
     }
 
     /**

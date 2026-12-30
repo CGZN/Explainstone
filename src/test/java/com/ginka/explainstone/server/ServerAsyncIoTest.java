@@ -214,6 +214,7 @@ public class ServerAsyncIoTest {
             }
         });
         assertEquals(1, queue.size());
+        ServerSessionEpoch.advance();
         DropStore.reset();
 
         queue.runNext();
@@ -274,6 +275,7 @@ public class ServerAsyncIoTest {
         worker.start();
         assertTrue("后台清空应已开始并停在投放口检查点", entered.await(5, TimeUnit.SECONDS));
 
+        ServerSessionEpoch.advance();
         DropStore.reset();
         File newFile = write(new File(CatalogStore.musicDir(), "new.ogg"),
             "bbb".getBytes(StandardCharsets.UTF_8));

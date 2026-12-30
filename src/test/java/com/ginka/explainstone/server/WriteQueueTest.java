@@ -62,6 +62,7 @@ public class WriteQueueTest {
     @Before
     public void isolate() throws Exception {
         WriteQueue.setAppendHookForTest(null);
+        WriteQueue.setWorkerSpawnForTest(null);
         WriteQueue.resetEpoch();
         for (WriteQueue.Kind kind : WriteQueue.Kind.values()) {
             Files.deleteIfExists(WriteQueue.file(kind).toPath());
@@ -318,23 +319,46 @@ public class WriteQueueTest {
      * <p>以前 `worker` 引用非空就不再新建：线程被中断之后落盘链永久停摆，`flushAndWait` 只能
      * 等超时，而日志里什么都没有。
      */
-    @Test
+    @Test(timeout = 10000)
     public void writerRestartsAfterInterrupt() throws Exception {
         clear(WriteQueue.Kind.DELETED);
-        WriteQueue.append(WriteQueue.Kind.DELETED, bytes("x\n"), true);
-        WriteQueue.flushAndWait(5000L);
-        Thread first = workerThread();
-        assertNotNull("写线程应该已经起来了", first);
-        first.interrupt();
-        // 退出时会把引用清掉（最多等 2 秒）
-        long deadline = System.currentTimeMillis() + 2000L;
-        while (workerThread() == first && System.currentTimeMillis() < deadline) {
-            Thread.sleep(10L);
+        // 类级写线程可能还活着（别的用例类拉起过）：先让它退干净，下面的注入工厂才一定生效
+        Thread live = workerThread();
+        if (live != null && live.isAlive()) {
+            live.interrupt();
+            live.join(2000L);
         }
-        assertTrue("写线程应当已经退出并清掉引用", workerThread() != first);
-        WriteQueue.append(WriteQueue.Kind.DELETED, bytes("y\n"), true);
-        WriteQueue.flushAndWait(5000L);
-        assertEquals("x\ny\n", read(WriteQueue.Kind.DELETED));
+        final CountDownLatch exited = new CountDownLatch(1);
+        WriteQueue.setWorkerSpawnForTest(new WriteQueue.WorkerSpawn() {
+            @Override
+            public Thread create(final Runnable body, String name) {
+                return new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            body.run();
+                        } finally {
+                            exited.countDown();
+                        }
+                    }
+                }, name);
+            }
+        });
+        try {
+            WriteQueue.append(WriteQueue.Kind.DELETED, bytes("x\n"), true);
+            WriteQueue.flushAndWait(5000L);
+            Thread first = workerThread();
+            assertNotNull("写线程应该已经起来了", first);
+            first.interrupt();
+            // 只等事件：线程体在返回前已把 worker 引用清掉，锁存器一响就是确定状态
+            assertTrue("写线程应在中断后退出", exited.await(2L, TimeUnit.SECONDS));
+            assertTrue("写线程应当已经退出并清掉引用", workerThread() != first);
+            WriteQueue.append(WriteQueue.Kind.DELETED, bytes("y\n"), true);
+            WriteQueue.flushAndWait(5000L);
+            assertEquals("x\ny\n", read(WriteQueue.Kind.DELETED));
+        } finally {
+            WriteQueue.setWorkerSpawnForTest(null);
+        }
     }
 
     /**

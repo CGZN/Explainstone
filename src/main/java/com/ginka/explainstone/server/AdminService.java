@@ -248,18 +248,26 @@ public final class AdminService {
             AuditLog.record(actor, action, AdminResult.NOTHING_TO_DO, scope);
             return;
         }
-        CatalogStore.DeleteResult result = CatalogStore.deleteTrack(id, actor);
-        if (!result.ok) {
-            reply(sender, "msg.explainstone.admin.delete_failed",
-                result.name == null ? text : result.name);
-            AuditLog.record(actor, action, AdminResult.FAILED,
-                scope + " id=" + id.shortHex()
-                    + " drop=" + result.dropRemoved + " entity=" + result.entityRemoved);
-            return;
-        }
-        reply(sender, "msg.explainstone.admin.deleted", result.name, mib(result.bytes));
-        AuditLog.record(actor, action, AdminResult.OK,
-            scope + " name=" + result.name + " id=" + id.shortHex() + " bytes=" + result.bytes);
+        final TrackId targetId = id;
+        // 删除文件在后台线程做，回调在主线程回话与记审计（决策 DN：长 IO 不占 tick 线程）
+        CatalogStore.deleteTrackAsync(targetId, actor,
+            new java.util.function.Consumer<CatalogStore.DeleteResult>() {
+                @Override
+                public void accept(CatalogStore.DeleteResult result) {
+                    if (!result.ok) {
+                        reply(sender, "msg.explainstone.admin.delete_failed",
+                            result.name == null ? text : result.name);
+                        AuditLog.record(actor, action, AdminResult.FAILED,
+                            scope + " id=" + targetId.shortHex()
+                                + " drop=" + result.dropRemoved + " entity=" + result.entityRemoved);
+                        return;
+                    }
+                    reply(sender, "msg.explainstone.admin.deleted", result.name, mib(result.bytes));
+                    AuditLog.record(actor, action, AdminResult.OK,
+                        scope + " name=" + result.name + " id=" + targetId.shortHex()
+                            + " bytes=" + result.bytes);
+                }
+            });
     }
 
     /** 前缀对上多首时只列前三首：再多也读不完，关键是让人知道"不是唯一的"。 */

@@ -4,7 +4,9 @@ import java.io.File;
 
 import com.ginka.explainstone.audio.AudioTrack;
 import com.ginka.explainstone.audio.TrackAnalysis;
+import com.ginka.explainstone.logic.LocalPlayability;
 import com.ginka.explainstone.logic.RetryBackoff;
+import com.ginka.explainstone.playback.PlaybackClock;
 
 import net.minecraft.util.math.BlockPos;
 
@@ -28,8 +30,6 @@ final class SourceGroup {
     float amplitude;
 
     long elapsedMs;
-    /** 本组最近一次在 tickGroups 里被刷新时的世界 tick：restart() 记下一 tick 起点用它（G9-C7）。 */
-    long lastWorldTick;
     /** 起播锚点还没到（准备期）：声源可以提前建好，但还不能出声（决策 BI ②）。 */
     boolean awaitingStart;
     /** 建源时的起播点（毫秒）：真实位置 = startOffsetMs + 音频流的已播位置。 */
@@ -42,14 +42,22 @@ final class SourceGroup {
     float gain;
     String blockedReason;
     /**
-     * 最近一次"打不开音频文件"的原因（人类可读）；null = 没失败过（或已经好了）。
+     * 本机这一路流的代次：每次新建组、换曲重建、单曲循环 / 曲末自愈重来时推进。
      *
-     * <p>界面上的"正在播放"说的是**服务端**在不在播；本设备为什么不出声是另一回事。
-     * 这个字段就是后者的答案：有了它，{@code /es status} 才不会把"打不开"说成"正在起播"，
-     * 玩家也有一条能直接看到的提示，不必去翻日志。
+     * <p>本机轴（{@link LocalPlayability}）的结论按 {@code (track, generation)} 归属：
+     * 旧代次留下的失败记录不能算到新代次头上，否则换歌或重来后仍会显示"打不开"。
      */
-    String openFailureReason;
+    long generation;
+    /**
+     * 最近一次打开失败的**结构化原因**（受限枚举，不是自由文本）；null = 没失败过（或已经好了）。
+     * 只在当前代次且文件指纹未变时通过 {@link #openFailure()} 读出。
+     */
+    private LocalPlayability.Failure openFailure;
+    private long openFailureGeneration = -1L;
+    private String openFailureKey;
     boolean reported;
+    /** 本组当前这路声源是否已打过 `playback start` 日志（每次建源后首次实际播放打一次）。 */
+    boolean playbackLogged;
     /** 已经"放完但服务端还在播"的连续 tick 数。 */
     int finishedTicks;
     /** 本组是否已经因为"放完却还在播"重来过一次（防死循环）。 */
@@ -74,7 +82,7 @@ final class SourceGroup {
      */
     private boolean hasPendingSeek;
     private long pendingSeekMs;
-    private long pendingSeekAtTick;
+    private long pendingSeekAtMs;
 
     TrackAnalysis analysis;
     /**
@@ -86,10 +94,18 @@ final class SourceGroup {
     /** 后台读盘/解容器中的打开任务（由 {@link PlaybackDriver} 写入，主线程消费）。 */
     volatile PlaybackDriver.PendingOpen pendingOpen;
 
+    /** 本机代次计数：全进程单调递增，跨组 / 跨会话都不会撞号。 */
+    private static long NEXT_GENERATION;
+
+    private static synchronized long nextGeneration() {
+        return ++NEXT_GENERATION;
+    }
+
     SourceGroup(BlockPos pos, String track) {
         this.pos = pos;
         this.track = track;
         this.file = TrackFiles.fileOf(track);
+        this.generation = nextGeneration();
     }
 
     /** 真实播放位置（毫秒）：起播点 + 音频流自己走过多远（含跳过的部分）。 */
@@ -109,9 +125,20 @@ final class SourceGroup {
      * 否则 tickGroups 会用快照重算 elapsed，时长未知时重开会直接落到曲末立即结束（G9-C7）。
      */
     void restart() {
+        restart(PlaybackClock.nowMs());
+    }
+
+    /** 同 {@link #restart()}，但由调用方给出当前单调毫秒（单测可喂假时钟）。 */
+    void restart(long nowMs) {
         dispose();
+        // 重来一次属于新代次：上一代次的打开失败（及冷却）不能继续算在这一代头上
+        generation = nextGeneration();
+        clearOpenFailure();
+        openFailKey = null;
+        openFailures = 0;
+        openRetryAtMs = 0L;
         elapsedMs = 0L;
-        requestSeek(0L, lastWorldTick + 1L);
+        requestSeek(0L, nowMs);
     }
 
     // ------------------------------------------------------------------ 打开失败冷却
@@ -135,12 +162,43 @@ final class SourceGroup {
         openRetryAtMs = nowMs + RetryBackoff.delayTicks(openFailures) * 50L;
     }
 
-    /** 打开成功：把冷却记录清掉，之前那条"打不开"的理由也不再成立。 */
+    /** 记一次结构化的打开失败（绑定当前代次与文件指纹）；调用方同时仍调用 {@link #noteOpenFailed} 进入冷却。 */
+    void noteOpenFailure(LocalPlayability.Failure failure) {
+        if (failure == null) {
+            return;
+        }
+        openFailure = failure;
+        openFailureGeneration = generation;
+        openFailureKey = fileKey();
+    }
+
+    /**
+     * 当前代次仍然成立的失败原因；没失败过、换过代次、或文件指纹变了（被替换 / 删除 / 补全）
+     * 都返回 null，并把已失效的记录清掉。
+     */
+    LocalPlayability.Failure openFailure() {
+        if (openFailure == null) {
+            return null;
+        }
+        if (openFailureGeneration != generation || !fileKey().equals(openFailureKey)) {
+            clearOpenFailure();
+            return null;
+        }
+        return openFailure;
+    }
+
+    private void clearOpenFailure() {
+        openFailure = null;
+        openFailureGeneration = -1L;
+        openFailureKey = null;
+    }
+
+    /** 打开成功：把冷却记录清掉，之前那条"打不开"的失败也不再成立。 */
     void noteOpenSucceeded() {
         openFailKey = null;
         openFailures = 0;
         openRetryAtMs = 0L;
-        openFailureReason = null;
+        clearOpenFailure();
     }
 
     /** 文件指纹：路径 + 大小 + 修改时间。文件被替换 / 补全后指纹变化，冷却随之失效。 */
@@ -153,11 +211,11 @@ final class SourceGroup {
 
     // ------------------------------------------------------------------ 对账 RESTART 的起播目标
 
-    /** 记下对账判出的起播目标（{@code nowTick} 为当时的世界 tick；之后每过一 tick 自动往前补）。 */
-    void requestSeek(long targetMs, long nowTick) {
+    /** 记下对账判出的起播目标（{@code nowMs} 为当时的单调毫秒；之后按经过的毫秒自动往前补）。 */
+    void requestSeek(long targetMs, long nowMs) {
         hasPendingSeek = true;
         pendingSeekMs = Math.max(0L, targetMs);
-        pendingSeekAtTick = nowTick;
+        pendingSeekAtMs = nowMs;
         pendingSkipMs = 0L;
     }
 
@@ -165,7 +223,7 @@ final class SourceGroup {
     void consumePendingSeek() {
         hasPendingSeek = false;
         pendingSeekMs = 0L;
-        pendingSeekAtTick = 0L;
+        pendingSeekAtMs = 0L;
     }
 
     /** 是否还有没被建源消费掉的对账起播目标（单测 / 诊断用）。 */
@@ -174,15 +232,18 @@ final class SourceGroup {
     }
 
     /**
-     * 这一 tick 用来建源的"已播毫秒"：有未消费的对账目标就按它算（外加经过的 tick），
+     * 这一 tick 用来建源的"已播毫秒"：有未消费的对账目标就按它算（外加经过的单调毫秒），
      * 否则按快照时钟算出来的数。
      */
-    long effectiveElapsedMs(long snapshotElapsedMs, long nowTick) {
+    long effectiveElapsedMs(long snapshotElapsedMs, long nowMs) {
         if (!hasPendingSeek) {
             return snapshotElapsedMs;
         }
-        long drift = Math.max(0L, nowTick - pendingSeekAtTick) * 50L;
-        return pendingSeekMs + drift;
+        long drift = nowMs <= pendingSeekAtMs ? 0L : nowMs - pendingSeekAtMs;
+        if (drift < 0L) {
+            drift = Long.MAX_VALUE;
+        }
+        return drift > Long.MAX_VALUE - pendingSeekMs ? Long.MAX_VALUE : pendingSeekMs + drift;
     }
 
     float peak() {
@@ -200,5 +261,6 @@ final class SourceGroup {
             audio = null;
         }
         blockedReason = null;
+        playbackLogged = false;
     }
 }

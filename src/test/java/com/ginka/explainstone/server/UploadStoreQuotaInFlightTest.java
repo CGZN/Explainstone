@@ -91,6 +91,7 @@ public class UploadStoreQuotaInFlightTest {
 
     @After
     public void tearDown() throws Exception {
+        UploadStore.setTaskQueueForTest(null);
         UploadStore.setPlayerFinderForTest(null);
         UploadStore.setReplySinkForTest(null);
         UploadStore.reset();
@@ -172,10 +173,8 @@ public class UploadStoreQuotaInFlightTest {
         return field.getLong(null);
     }
 
-    private static int uploadEpoch() throws Exception {
-        Field field = UploadStore.class.getDeclaredField("uploadEpoch");
-        field.setAccessible(true);
-        return field.getInt(null);
+    private static int uploadEpoch() {
+        return ServerSessionEpoch.current();
     }
 
     private TrackEntry entryOf(String name) {
@@ -185,6 +184,17 @@ public class UploadStoreQuotaInFlightTest {
             }
         }
         return null;
+    }
+
+    private static void pumpUpload(ManualTasks.ManualQueue queue) {
+        for (int i = 0; i < 50; i++) {
+            queue.runAll();
+            UploadStore.tick();
+            if (queue.isEmpty()) {
+                return;
+            }
+        }
+        throw new AssertionError("上传后台任务未收敛");
     }
 
     private void query(TrackId id, String name, long bytes, int token) {
@@ -227,40 +237,39 @@ public class UploadStoreQuotaInFlightTest {
         byte[] page = vorbisPage5s();
         TrackId id = idOf(page);
 
-        query(id, "song.ogg", page.length, 1);
-        assertEquals(Integer.valueOf(PacketUploadReply.ACCEPT), codes.get(0));
-        UploadStore.onChunk(player, new PacketUploadChunk(id, 0, page));
-        UploadStore.onDone(player, new PacketUploadDone(id));
+        ManualTasks.ManualQueue queue = new ManualTasks.ManualQueue();
+        UploadStore.setTaskQueueForTest(queue);
+        try {
+            query(id, "song.ogg", page.length, 1);
+            pumpUpload(queue);
+            assertEquals(Integer.valueOf(PacketUploadReply.ACCEPT), codes.get(codes.size() - 1));
+            UploadStore.onChunk(player, new PacketUploadChunk(id, 0, page));
+            pumpUpload(queue);
 
-        // 收尾在后台还没登记：这时把目录用量顶到只差当前这一份；同 tick 立刻再问下一首
-        registerOwned(hexId(4001), "near.ogg",
-            UploadStore.PER_PLAYER_BYTES - page.length);
-        query(hexId(4002), "next.ogg", 10L, 2);
+            UploadStore.onDone(player, new PacketUploadDone(id));
+            assertEquals("Done 探测应交给注入的队列", 1, queue.size());
 
-        assertEquals("同 tick Done 后立刻 Query 必须计入后台在途字节",
-            Integer.valueOf(PacketUploadReply.QUOTA_BYTES), codes.get(codes.size() - 1));
-        assertEquals(Integer.valueOf(2), tokens.get(tokens.size() - 1));
-        assertNull("被拒的下一首不应建立会话（在途那份仍挂在后台）",
-            entryOf("next.ogg"));
+            // 探测还没应用：这时把目录用量顶到只差当前这一份；同 tick 立刻再问下一首
+            registerOwned(hexId(4001), "near.ogg",
+                UploadStore.PER_PLAYER_BYTES - page.length);
+            query(hexId(4002), "next.ogg", 10L, 2);
 
-        // 等后台收尾落地后主线程登记：当前这笔确实在配额内，应成功
-        // 实体落盘后后台线程还要读编码与时长，结果才入主线程队列；只看实体存在就 tick
-        // 一次可能抢在入队前（单测竞态）。在截止前反复 tick 等登记出现。
-        long deadline = System.currentTimeMillis() + 3000L;
-        File target = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
-        while (System.currentTimeMillis() < deadline && !target.isFile()) {
-            Thread.sleep(2L);
+            assertEquals("同 tick Done 后立刻 Query 必须计入探测在途字节",
+                Integer.valueOf(PacketUploadReply.QUOTA_BYTES), codes.get(codes.size() - 1));
+            assertEquals("拒绝回执要带回本次询问的 token",
+                Integer.valueOf(2), tokens.get(tokens.size() - 1));
+            assertNull("被拒的下一首不应建立会话（在途那份仍挂在后台）",
+                entryOf("next.ogg"));
+
+            // 跑完后台上传探测与收尾，再由主线程 tick 登记：当前这笔确实在配额内，应成功
+            pumpUpload(queue);
+            assertNotNull("后台上传完成后应登记本条", entryOf("song.ogg"));
+            assertEquals("收尾完成后在途字节归零", 0L, finalizingBytesGlobal());
+            assertEquals("成功回执为 DONE",
+                Integer.valueOf(PacketUploadReply.DONE), codes.get(codes.size() - 1));
+        } finally {
+            UploadStore.setTaskQueueForTest(null);
         }
-        while (System.currentTimeMillis() < deadline && entryOf("song.ogg") == null) {
-            UploadStore.tick();
-            if (entryOf("song.ogg") == null) {
-                Thread.sleep(2L);
-            }
-        }
-        assertNotNull("后台上传完成后应登记本条", entryOf("song.ogg"));
-        assertEquals("收尾完成后在途字节归零", 0L, finalizingBytesGlobal());
-        assertEquals("成功回执为 DONE",
-            Integer.valueOf(PacketUploadReply.DONE), codes.get(codes.size() - 1));
     }
 
     @Test
@@ -269,21 +278,30 @@ public class UploadStoreQuotaInFlightTest {
         byte[] page = vorbisPage5s();
         TrackId id = idOf(page);
 
-        query(id, "late.ogg", page.length, 1);
-        assertEquals(Integer.valueOf(PacketUploadReply.ACCEPT), codes.get(0));
-        UploadStore.onChunk(player, new PacketUploadChunk(id, 0, page));
-        // Query 到 Done 之间同一玩家用量被别的提交顶满
-        registerOwned(hexId(5001), "fill.ogg", UploadStore.PER_PLAYER_BYTES - 10L);
+        ManualTasks.ManualQueue queue = new ManualTasks.ManualQueue();
+        UploadStore.setTaskQueueForTest(queue);
+        try {
+            query(id, "late.ogg", page.length, 1);
+            pumpUpload(queue);
+            assertEquals(Integer.valueOf(PacketUploadReply.ACCEPT), codes.get(codes.size() - 1));
+            UploadStore.onChunk(player, new PacketUploadChunk(id, 0, page));
+            pumpUpload(queue);
+            // Query 到 Done 之间同一玩家用量被别的提交顶满
+            registerOwned(hexId(5001), "fill.ogg", UploadStore.PER_PLAYER_BYTES - 10L);
 
-        File part = currentPart();
-        UploadStore.onDone(player, new PacketUploadDone(id));
+            File part = currentPart();
+            UploadStore.onDone(player, new PacketUploadDone(id));
+            pumpUpload(queue);
 
-        assertEquals("Done 复核超限应回配额错误",
-            Integer.valueOf(PacketUploadReply.QUOTA_BYTES), codes.get(codes.size() - 1));
-        assertEquals(Integer.valueOf(1), tokens.get(tokens.size() - 1));
-        assertFalse("超限残片必须删掉", part.isFile());
-        assertFalse("不应交给后台收尾", CatalogStore.containsId(id));
-        assertEquals("没有记在途字节", 0L, finalizingBytesGlobal());
+            assertEquals("Done 复核超限应回配额错误",
+                Integer.valueOf(PacketUploadReply.QUOTA_BYTES), codes.get(codes.size() - 1));
+            assertEquals(Integer.valueOf(1), tokens.get(tokens.size() - 1));
+            assertFalse("超限残片必须删掉", part.isFile());
+            assertFalse("不应交给后台收尾", CatalogStore.containsId(id));
+            assertEquals("没有记在途字节", 0L, finalizingBytesGlobal());
+        } finally {
+            UploadStore.setTaskQueueForTest(null);
+        }
     }
 
     @Test
@@ -331,9 +349,16 @@ public class UploadStoreQuotaInFlightTest {
 
         assertEquals(Integer.valueOf(PacketUploadReply.NOT_OGG), codes.get(codes.size() - 1));
         // 失败也要把该玩家在途释放：下一次 Query 不能被已失败的收尾继续挡着
-        query(hexId(6001), "after-fail.ogg", 10L, 11);
-        assertEquals("在途已释放：小文件在空配额下应受理",
-            Integer.valueOf(PacketUploadReply.ACCEPT), codes.get(codes.size() - 1));
+        ManualTasks.ManualQueue queue = new ManualTasks.ManualQueue();
+        UploadStore.setTaskQueueForTest(queue);
+        try {
+            query(hexId(6001), "after-fail.ogg", 10L, 11);
+            pumpUpload(queue);
+            assertEquals("在途已释放：小文件在空配额下应受理",
+                Integer.valueOf(PacketUploadReply.ACCEPT), codes.get(codes.size() - 1));
+        } finally {
+            UploadStore.setTaskQueueForTest(null);
+        }
         UploadStore.reset();
     }
 

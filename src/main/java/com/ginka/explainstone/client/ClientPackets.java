@@ -52,11 +52,9 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketSpeakerState state = (PacketSpeakerState) message;
-                if (state.malformed() != null) {
-                    // **整份丢掉**，不写半个快照：列表空、其余字段仍然有值的那种快照会被
-                    // 当成"服务端说没有曲目"用下去，比没有快照难查得多。
-                    Log.warn("丢弃一份畸形的方块状态快照：" + state.malformed());
-                    chat("msg.explainstone.state.bad", state.malformed());
+                // **整份丢掉**，不写半个快照：列表空、其余字段仍然有值的那种快照会被
+                // 当成"服务端说没有曲目"用下去，比没有快照难查得多。
+                if (dropMalformedWithChat("丢弃一份畸形的方块状态快照：", state.malformed())) {
                     return;
                 }
                 ClientSpeakerCache.accept(state);
@@ -66,10 +64,8 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketSpeakerList list = (PacketSpeakerList) message;
-                if (list.malformed() != null) {
-                    // 畸形批次整份丢弃：客户端会按版本重新要一次（见 ClientSpeakerCache）
-                    Log.warn("丢弃一批畸形的方块曲目列表：" + list.malformed());
-                    chat("msg.explainstone.state.bad", list.malformed());
+                // 畸形批次整份丢弃：客户端会按版本重新要一次（见 ClientSpeakerCache）
+                if (dropMalformedWithChat("丢弃一批畸形的方块曲目列表：", list.malformed())) {
                     return;
                 }
                 ClientSpeakerCache.acceptList(list);
@@ -79,11 +75,9 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketCatalogDigest digest = (PacketCatalogDigest) message;
-                if (digest.malformed() != null) {
-                    // 解析时已经把 total 退化成 ANNOUNCE：accept 会按"服务端有新版"去重问一次，
-                    // 所以这里只补一行日志，不拦
-                    Log.warn("丢弃一份畸形的目录批次：" + digest.malformed());
-                }
+                // 解析时已经把 total 退化成 ANNOUNCE：accept 会按"服务端有新版"去重问一次，
+                // 所以这里只补一行日志，不拦（dropMalformed 返回 true 也不 return）
+                dropMalformed("丢弃一份畸形的目录批次：", digest.malformed());
                 ClientCatalog.accept(digest);
             }
         });
@@ -91,9 +85,8 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketFileChunk chunk = (PacketFileChunk) message;
-                if (chunk.malformed() != null) {
-                    // 丢掉这一片：在途请求靠 5 秒超时重发，读半片反而会把偏移写歪
-                    Log.warn("丢弃一片畸形的文件分片：" + chunk.malformed());
+                // 丢掉这一片：在途请求靠 5 秒超时重发，读半片反而会把偏移写歪
+                if (dropMalformed("丢弃一片畸形的文件分片：", chunk.malformed())) {
                     return;
                 }
                 FileFetcher.onChunk(chunk);
@@ -103,8 +96,7 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketOpenSpeaker open = (PacketOpenSpeaker) message;
-                if (open.malformed() != null) {
-                    Log.warn("丢弃一条畸形的入口包：" + open.malformed());
+                if (dropMalformed("丢弃一条畸形的入口包：", open.malformed())) {
                     return;
                 }
                 Minecraft minecraft = Minecraft.getMinecraft();
@@ -120,9 +112,8 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketPlaylistCommitted committed = (PacketPlaylistCommitted) message;
-                if (committed.malformed() != null) {
-                    // 空列表会被界面当成"草稿转正"（列表真的清空了），比丢掉更糟
-                    Log.warn("丢弃一条畸形的回执：" + committed.malformed());
+                // 空列表会被界面当成"草稿转正"（列表真的清空了），比丢掉更糟
+                if (dropMalformed("丢弃一条畸形的回执：", committed.malformed())) {
                     return;
                 }
                 SpeakerScreen.onCommitted(committed.pos(), committed.tracks());
@@ -132,9 +123,8 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketSyncState sync = (PacketSyncState) message;
-                if (sync.malformed() != null) {
-                    // 下一拍（5 秒）会再问一次，丢一份不补
-                    Log.warn("丢弃一份畸形的对账回包：" + sync.malformed());
+                // 下一拍（5 秒）会再问一次，丢一份不补
+                if (dropMalformed("丢弃一份畸形的对账回包：", sync.malformed())) {
                     return;
                 }
                 SpeakerPlayback.acceptSync(sync);
@@ -144,9 +134,8 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketUploadReply reply = (PacketUploadReply) message;
-                if (reply.malformed() != null) {
-                    // 丢掉这一句，上传任务会按自己的超时收摊；读半句反而会把任务判成别的状态
-                    Log.warn("丢弃一条畸形的上传回执：" + reply.malformed());
+                // 丢掉这一句，上传任务会按自己的超时收摊；读半句反而会把任务判成别的状态
+                if (dropMalformed("丢弃一条畸形的上传回执：", reply.malformed())) {
                     return;
                 }
                 Uploader.onReply(reply);
@@ -197,4 +186,25 @@ public final class ClientPackets {
             player.sendMessage(new TextComponentTranslation(key, detail));
         }
     }
+    /**
+     * 畸形 S→C 包的统一出口：记一行 WARN 并回 true（调用方直接 return）。
+     * prefix 保留每条包原有的提示前缀，日志字段与旧模板一致。
+     */
+    private static boolean dropMalformed(String prefix, String malformed) {
+        if (malformed == null) {
+            return false;
+        }
+        Log.warn(prefix + malformed);
+        return true;
+    }
+
+    /** 同 {@link #dropMalformed}，再给玩家一条聊天提示（快照 / 列表这类玩家点开就可见的包）。 */
+    private static boolean dropMalformedWithChat(String prefix, String malformed) {
+        if (!dropMalformed(prefix, malformed)) {
+            return false;
+        }
+        chat("msg.explainstone.state.bad", malformed);
+        return true;
+    }
+
 }

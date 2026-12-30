@@ -51,13 +51,17 @@ public final class DeletedMirror {
     /** 两次主动请求的最小间隔（毫秒）：点十行上传不该发十个包（服务端每 10 秒本来也会推）。 */
     private static final long ASK_INTERVAL_MS = 2000L;
 
-    private static final DeletedView VIEW = new DeletedView();
+    /** 删除账本镜像与主动请求节流：换服 / 断线时一起作废。 */
+    private static final class State {
+        final DeletedView view = new DeletedView();
+        final Object lock = new Object();
+        long lastAskMs = Long.MIN_VALUE;
+    }
+
+    private static final State STATE = new State();
 
     /** 请求发送的后台线程：一条就够（请求本身没有返回值，顺序也不重要）。 */
     private static final ExecutorService ASKER = Threads.single("explainstone-deleted-ask");
-
-    private static final Object LOCK = new Object();
-    private static long lastAskMs = Long.MIN_VALUE;
 
     private DeletedMirror() {
     }
@@ -68,10 +72,13 @@ public final class DeletedMirror {
             // 还没握手：这份包可能是上一台服务器的迟到包（换服时 DeletedMirror 已 reset）
             return;
         }
-        boolean changed = VIEW.apply(version, ids);
+        boolean changed = STATE.view.apply(version, ids);
+        // 删除镜像每来一份都校准本地音频索引的当前服结论（命中记 deleted，不再命中回 unsent）；
+        // local 作用域由 LocalMusicIndex 忽略 deleted，绝不写入
+        LocalMusicIndex.onDeletedMirror(ids);
         if (changed) {
             // 字段名一律 ASCII（附录 C.34）：latest.log 是平台编码，中文 grep 不到
-            Log.info("deleted list version=" + version + " ids=" + VIEW.size() + " (client)");
+            Log.info("deleted list version=" + version + " ids=" + STATE.view.size() + " (client)");
         }
     }
 
@@ -86,9 +93,9 @@ public final class DeletedMirror {
         if (id == null) {
             return false;
         }
-        boolean removed = VIEW.forget(id);
+        boolean removed = STATE.view.forget(id);
         if (removed) {
-            Log.info("deleted forget id=" + id.shortHex() + " ids=" + VIEW.size()
+            Log.info("deleted forget id=" + id.shortHex() + " ids=" + STATE.view.size()
                 + " (optimistic, client)");
         }
         return removed;
@@ -96,17 +103,17 @@ public final class DeletedMirror {
 
     /** 这份内容服务端删过吗（按哈希，名字不参与）。 */
     public static boolean contains(TrackId id) {
-        return VIEW.contains(id);
+        return STATE.view.contains(id);
     }
 
     /** 手上这份有几条；界面/排障用。 */
     public static int size() {
-        return VIEW.size();
+        return STATE.view.size();
     }
 
     /** 手上这份的版本；-1 = 还没收到过（与"空账本"不同）。 */
     public static int version() {
-        return VIEW.version();
+        return STATE.view.version();
     }
 
     /**
@@ -121,11 +128,11 @@ public final class DeletedMirror {
             return;
         }
         long now = System.currentTimeMillis();
-        synchronized (LOCK) {
-            if (!force && lastAskMs != Long.MIN_VALUE && now - lastAskMs < ASK_INTERVAL_MS) {
+        synchronized (STATE.lock) {
+            if (!force && STATE.lastAskMs != Long.MIN_VALUE && now - STATE.lastAskMs < ASK_INTERVAL_MS) {
                 return;
             }
-            lastAskMs = now;
+            STATE.lastAskMs = now;
         }
         try {
             ClientThreads.execute(ASKER, () -> {
@@ -143,9 +150,9 @@ public final class DeletedMirror {
 
     /** 换服 / 断线：整份作废（A 服删过不代表 B 服删过）。 */
     public static void reset() {
-        VIEW.reset();
-        synchronized (LOCK) {
-            lastAskMs = Long.MIN_VALUE;
+        STATE.view.reset();
+        synchronized (STATE.lock) {
+            STATE.lastAskMs = Long.MIN_VALUE;
         }
     }
 }

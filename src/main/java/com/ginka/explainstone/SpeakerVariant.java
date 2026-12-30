@@ -1,6 +1,7 @@
 package com.ginka.explainstone;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -35,8 +36,8 @@ public enum SpeakerVariant {
     ANDESITE("andesite_speaker_block");
 
     /** 已启用的变体：五个（基础款 + 四种石纹）。 */
-    public static final List<SpeakerVariant> ACTIVE = Arrays.asList(
-        STONE, COBBLESTONE, GRANITE, DIORITE, ANDESITE);
+    public static final List<SpeakerVariant> ACTIVE = Collections.unmodifiableList(Arrays.asList(
+        STONE, COBBLESTONE, GRANITE, DIORITE, ANDESITE));
 
     public final String registryName;
 

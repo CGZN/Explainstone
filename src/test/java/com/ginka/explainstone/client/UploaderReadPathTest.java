@@ -53,17 +53,29 @@ public class UploaderReadPathTest {
     }
 
     private static Field field(String name) throws Exception {
-        Field field = Uploader.class.getDeclaredField(name);
+        try {
+            Field field = Uploader.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (java.lang.NoSuchFieldException e) {
+            Field field = state().getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        }
+    }
+
+    private static Object state() throws Exception {
+        Field field = Uploader.class.getDeclaredField("STATE");
         field.setAccessible(true);
-        return field;
+        return field.get(null);
     }
 
     @SuppressWarnings("unchecked")
     private static void clearState() throws Exception {
-        field("job").set(null, null);
-        ((Deque<Object>) field("queue").get(null)).clear();
-        ((Deque<Object>) field("confirmQueue").get(null)).clear();
-        ((Queue<Object>) field("READ_RESULTS").get(null)).clear();
+        field("job").set(state(), null);
+        ((Deque<Object>) field("queue").get(state())).clear();
+        ((Deque<Object>) field("confirmQueue").get(state())).clear();
+        ((Queue<Object>) field("READ_RESULTS").get(state())).clear();
     }
 
     private static Object newJob(File file, String name, long size) throws Exception {
@@ -187,8 +199,8 @@ public class UploaderReadPathTest {
         Object job = null;
         try {
             job = newJob(file, file.getName(), content.length);
-            field("job").set(null, job);
-            field("tick").setLong(null, 321L);
+            field("job").set(state(), job);
+            field("tick").setLong(state(), 321L);
             setInt(job, "phase", UploadPhases.SENDING);
             setInt(job, "chunkCount", 2);
             setInt(job, "readNext", 2);     // 不让 pumpReads 再派新读
@@ -217,11 +229,11 @@ public class UploaderReadPathTest {
             "explainstone-missing-" + System.nanoTime() + ".ogg");
         Object job = newJob(missing, "missing.ogg", 100L);
         try {
-            field("job").set(null, job);
+            field("job").set(state(), job);
             setInt(job, "readsInFlight", 1);
             invokeReadChunk(job, 0, 100);
 
-            Queue<?> results = (Queue<?>) field("READ_RESULTS").get(null);
+            Queue<?> results = (Queue<?>) field("READ_RESULTS").get(state());
             assertEquals("读失败也必须投回一份结果（否则 readsInFlight 永不归零）",
                 1, results.size());
             Object result = results.peek();
@@ -237,16 +249,16 @@ public class UploaderReadPathTest {
         File missing = new File(System.getProperty("java.io.tmpdir"),
             "explainstone-missing-" + System.nanoTime() + ".ogg");
         Object job = newJob(missing, "missing.ogg", 100L);
-        field("job").set(null, job);
+        field("job").set(state(), job);
         setInt(job, "readsInFlight", 1);
         invokeReadChunk(job, 0, 100);
-        Queue<?> results = (Queue<?>) field("READ_RESULTS").get(null);
+        Queue<?> results = (Queue<?>) field("READ_RESULTS").get(state());
         assertEquals(1, results.size());
 
         Uploader.reset();
 
         assertTrue("断线重置后旧任务的读结果必须清空",
-            ((Queue<?>) field("READ_RESULTS").get(null)).isEmpty());
+            ((Queue<?>) field("READ_RESULTS").get(state())).isEmpty());
     }
 
     @Test
@@ -271,8 +283,8 @@ public class UploaderReadPathTest {
         Object job = null;
         try {
             job = newJob(file, file.getName(), size);
-            field("job").set(null, job);
-            field("tick").setLong(null, 10L);
+            field("job").set(state(), job);
+            field("tick").setLong(state(), 10L);
             setInt(job, "phase", UploadPhases.SENDING);
             setInt(job, "chunkCount", chunks);
             setInt(job, "readNext", 0);
@@ -354,21 +366,21 @@ public class UploaderReadPathTest {
         Object newJob = null;
         try {
             oldJob = newJob(file, "old.ogg", size);
-            field("job").set(null, oldJob);
-            field("tick").setLong(null, 7L);
+            field("job").set(state(), oldJob);
+            field("tick").setLong(state(), 7L);
             setInt(oldJob, "phase", UploadPhases.SENDING);
             setInt(oldJob, "chunkCount", 2);
             setInt(oldJob, "readNext", 1);
             setInt(oldJob, "readsInFlight", 1);
             invokeReadChunk(oldJob, 0, ChunkPlan.CHUNK_BYTES);
-            assertEquals(1, ((Queue<?>) field("READ_RESULTS").get(null)).size());
+            assertEquals(1, ((Queue<?>) field("READ_RESULTS").get(state())).size());
 
             Uploader.reset();
             assertTrue("reset 后旧任务的读结果应清空",
-                ((Queue<?>) field("READ_RESULTS").get(null)).isEmpty());
+                ((Queue<?>) field("READ_RESULTS").get(state())).isEmpty());
             assertTrue("reset 后旧任务应标记 readerReleased",
                 getBoolean(oldJob, "readerReleased"));
-            assertNull(field("job").get(null));
+            assertNull(field("job").get(state()));
             // 关闭句柄任务（排在手动队列里）跑掉，避免测试结束留句柄
             for (Runnable task : tasks) {
                 task.run();
@@ -377,8 +389,8 @@ public class UploaderReadPathTest {
             closeIo(oldJob);
 
             newJob = newJob(file, "new.ogg", size);
-            field("job").set(null, newJob);
-            field("tick").setLong(null, 9L);
+            field("job").set(state(), newJob);
+            field("tick").setLong(state(), 9L);
             setInt(newJob, "phase", UploadPhases.SENDING);
             setInt(newJob, "chunkCount", 2);
             setInt(newJob, "readNext", 2);
@@ -387,7 +399,7 @@ public class UploaderReadPathTest {
 
             // 旧任务的一条迟到结果（指向已作废任务）到达主线程
             Object staleChunk = newReadChunk(1, new byte[] { 1, 2, 3 }, null);
-            ((Queue<Object>) field("READ_RESULTS").get(null)).add(newReadResult(oldJob, staleChunk));
+            ((Queue<Object>) field("READ_RESULTS").get(state())).add(newReadResult(oldJob, staleChunk));
             Uploader.drainReadResults();
 
             assertEquals("迟到结果不得改动新任务的在途计数", 1, getInt(newJob, "readsInFlight"));
@@ -399,7 +411,7 @@ public class UploaderReadPathTest {
             // 已作废任务即便还有 IO 任务跑起来，也不得再入队结果
             invokeReadChunk(oldJob, 0, ChunkPlan.CHUNK_BYTES);
             assertTrue("已释放任务不应再投递读结果",
-                ((Queue<?>) field("READ_RESULTS").get(null)).isEmpty());
+                ((Queue<?>) field("READ_RESULTS").get(state())).isEmpty());
             assertEquals("已释放任务不应再触碰新任务", 1, getInt(newJob, "readsInFlight"));
         } finally {
             closeIo(oldJob);

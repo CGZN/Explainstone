@@ -29,8 +29,8 @@ import net.minecraft.tileentity.TileEntity;
  *
  * <p>字段分两组（见 PLAN 3.4）：
  * <ul>
- *   <li><b>配置</b>：勾选的曲目列表 {@code Tracks}、音量、可听范围、播放模式</li>
- *   <li><b>播放状态</b>：{@code Current}（放到列表第几首）、{@code Paused}（暂停还是停止）</li>
+ *   <li><b>配置</b>：{@code Tracks}（勾选的曲目列表）、{@code ListVersion}、{@code Volume}、{@code AudibleRange}、{@code Mode}、{@code Current}（放到列表第几首）、{@code Configured}、{@code LastOperator}</li>
+ *   <li><b>播放状态</b>：{@code State}、{@code ElapsedMs}、{@code DurationMs}、{@code Anchor}（三态 + 已播基准 + 锚点 + 时长；没有 {@code Paused} 键，读端也不猜）</li>
  * </ul>
  * 时间轴整段交给 {@link PlaybackTimeline}（三态 + 锚点 + 已播基准），
  * **暂停保留进度**（决策 Q）。是否"正在发声"仍写在 blockstate 的 {@code playing} 里——

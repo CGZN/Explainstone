@@ -140,7 +140,7 @@ final class IndexLedger {
             return false;
         }
         // 脏的超过全表一半（或一次改太多）：整份重写更省，也顺手把历史行清掉
-        if (DIRTY.size() > CatalogStore.MAX_DELTA_ROWS
+        if (DIRTY.size() > CatalogPersistence.MAX_DELTA_ROWS
             || DIRTY.size() * 2 >= CATALOG.size()) {
             compact(urgent);
             return true;

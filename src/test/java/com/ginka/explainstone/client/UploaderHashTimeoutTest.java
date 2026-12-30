@@ -76,18 +76,30 @@ public class UploaderHashTimeoutTest {
     }
 
     private static Field field(String name) throws Exception {
-        Field field = Uploader.class.getDeclaredField(name);
+        try {
+            Field field = Uploader.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (java.lang.NoSuchFieldException e) {
+            Field field = state().getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        }
+    }
+
+    private static Object state() throws Exception {
+        Field field = Uploader.class.getDeclaredField("STATE");
         field.setAccessible(true);
-        return field;
+        return field.get(null);
     }
 
     @SuppressWarnings("unchecked")
     private static void clearState() throws Exception {
-        field("job").set(null, null);
-        ((Deque<Object>) field("queue").get(null)).clear();
-        ((Deque<Object>) field("confirmQueue").get(null)).clear();
-        ((Queue<Object>) field("READ_RESULTS").get(null)).clear();
-        field("tick").setLong(null, 0L);
+        field("job").set(state(), null);
+        ((Deque<Object>) field("queue").get(state())).clear();
+        ((Deque<Object>) field("confirmQueue").get(state())).clear();
+        ((Queue<Object>) field("READ_RESULTS").get(state())).clear();
+        field("tick").setLong(state(), 0L);
     }
 
     private static Object newJob(File file, String name, long size) throws Exception {
@@ -129,7 +141,7 @@ public class UploaderHashTimeoutTest {
     @Test
     public void queuedHashBehindBacklogDoesNotFailOnOldTickTimeout() throws Exception {
         Object job = newJob(file, file.getName(), file.length());
-        field("job").set(null, job);
+        field("job").set(state(), job);
         setLong(job, "lastTick", 0L);
         invokePrepare(job);
         assertEquals("prepare 应把哈希任务排进后台单线程队列", 1, hashTasks.size());
@@ -142,7 +154,7 @@ public class UploaderHashTimeoutTest {
             Uploader.tick();
         }
 
-        assertSame("排队等待不应被 WAIT_HASH 超时判死", job, field("job").get(null));
+        assertSame("排队等待不应被 WAIT_HASH 超时判死", job, field("job").get(state()));
         assertEquals("任务仍停在检查相位等待哈希", UploadPhases.CHECKING,
             job.getClass().getDeclaredField("phase").getInt(job));
         assertEquals("不应弹出超时失败提示", noticeBefore, UploadNotice.sequence());
@@ -151,7 +163,7 @@ public class UploaderHashTimeoutTest {
     @Test
     public void runningHashOverExecutionLimitFails() throws Exception {
         Object job = newJob(file, file.getName(), file.length());
-        field("job").set(null, job);
+        field("job").set(state(), job);
         setLong(job, "lastTick", 0L);
         setBoolean(job, "hashStarted", true);
         setLong(job, "hashStartedAtMs",
@@ -160,19 +172,19 @@ public class UploaderHashTimeoutTest {
 
         Uploader.tick();
 
-        assertNull("真正卡死的执行超时后应摘掉任务", field("job").get(null));
+        assertNull("真正卡死的执行超时后应摘掉任务", field("job").get(state()));
         assertTrue("应写入超时失败提示", UploadNotice.sequence() > noticeBefore);
     }
 
     @Test
     public void resetCancelsQueuedHashWithoutPostingResult() throws Exception {
         Object job = newJob(file, file.getName(), file.length());
-        field("job").set(null, job);
+        field("job").set(state(), job);
         invokePrepare(job);
         assertEquals(1, hashTasks.size());
 
         Uploader.reset();
-        assertNull("reset 应清空当前任务", field("job").get(null));
+        assertNull("reset 应清空当前任务", field("job").get(state()));
         hashTasks.remove(0).run();
 
         assertTrue("换服 / 重置后旧哈希任务不能再回主线程改状态", mainTasks.isEmpty());

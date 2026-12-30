@@ -5,6 +5,7 @@ import java.util.Locale;
 
 import javax.annotation.Nullable;
 
+import com.ginka.explainstone.logic.InteractionRadius;
 import com.ginka.explainstone.net.PacketOpenSpeaker;
 import com.ginka.explainstone.net.Protocol;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
@@ -285,11 +286,11 @@ public class SpeakerBlock extends Block {
                 return true;
             }
             // 与界面里的写操作同一道门槛：8 格。远处右键会被明确拒掉而不是开出一个改不动的界面
-            if (serverPlayer.getDistanceSq(pos) > 64.0D) {
+            if (serverPlayer.getDistanceSq(pos) > InteractionRadius.INTERACT_DISTANCE_SQ) {
                 serverPlayer.sendMessage(new TextComponentTranslation("msg.explainstone.too_far",
                     String.format(Locale.ROOT, "%.1f",
                         Double.valueOf(Math.sqrt(serverPlayer.getDistanceSq(pos)))),
-                    "8"));
+                    String.valueOf(InteractionRadius.INTERACT_BLOCKS)));
                 Log.warn("open rejected too-far player=" + serverPlayer.getName()
                     + " pos=" + pos + " dist=" + String.format(Locale.ROOT, "%.1f",
                         Double.valueOf(Math.sqrt(serverPlayer.getDistanceSq(pos)))));

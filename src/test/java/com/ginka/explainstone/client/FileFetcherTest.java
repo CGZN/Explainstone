@@ -3,45 +3,128 @@ package com.ginka.explainstone.client;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 
+import net.minecraft.util.math.BlockPos;
+
 import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
-import com.ginka.explainstone.download.DownloadJob;
-import com.ginka.explainstone.logic.TransferLimits;
+import com.ginka.explainstone.client.FileFetcher.ManualResult;
 import com.ginka.explainstone.media.Hasher;
+import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.net.ChunkPlan;
 import com.ginka.explainstone.net.PacketFileChunk;
+import com.ginka.explainstone.playback.PlaybackState;
+import com.ginka.explainstone.speaker.PlayMode;
+import com.ginka.explainstone.util.Log;
 
 /**
- * {@link FileFetcher} 的取回时序：
+ * {@link FileFetcher} 门面与播放列表预取接线（决策 DQ 第 3 批）：
  * <ul>
- *   <li>后台收尾中（{@code finalizing}）的任务在正常 tick 与重连时都不再被超时 / 重发 / 重试；</li>
- *   <li>写盘任务按到达顺序偏移写入，收齐后校验摘要并改名为目标文件；</li>
- *   <li>摘要不符或写任务乱序时失败并删掉临时文件；</li>
- *   <li>后台收尾的 {@code released} 检查与改名之间被作废时，改名出来的成品不能留在缓存里。</li>
+ *   <li>从非过期 {@code PLAYING} / {@code PAUSED} 快照与当前曲目上报生成需求并按优先级取回；</li>
+ *   <li>多曲目顺序预取、快照变化后的需求重算、活动任务不因需求消失而中断；</li>
+ *   <li>手动取回不打断活动任务、排在自动预取之前且同 id 去重；</li>
+ *   <li>同一内容 id 的多个别名共享活动进度与缺席状态；</li>
+ *   <li>非法总长 / 乱序 / 改总长 / 摘要不符失败并清掉 {@code .part}；</li>
+ *   <li>两片写入由 {@link CacheStore} 落地并收尾改名；</li>
+ *   <li>第 4 批：多别名成功后一并作废分析缓存并立即重扫、目录替换剪掉失效手动项、reload / 断线清理。</li>
  * </ul>
  */
 public class FileFetcherTest {
 
-    @After
-    public void tearDown() {
+    private static final long NOW = 1000000L;
+    private static final long STALE_MS = 5L * 60L * 1000L;
+
+    private File cacheDir;
+    private File storeDir;
+    private final List<Runnable> io = new ArrayList<Runnable>();
+    private final List<Runnable> main = new ArrayList<Runnable>();
+    private final List<Record> sent = new ArrayList<Record>();
+
+    private static final class Record {
+        final TrackId id;
+        final int index;
+
+        Record(TrackId id, int index) {
+            this.id = id;
+            this.index = index;
+        }
+    }
+
+    @Before
+    public void setUp() throws Exception {
+        FileFetcher.clearForTest();
+        CacheStore.clearForTest();
         ClientThreads.clearForTest();
+        ClientSpeakerCache.clear();
+        resetCatalog();
+        TrackAnalysisCache.clear();
+        setStatic(SpeakerPlayback.class, "scanCooldown", Integer.valueOf(0));
+        io.clear();
+        main.clear();
+        sent.clear();
+
+        cacheDir = newTempDir();
+        storeDir = newTempDir();
+        TrackLibrary.setCacheDir(cacheDir);
+        TrackLibrary.setStoreDir(storeDir);
+
+        ClientThreads.setSchedulerForTest(new ClientThreads.Scheduler() {
+            @Override
+            public void execute(ExecutorService fallback, Runnable task) {
+                io.add(task);
+            }
+        });
+        ClientThreads.setMainPosterForTest(new ClientThreads.MainPoster() {
+            @Override
+            public boolean post(Runnable task) {
+                main.add(task);
+                return true;
+            }
+        });
+        FileFetcher.setRequestSenderForTest(new FileFetcher.RequestSender() {
+            @Override
+            public void send(TrackId id, int index) {
+                sent.add(new Record(id, index));
+            }
+        });
+    }
+
+    @After
+    public void tearDown() throws Exception {
+        FileFetcher.clearForTest();
+        CacheStore.clearForTest();
+        ClientThreads.clearForTest();
+        ClientSpeakerCache.clear();
+        resetCatalog();
+        TrackAnalysisCache.clear();
+        setStatic(SpeakerPlayback.class, "scanCooldown", Integer.valueOf(0));
+        TrackLibrary.setCacheDir(null);
+        TrackLibrary.setStoreDir(null);
+        deleteDir(cacheDir);
+        deleteDir(storeDir);
+    }
+
+    private static byte[] idBytes(String key) {
+        return ("audio:" + key).getBytes(StandardCharsets.UTF_8);
     }
 
     private static TrackId idOf(byte[] data) {
@@ -50,168 +133,195 @@ public class FileFetcherTest {
         return Hasher.finish(digest);
     }
 
-    private static FileFetcher.Job job(String track) {
-        return new FileFetcher.Job(track, idOf(("id:" + track).getBytes()));
+    private static byte[] smallData(String key) {
+        return idBytes(key);
     }
 
-    @Test
-    public void finalizingJobIsSkippedInNormalAndResumedTicks() {
-        FileFetcher.Job finalizing = job("finalizing.ogg");
-        finalizing.finalizing = true;
-        finalizing.lastChunkTick = 0L; // 早已超过超时阈值
-        finalizing.waiting = true;
-        finalizing.retryAt = 0L; // 冷却也早到点
-        Collection<FileFetcher.Job> jobs = Arrays.asList(finalizing);
-
-        FileFetcher.TickPlan normal = FileFetcher.planTick(jobs, 1000L, false);
-        assertTrue("收尾中的任务不判超时", normal.stall.isEmpty());
-        assertTrue("收尾中的任务不发重试", normal.retry.isEmpty());
-        assertTrue(normal.resend.isEmpty());
-
-        FileFetcher.TickPlan resumed = FileFetcher.planTick(jobs, 1000L, true);
-        assertTrue("收尾中的任务重连后也不重发", resumed.resend.isEmpty());
+    private static TrackEntry entry(String name, byte[] data) {
+        return new TrackEntry(idOf(data), name, data.length, 600000L);
     }
 
-    @Test
-    public void planTickDistinguishesStallRetryWaitingAndResend() {
-        FileFetcher.Job stale = job("stale.ogg");
-        stale.lastChunkTick = 0L;
-
-        FileFetcher.Job retryDue = job("retry-due.ogg");
-        retryDue.waiting = true;
-        retryDue.retryAt = 900L;
-
-        FileFetcher.Job retryLater = job("retry-later.ogg");
-        retryLater.waiting = true;
-        retryLater.retryAt = 1200L;
-
-        FileFetcher.Job healthy = job("healthy.ogg");
-        healthy.lastChunkTick = 950L;
-
-        Collection<FileFetcher.Job> jobs = new ArrayList<FileFetcher.Job>();
-        jobs.add(stale);
-        jobs.add(retryDue);
-        jobs.add(retryLater);
-        jobs.add(healthy);
-
-        FileFetcher.TickPlan plan = FileFetcher.planTick(jobs, 1000L, false);
-        assertTrue("超过时限的任务判 stall", plan.stall.contains(stale));
-        assertFalse("没超时的任务不判 stall", plan.stall.contains(healthy));
-        assertTrue("冷却到点的等待任务进 retry", plan.retry.contains(retryDue));
-        assertFalse("冷却未到点的等待任务不重试", plan.retry.contains(retryLater));
-        assertTrue("等待中的任务不按超时判 stall", !plan.stall.contains(retryDue) && !plan.stall.contains(retryLater));
-        assertTrue(plan.resend.isEmpty());
-
-        FileFetcher.TickPlan resumed = FileFetcher.planTick(jobs, 1000L, true);
-        assertTrue("重连后所有未收尾任务都重发", resumed.resend.containsAll(jobs));
-        assertTrue(resumed.stall.isEmpty() && resumed.retry.isEmpty());
+    private static TrackEntry entry(String name, TrackId id, long size) {
+        return new TrackEntry(id, name, size, 600000L);
     }
 
-    @Test
-    public void releasedDuringRenameDeletesTheFinishedFile() throws Exception {
-        File dir = File.createTempFile("explainstone-fetch", "");
-        assertTrue(dir.delete());
-        assertTrue(dir.mkdirs());
-        try {
-            final byte[] data = new byte[64];
-            for (int i = 0; i < data.length; i++) {
-                data[i] = (byte) (i * 7 + 3);
+    /** 两片文件：第一片恰好 28 KiB，第二片很小；整份内容的 sha1 就是它的 id。 */
+    private static final class TwoChunkData {
+        final byte[] first = new byte[ChunkPlan.CHUNK_BYTES];
+        final byte[] second = new byte[64];
+        final byte[] whole;
+        final TrackId id;
+
+        TwoChunkData(String key) {
+            int seed = key.length() * 7 + 3;
+            for (int i = 0; i < first.length; i++) {
+                first[i] = (byte) (i * 11 + seed);
             }
-            final File target = new File(dir, "song.ogg");
-            final File partFile = new File(dir, "song.ogg.part");
-            final FileFetcher.Job job = new FileFetcher.Job("song.ogg", idOf(data));
-            job.target = target;
-            job.part = new File(partFile.getAbsolutePath()) {
-                @Override
-                public boolean renameTo(File dest) {
-                    boolean renamed = super.renameTo(dest);
-                    // 恰好在改名成功这一瞬间任务被作废（reset / 换曲 / reload）
-                    job.released = true;
-                    return renamed;
-                }
-            };
-
-            invokeWriteChunk(job, data, 0, true);
-
-            assertTrue("任务应已在改名时被置为作废", job.released);
-            assertFalse("改名后又发现已作废：成品不能留在缓存里", target.exists());
-            assertFalse(partFile.exists());
-            assertNull("收尾时应已关闭句柄", job.ioOut);
-        } finally {
-            File[] files = dir.listFiles();
-            if (files != null) {
-                for (File f : files) {
-                    f.delete();
-                }
+            for (int i = 0; i < second.length; i++) {
+                second[i] = (byte) (i * 5 + 17);
             }
-            dir.delete();
+            whole = new byte[first.length + second.length];
+            System.arraycopy(first, 0, whole, 0, first.length);
+            System.arraycopy(second, 0, whole, first.length, second.length);
+            id = idOf(whole);
         }
     }
 
-    @Test
-    public void releasedBeforeWriteCreatesNoFiles() throws Exception {
-        File dir = File.createTempFile("explainstone-fetch", "");
-        assertTrue(dir.delete());
-        assertTrue(dir.mkdirs());
-        try {
-            byte[] data = new byte[32];
-            File target = new File(dir, "late.ogg");
-            File partFile = new File(dir, "late.ogg.part");
-            FileFetcher.Job job = new FileFetcher.Job("late.ogg", idOf(data));
-            job.target = target;
-            job.part = partFile;
-            job.released = true;
+    private File cacheFile(TrackId id) {
+        return new File(cacheDir, id.hex() + ".ogg");
+    }
 
-            invokeWriteChunk(job, data, 0, true);
+    private File partFile(TrackId id) {
+        return new File(cacheDir, id.hex() + ".ogg.part");
+    }
 
-            assertFalse("作废任务不写临时文件", partFile.exists());
-            assertFalse(target.exists());
-        } finally {
-            File[] files = dir.listFiles();
-            if (files != null) {
-                for (File f : files) {
-                    f.delete();
-                }
+    private List<TrackId> sentIds() {
+        List<TrackId> ids = new ArrayList<TrackId>();
+        for (Record record : sent) {
+            ids.add(record.id);
+        }
+        return ids;
+    }
+
+    private void pumpIo() {
+        for (int guard = 0; !io.isEmpty(); guard++) {
+            if (guard > 1000) {
+                throw new AssertionError("IO 任务未收敛");
             }
-            dir.delete();
+            io.remove(0).run();
         }
     }
 
-    private static void invokeWriteChunk(FileFetcher.Job job, byte[] data, int index, boolean last)
-        throws Exception {
-        Method method = FileFetcher.class.getDeclaredMethod("writeChunk", FileFetcher.Job.class,
-            byte[].class, int.class, boolean.class);
-        method.setAccessible(true);
-        method.invoke(null, job, data, Integer.valueOf(index), Boolean.valueOf(last));
+    private void pumpAll() {
+        for (int guard = 0; guard < 1000; guard++) {
+            if (!io.isEmpty()) {
+                io.remove(0).run();
+                continue;
+            }
+            if (!main.isEmpty()) {
+                main.remove(0).run();
+                continue;
+            }
+            return;
+        }
+        throw new AssertionError("后台 IO / 主线程回调未收敛");
     }
 
-    private static void enqueueWrite(FileFetcher.Job job, byte[] data, int index, boolean last)
-        throws Exception {
-        Method method = FileFetcher.class.getDeclaredMethod("enqueueWrite", FileFetcher.Job.class,
-            byte[].class, int.class, boolean.class);
-        method.setAccessible(true);
-        method.invoke(null, job, data, Integer.valueOf(index), Boolean.valueOf(last));
+    private void completeSingle(String name, byte[] data) {
+        FileFetcher.onChunk(new PacketFileChunk(idOf(data), data.length, 0, data));
+        pumpAll();
+    }
+
+    private static void clearQueuesAndSent(List<Runnable> ioQueue, List<Runnable> mainQueue,
+                                           List<Record> sentList) {
+        ioQueue.clear();
+        mainQueue.clear();
+        sentList.clear();
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<String, FileFetcher.Job> jobsMap() throws Exception {
-        Field f = FileFetcher.class.getDeclaredField("JOBS");
-        f.setAccessible(true);
-        return (Map<String, FileFetcher.Job>) f.get(null);
+    private static Map<BlockPos, Object> speakerCacheMap() throws Exception {
+        Field field = ClientSpeakerCache.class.getDeclaredField("CACHE");
+        field.setAccessible(true);
+        return (Map<BlockPos, Object>) field.get(null);
+    }
+
+    private static void snapshot(int slot, PlaybackState state, int current, PlayMode mode,
+                                 long elapsedMs, long durationMs, long receivedAtMonoMs,
+                                 String... tracks) throws Exception {
+        ClientSpeakerCache.Snapshot snapshot = new ClientSpeakerCache.Snapshot(state,
+            state == PlaybackState.PLAYING, elapsedMs, durationMs, current, 100, 32, mode,
+            Arrays.asList(tracks), receivedAtMonoMs, 0L, 0L, 0L, "");
+        speakerCacheMap().put(new BlockPos(slot, 64, slot), snapshot);
+    }
+
+    private static void catalog(TrackEntry... entries) throws Exception {
+        List<TrackEntry> list = new ArrayList<TrackEntry>();
+        Map<String, TrackEntry> index = new LinkedHashMap<String, TrackEntry>();
+        for (TrackEntry entry : entries) {
+            list.add(entry);
+            index.put(entry.name(), entry);
+        }
+        setCatalogField("version", Integer.valueOf(1));
+        setCatalogField("entries", Collections.unmodifiableList(list));
+        setCatalogField("byName", index);
+    }
+
+    private static void resetCatalog() throws Exception {
+        setCatalogField("version", Integer.valueOf(ClientCatalog.UNKNOWN));
+        setCatalogField("entries", Collections.<TrackEntry>emptyList());
+        setCatalogField("byName", Collections.<String, TrackEntry>emptyMap());
+    }
+
+    private static Object catalogState() throws Exception {
+        Field field = ClientCatalog.class.getDeclaredField("STATE");
+        field.setAccessible(true);
+        return field.get(null);
+    }
+
+    private static void setCatalogField(String name, Object value) throws Exception {
+        Object state = catalogState();
+        Field field = state.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(state, value);
+    }
+
+    private static void setStatic(Class<?> type, String name, Object value) throws Exception {
+        try {
+            Field field = type.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(null, value);
+        } catch (java.lang.NoSuchFieldException e) {
+            Field stateField = type.getDeclaredField("STATE");
+            stateField.setAccessible(true);
+            Object state = stateField.get(null);
+            Field field = state.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(state, value);
+        }
+    }
+
+    private static Object analysisState() throws Exception {
+        Field field = TrackAnalysisCache.class.getDeclaredField("STATE");
+        field.setAccessible(true);
+        return field.get(null);
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<String, Object> staticMap(String name) throws Exception {
-        Field f = FileFetcher.class.getDeclaredField(name);
-        f.setAccessible(true);
-        return (Map<String, Object>) f.get(null);
+    private static Map<String, Set<String>> keysOfTrack() throws Exception {
+        Object state = analysisState();
+        Field field = state.getClass().getDeclaredField("keysOfTrack");
+        field.setAccessible(true);
+        return (Map<String, Set<String>>) field.get(state);
     }
 
-    private static void forgetTrack(String track) throws Exception {
-        jobsMap().remove(track);
-        staticMap("FAILURES").remove(track);
-        staticMap("RETRY_AT").remove(track);
-        staticMap("ABSENT_UNTIL").remove(track);
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> trackOfKey() throws Exception {
+        Object state = analysisState();
+        Field field = state.getClass().getDeclaredField("trackOfKey");
+        field.setAccessible(true);
+        return (Map<String, String>) field.get(state);
+    }
+
+    private static void seedAnalysis(String track) throws Exception {
+        String key = track + "|";
+        Set<String> keys = new LinkedHashSet<String>();
+        keys.add(key);
+        keysOfTrack().put(track, keys);
+        trackOfKey().put(key, track);
+    }
+
+    private static int scanCooldown() throws Exception {
+        Object state = speakerState();
+        Field field = state.getClass().getDeclaredField("scanCooldown");
+        field.setAccessible(true);
+        return ((Integer) field.get(state)).intValue();
+    }
+
+    private static Object speakerState() throws Exception {
+        Field field = SpeakerPlayback.class.getDeclaredField("STATE");
+        field.setAccessible(true);
+        return field.get(null);
     }
 
     private static File newTempDir() throws Exception {
@@ -222,346 +332,473 @@ public class FileFetcherTest {
     }
 
     private static void deleteDir(File dir) {
+        if (dir == null) {
+            return;
+        }
         File[] files = dir.listFiles();
         if (files != null) {
-            for (File f : files) {
-                f.delete();
+            for (File file : files) {
+                file.delete();
             }
         }
         dir.delete();
     }
 
-    /**
-     * G9-I1：恶意服务端在首片声明 0 / 超过 32 MiB / Long.MAX_VALUE 的总长，必须在构造
-     * DownloadJob 前拒掉，不得创建任务、.part 或目标文件。
-     */
     @Test
-    public void illegalTotalFailsBeforeCreatingFiles() throws Exception {
-        File dir = newTempDir();
-        long[] badTotals = {0L, TransferLimits.MAX_TRACK_BYTES + 1L, Long.MAX_VALUE};
-        try {
-            for (long badTotal : badTotals) {
-                String track = "bad-total-" + badTotal + ".ogg";
-                byte[] data = new byte[ChunkPlan.CHUNK_BYTES];
-                TrackId id = idOf(data);
-                FileFetcher.Job job = new FileFetcher.Job(track, id);
-                job.target = new File(dir, "bad-" + badTotal + ".ogg");
-                job.part = new File(dir, "bad-" + badTotal + ".ogg.part");
-                job.requestedIndex = 0;
-                jobsMap().put(track, job);
+    public void prefetchesSequenceInPriorityOrderAndCompletesEachTrack() throws Exception {
+        byte[] a = smallData("A");
+        byte[] b = smallData("B");
+        byte[] c = smallData("C");
+        TrackId idA = idOf(a);
+        TrackId idB = idOf(b);
+        TrackId idC = idOf(c);
+        catalog(entry("A.ogg", a), entry("B.ogg", b), entry("C.ogg", c));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "A.ogg", "B.ogg", "C.ogg");
 
-                FileFetcher.onChunk(new PacketFileChunk(id, badTotal, 0, data));
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(idA), sentIds());
+        assertEquals(0, sent.get(0).index);
+        assertTrue(FileFetcher.isActive("A.ogg"));
+        assertEquals(0, FileFetcher.progressPercent("A.ogg"));
 
-                assertFalse("非法总长 " + badTotal + " 必须移除任务", jobsMap().containsKey(track));
-                assertFalse("非法总长 " + badTotal + " 不得创建临时文件", job.part.exists());
-                assertFalse("非法总长 " + badTotal + " 不得落地目标", job.target.exists());
-                assertTrue("非法总长 " + badTotal + " 应记一次失败",
-                    staticMap("FAILURES").containsKey(track));
-                forgetTrack(track);
-            }
-            assertEquals("目录里不应留下任何文件", 0, dir.listFiles().length);
-        } finally {
-            ClientThreads.clearForTest();
-            deleteDir(dir);
-        }
+        FileFetcher.onChunk(new PacketFileChunk(idA, a.length, 0, a));
+        assertEquals("最后一片收齐后在等落盘收尾", 100, FileFetcher.progressPercent("A.ogg"));
+        FileFetcher.tick(true, NOW);
+        assertEquals("收尾中不重复发请求", 1, sent.size());
+        pumpAll();
+        assertFalse(FileFetcher.isActive("A.ogg"));
+        assertEquals(-1, FileFetcher.progressPercent("A.ogg"));
+        assertArrayEquals(a, Files.readAllBytes(cacheFile(idA).toPath()));
+        assertFalse(partFile(idA).exists());
+
+        FileFetcher.tick(true, NOW);
+        assertEquals(Arrays.asList(idA, idB), sentIds());
+        assertTrue(FileFetcher.isActive("B.ogg"));
+        completeSingle("B.ogg", b);
+        assertFalse(FileFetcher.isActive("B.ogg"));
+
+        FileFetcher.tick(true, NOW);
+        assertEquals(Arrays.asList(idA, idB, idC), sentIds());
+        assertTrue(FileFetcher.isActive("C.ogg"));
     }
 
-    /** 伪服务端未等客户端请求就主动推送分片：没有在途请求（requestedIndex = -1）必须拒收。 */
     @Test
-    public void unsolicitedChunkWithoutRequestIsRejected() throws Exception {
-        File dir = newTempDir();
-        String track = "pushed.ogg";
-        byte[] data = new byte[64];
-        for (int i = 0; i < data.length; i++) {
-            data[i] = (byte) (i + 1);
+    public void twoChunkSuccessWritesAndFinalizesThroughCacheStore() throws Exception {
+        TwoChunkData data = new TwoChunkData("multi");
+        catalog(entry("multi.ogg", data.id, data.whole.length));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW, "multi.ogg");
+
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(data.id), sentIds());
+        FileFetcher.onChunk(new PacketFileChunk(data.id, data.whole.length, 0, data.first));
+        assertEquals(ChunkPlan.progressPercent(data.first.length, data.whole.length),
+            FileFetcher.progressPercent("multi.ogg"));
+        assertEquals(2, sent.size());
+        assertEquals(1, sent.get(1).index);
+        pumpIo();
+        assertTrue("非末片应已写出 .part", partFile(data.id).exists());
+        assertFalse(cacheFile(data.id).exists());
+
+        FileFetcher.onChunk(new PacketFileChunk(data.id, data.whole.length, 1, data.second));
+        assertEquals(100, FileFetcher.progressPercent("multi.ogg"));
+        assertTrue(FileFetcher.isActive("multi.ogg"));
+        FileFetcher.tick(true, NOW);
+        assertEquals("收尾中不重发", 2, sent.size());
+        pumpAll();
+        assertFalse(FileFetcher.isActive("multi.ogg"));
+        assertEquals(-1, FileFetcher.progressPercent("multi.ogg"));
+        assertFalse(partFile(data.id).exists());
+        assertTrue(cacheFile(data.id).exists());
+        assertArrayEquals(data.whole, Files.readAllBytes(cacheFile(data.id).toPath()));
+    }
+
+    @Test
+    public void manualRequestQueuesBehindActiveAndBeforeAutomaticPrefetch() throws Exception {
+        byte[] a = smallData("A");
+        byte[] b = smallData("B");
+        byte[] c = smallData("C");
+        byte[] m = smallData("M");
+        byte[] p = smallData("P");
+        TrackId idA = idOf(a);
+        TrackId idB = idOf(b);
+        TrackId idC = idOf(c);
+        TrackId idM = idOf(m);
+        TrackId idP = idOf(p);
+        catalog(entry("A.ogg", a), entry("B.ogg", b), entry("C.ogg", c),
+            entry("M.ogg", m), entry("P.ogg", p));
+        Files.write(cacheFile(idP).toPath(), p);
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "A.ogg", "C.ogg");
+
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(idA), sentIds());
+        assertEquals(ManualResult.ALREADY_PRESENT, FileFetcher.requestManual("P.ogg"));
+        assertEquals(ManualResult.UNKNOWN, FileFetcher.requestManual("missing.ogg"));
+        assertEquals(ManualResult.ACTIVE, FileFetcher.requestManual("A.ogg"));
+        assertEquals(ManualResult.QUEUED, FileFetcher.requestManual("B.ogg"));
+        assertEquals(ManualResult.QUEUED, FileFetcher.requestManual("M.ogg"));
+        assertEquals("同 id 重复手动请求合并并保持原顺序",
+            ManualResult.QUEUED, FileFetcher.requestManual("B.ogg"));
+
+        FileFetcher.tick(true, NOW);
+        assertEquals("手动请求不打断当前活动任务", 1, sent.size());
+        assertTrue(FileFetcher.isActive("A.ogg"));
+
+        completeSingle("A.ogg", a);
+        FileFetcher.tick(true, NOW);
+        assertEquals(Arrays.asList(idA, idB), sentIds());
+        completeSingle("B.ogg", b);
+        FileFetcher.tick(true, NOW);
+        assertEquals(Arrays.asList(idA, idB, idM), sentIds());
+        completeSingle("M.ogg", m);
+        FileFetcher.tick(true, NOW);
+        assertEquals(Arrays.asList(idA, idB, idM, idC), sentIds());
+        assertTrue(FileFetcher.isActive("C.ogg"));
+    }
+
+    @Test
+    public void demandRecalculationRemovesVanishedTrackButKeepsActive() throws Exception {
+        byte[] a = smallData("A");
+        byte[] b = smallData("B");
+        byte[] c = smallData("C");
+        TrackId idA = idOf(a);
+        TrackId idC = idOf(c);
+        catalog(entry("A.ogg", a), entry("B.ogg", b), entry("C.ogg", c));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "A.ogg", "B.ogg", "C.ogg");
+
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(idA), sentIds());
+
+        ClientSpeakerCache.clear();
+        snapshot(2, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "A.ogg", "C.ogg");
+        FileFetcher.tick(true, NOW);
+        assertEquals("自动需求变化不打断活动任务", 1, sent.size());
+        assertTrue(FileFetcher.isActive("A.ogg"));
+
+        completeSingle("A.ogg", a);
+        FileFetcher.tick(true, NOW);
+        assertEquals("已移出快照的 B 不再排队，直接取 C", Arrays.asList(idA, idC), sentIds());
+        assertTrue(FileFetcher.isActive("C.ogg"));
+
+        ClientSpeakerCache.clear();
+        snapshot(3, PlaybackState.STOPPED, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "A.ogg", "C.ogg");
+        FileFetcher.tick(true, NOW);
+        assertTrue("快照 STOPPED 也不取消已经启动的任务", FileFetcher.isActive("C.ogg"));
+        assertEquals(2, sent.size());
+
+        completeSingle("C.ogg", c);
+        FileFetcher.tick(true, NOW);
+        assertEquals("STOPPED 不再生成新的自动需求", 2, sent.size());
+        assertFalse(FileFetcher.isActive("C.ogg"));
+    }
+
+    @Test
+    public void missingTrackRequestIsLoggedAtInfoOncePerTrack() throws Exception {
+        byte[] a = smallData("A");
+        catalog(entry("A.ogg", a));
+        final List<String> lines = new ArrayList<String>();
+        Log.setSinkForTest(new Log.Sink() {
+            @Override
+            public void log(String level, String message, Throwable error) {
+                lines.add(level + "|" + message);
+            }
+        });
+        try {
+            FileFetcher.reportCurrent("A.ogg");
+            FileFetcher.tick(true, NOW);
+            FileFetcher.tick(true, NOW);
+        } finally {
+            Log.clearSinkForTest();
         }
+        int hits = 0;
+        for (String line : lines) {
+            if (line.startsWith("info|本设备没有曲目「A.ogg」id=")
+                && line.endsWith("，向服务端请求")) {
+                hits++;
+            }
+        }
+        assertEquals("取回开始应打到 latest.log 可见的 info 级，且每首只记一次", 1, hits);
+    }
+
+    @Test
+    public void currentReportStartsWithoutSnapshotAndStopsWithReport() throws Exception {
+        byte[] a = smallData("A");
+        TrackId idA = idOf(a);
+        catalog(entry("A.ogg", a));
+
+        FileFetcher.reportCurrent("A.ogg");
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(idA), sentIds());
+        assertTrue(FileFetcher.isActive("A.ogg"));
+
+        FileFetcher.tick(true, NOW);
+        assertEquals("没有新快照与上报也不中断活动任务", 1, sent.size());
+        assertTrue(FileFetcher.isActive("A.ogg"));
+
+        completeSingle("A.ogg", a);
+        FileFetcher.tick(true, NOW);
+        assertFalse(FileFetcher.isActive("A.ogg"));
+        assertEquals("上报消失后不再生成需求", 1, sent.size());
+    }
+
+    @Test
+    public void stoppedAndStaleSnapshotsDoNotFetchButPausedDoes() throws Exception {
+        byte[] a = smallData("A");
+        byte[] b = smallData("B");
+        TrackId idA = idOf(a);
+        catalog(entry("A.ogg", a), entry("B.ogg", b));
+
+        snapshot(1, PlaybackState.STOPPED, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "A.ogg", "B.ogg");
+        FileFetcher.tick(true, NOW);
+        assertTrue("STOPPED 快照不产生自动需求", sent.isEmpty());
+        assertFalse(FileFetcher.isActive("A.ogg"));
+
+        ClientSpeakerCache.clear();
+        snapshot(2, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L,
+            NOW - STALE_MS, "A.ogg", "B.ogg");
+        FileFetcher.tick(true, NOW);
+        assertTrue("过期快照不产生自动需求", sent.isEmpty());
+
+        ClientSpeakerCache.clear();
+        snapshot(3, PlaybackState.PAUSED, 0, PlayMode.SEQUENCE, 0L, 600000L,
+            NOW - STALE_MS + 1L, "A.ogg", "B.ogg");
+        FileFetcher.tick(true, NOW);
+        assertEquals("未过期的 PAUSED 快照仍可预取", Collections.singletonList(idA), sentIds());
+        assertTrue(FileFetcher.isActive("A.ogg"));
+    }
+
+    @Test
+    public void illegalTotalAndWrongChunkRejectWithoutLeavingFiles() throws Exception {
+        byte[] data = smallData("bad");
         TrackId id = idOf(data);
-        FileFetcher.Job job = new FileFetcher.Job(track, id);
-        job.target = new File(dir, "pushed.ogg");
-        job.part = new File(dir, "pushed.ogg.part");
-        try {
-            jobsMap().put(track, job);
-            FileFetcher.onChunk(new PacketFileChunk(id, data.length, 0, data));
-            assertFalse("未请求的分片必须移除任务", jobsMap().containsKey(track));
-            assertFalse("未请求的分片不得写 .part", job.part.exists());
-            assertFalse(job.target.exists());
-            assertTrue("未请求的分片应记一次失败", staticMap("FAILURES").containsKey(track));
-        } finally {
-            forgetTrack(track);
-            ClientThreads.clearForTest();
-            deleteDir(dir);
-        }
+        catalog(entry("bad.ogg", data));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW, "bad.ogg");
+
+        FileFetcher.tick(true, NOW);
+        assertEquals(1, sent.size());
+        FileFetcher.onChunk(new PacketFileChunk(id, 0L, 0, data));
+        pumpAll();
+        assertFalse(FileFetcher.isActive("bad.ogg"));
+        assertEquals("非法总长失败后退避，不立刻重发", 1, sent.size());
+        assertEquals(0, cacheDir.listFiles().length);
+
+        FileFetcher.reset();
+        ClientSpeakerCache.clear();
+        clearQueuesAndSent(io, main, sent);
+        snapshot(2, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW, "bad.ogg");
+        FileFetcher.tick(true, NOW);
+        assertEquals(1, sent.size());
+        FileFetcher.onChunk(new PacketFileChunk(id, data.length, 1, data));
+        pumpAll();
+        assertFalse("索引与在途请求不符必须失败", FileFetcher.isActive("bad.ogg"));
+        assertEquals(1, sent.size());
+        assertEquals(0, cacheDir.listFiles().length);
+
+        FileFetcher.reset();
+        ClientSpeakerCache.clear();
+        clearQueuesAndSent(io, main, sent);
+        snapshot(3, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW, "bad.ogg");
+        FileFetcher.tick(true, NOW);
+        byte[] tooLong = new byte[data.length + 1];
+        FileFetcher.onChunk(new PacketFileChunk(id, data.length, 0, tooLong));
+        pumpAll();
+        assertFalse("单片长度不符必须失败", FileFetcher.isActive("bad.ogg"));
+        assertEquals(0, cacheDir.listFiles().length);
     }
 
-    /** 已开始下载后伪造换了 totalBytes：与首片锁定的总长不一致必须拒收，不能按旧总长写盘。 */
     @Test
-    public void changedTotalAfterStartIsRejected() throws Exception {
-        File dir = newTempDir();
-        String track = "changed-total.ogg";
-        byte[] data = new byte[64];
+    public void changedTotalAfterStartFailsAndCleansPartial() throws Exception {
+        TwoChunkData data = new TwoChunkData("changed");
+        catalog(entry("changed.ogg", data.id, data.whole.length));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "changed.ogg");
+
+        FileFetcher.tick(true, NOW);
+        FileFetcher.onChunk(new PacketFileChunk(data.id, data.whole.length, 0, data.first));
+        pumpIo();
+        assertTrue(partFile(data.id).exists());
+        assertEquals(2, sent.size());
+
+        FileFetcher.onChunk(new PacketFileChunk(data.id, data.whole.length + 1L, 1, data.second));
+        pumpAll();
+        assertFalse(FileFetcher.isActive("changed.ogg"));
+        assertFalse("失败后不得留下 .part", partFile(data.id).exists());
+        assertFalse("失败后不得留下成品", cacheFile(data.id).exists());
+        FileFetcher.tick(true, NOW);
+        assertEquals("失败后进入退避，不立刻重发", 2, sent.size());
+    }
+
+    @Test
+    public void checksumMismatchFailsAndCleansCache() throws Exception {
+        byte[] expected = smallData("expected");
+        byte[] received = smallData("received");
+        TrackId id = idOf(expected);
+        catalog(entry("check.ogg", expected));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW, "check.ogg");
+
+        FileFetcher.tick(true, NOW);
+        FileFetcher.onChunk(new PacketFileChunk(id, received.length, 0, received));
+        pumpAll();
+        assertFalse(FileFetcher.isActive("check.ogg"));
+        assertFalse("摘要不符不得落地成品", cacheFile(id).exists());
+        assertFalse("摘要不符必须清掉 .part", partFile(id).exists());
+        assertEquals(1, sent.size());
+    }
+
+    @Test
+    public void aliasesShareActiveProgressAndAbsentState() throws Exception {
+        TwoChunkData data = new TwoChunkData("alias");
+        catalog(entry("alias1.ogg", data.id, data.whole.length),
+            entry("alias2.ogg", data.id, data.whole.length));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "alias1.ogg", "alias2.ogg");
+
+        FileFetcher.tick(true, NOW);
+        assertEquals("同一 id 多个别名只产生一次请求", 1, sent.size());
+        assertEquals(data.id, sent.get(0).id);
+        assertTrue(FileFetcher.isActive("alias1.ogg"));
+        assertTrue(FileFetcher.isActive("alias2.ogg"));
+        assertEquals(0, FileFetcher.progressPercent("alias1.ogg"));
+        assertEquals(0, FileFetcher.progressPercent("alias2.ogg"));
+        assertEquals(ManualResult.ACTIVE, FileFetcher.requestManual("alias2.ogg"));
+
+        FileFetcher.onChunk(new PacketFileChunk(data.id, data.whole.length, 0, data.first));
+        int half = ChunkPlan.progressPercent(data.first.length, data.whole.length);
+        assertEquals(half, FileFetcher.progressPercent("alias1.ogg"));
+        assertEquals(half, FileFetcher.progressPercent("alias2.ogg"));
+        pumpIo();
+        assertTrue(partFile(data.id).exists());
+
+        FileFetcher.onChunk(PacketFileChunk.missing(data.id.hex()));
+        pumpAll();
+        assertFalse(FileFetcher.isActive("alias1.ogg"));
+        assertFalse(FileFetcher.isActive("alias2.ogg"));
+        assertEquals(-1, FileFetcher.progressPercent("alias1.ogg"));
+        assertEquals(-1, FileFetcher.progressPercent("alias2.ogg"));
+        assertTrue(FileFetcher.isAbsent("alias1.ogg"));
+        assertTrue(FileFetcher.isAbsent("alias2.ogg"));
+        assertFalse(cacheFile(data.id).exists());
+        assertFalse(partFile(data.id).exists());
+    }
+
+    @Test
+    public void aliasSuccessInvalidatesAllAliasesAndRequestsRescan() throws Exception {
+        byte[] data = smallData("alias-success");
         TrackId id = idOf(data);
-        FileFetcher.Job job = new FileFetcher.Job(track, id);
-        job.target = new File(dir, "changed.ogg");
-        job.part = new File(dir, "changed.ogg.part");
-        job.download = new DownloadJob(track, 64L, ChunkPlan.CHUNK_BYTES);
-        job.download.begin();
-        job.requestedIndex = 0;
-        try {
-            jobsMap().put(track, job);
-            FileFetcher.onChunk(new PacketFileChunk(id, 128L, 0, data));
-            assertFalse("换来路不明的 totalBytes 必须移除任务", jobsMap().containsKey(track));
-            assertFalse("不得写 .part", job.part.exists());
-            assertFalse(job.target.exists());
-        } finally {
-            forgetTrack(track);
-            ClientThreads.clearForTest();
-            deleteDir(dir);
-        }
-    }
+        catalog(entry("alias1.ogg", data), entry("alias2.ogg", data),
+            entry("other.ogg", smallData("alias-other")));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "alias1.ogg");
+        seedAnalysis("alias1.ogg");
+        seedAnalysis("alias2.ogg");
+        seedAnalysis("other.ogg");
+        setStatic(SpeakerPlayback.class, "scanCooldown", Integer.valueOf(4));
 
-    /** 分片索引 / 长度与最近一次请求或预期不符：在写盘前拒收。 */
-    @Test
-    public void wrongIndexOrLengthIsRejectedBeforeWrite() throws Exception {
-        File dir = newTempDir();
-        try {
-            String track = "wrong-index.ogg";
-            byte[] data = new byte[64];
-            TrackId id = idOf(data);
-            FileFetcher.Job wrongIndex = new FileFetcher.Job(track, id);
-            wrongIndex.target = new File(dir, "wrong-index.ogg");
-            wrongIndex.part = new File(dir, "wrong-index.ogg.part");
-            wrongIndex.download = new DownloadJob(track, 64L, ChunkPlan.CHUNK_BYTES);
-            wrongIndex.download.begin();
-            wrongIndex.requestedIndex = 0;
-            jobsMap().put(track, wrongIndex);
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(id), sentIds());
+        FileFetcher.onChunk(new PacketFileChunk(id, data.length, 0, data));
+        pumpAll();
 
-            FileFetcher.onChunk(new PacketFileChunk(id, 64L, 1, data));
-            assertFalse("索引与最近请求不符必须移除任务", jobsMap().containsKey(track));
-            assertFalse(wrongIndex.part.exists());
-            forgetTrack(track);
-
-            String track2 = "wrong-length.ogg";
-            FileFetcher.Job wrongLength = new FileFetcher.Job(track2, id);
-            wrongLength.target = new File(dir, "wrong-length.ogg");
-            wrongLength.part = new File(dir, "wrong-length.ogg.part");
-            wrongLength.download = new DownloadJob(track2, 64L, ChunkPlan.CHUNK_BYTES);
-            wrongLength.download.begin();
-            wrongLength.requestedIndex = 0;
-            jobsMap().put(track2, wrongLength);
-
-            byte[] tooLong = new byte[65];
-            FileFetcher.onChunk(new PacketFileChunk(id, 64L, 0, tooLong));
-            assertFalse("单片长度不符必须移除任务", jobsMap().containsKey(track2));
-            assertFalse(wrongLength.part.exists());
-            forgetTrack(track2);
-            assertEquals(0, dir.listFiles().length);
-        } finally {
-            ClientThreads.clearForTest();
-            deleteDir(dir);
-        }
+        assertFalse("主别名作废", keysOfTrack().containsKey("alias1.ogg"));
+        assertFalse("共享同一 id 的别名也作废", keysOfTrack().containsKey("alias2.ogg"));
+        assertTrue("其它曲目不整表清空", keysOfTrack().containsKey("other.ogg"));
+        assertFalse("旧指纹键同步清除", trackOfKey().containsKey("alias2.ogg|"));
+        assertEquals("成功后立即重扫", 0, scanCooldown());
     }
 
     @Test
-    public void queuedWritesFinishInOrderAndRenameTarget() throws Exception {
-        File dir = newTempDir();
-        final List<Runnable> io = new ArrayList<Runnable>();
-        final List<Runnable> main = new ArrayList<Runnable>();
-        ClientThreads.setSchedulerForTest(new ClientThreads.Scheduler() {
-            @Override
-            public void execute(ExecutorService fallback, Runnable task) {
-                io.add(task);
-            }
-        });
-        ClientThreads.setMainPosterForTest(new ClientThreads.MainPoster() {
-            @Override
-            public boolean post(Runnable task) {
-                main.add(task);
-                return true;
-            }
-        });
-        String track = "queued-success.ogg";
-        byte[] first = new byte[ChunkPlan.CHUNK_BYTES];
-        for (int i = 0; i < first.length; i++) {
-            first[i] = (byte) (i * 5 + 1);
-        }
-        byte[] second = new byte[256];
-        for (int i = 0; i < second.length; i++) {
-            second[i] = (byte) (i * 11 + 7);
-        }
-        byte[] whole = new byte[first.length + second.length];
-        System.arraycopy(first, 0, whole, 0, first.length);
-        System.arraycopy(second, 0, whole, first.length, second.length);
-        File target = new File(dir, "song.ogg");
-        File part = new File(dir, "song.ogg.part");
-        FileFetcher.Job job = new FileFetcher.Job(track, idOf(whole));
-        job.target = target;
-        job.part = part;
-        try {
-            jobsMap().put(track, job);
+    public void refetchInvalidatesAllAliasesAndQueuesImmediateRetry() throws Exception {
+        byte[] data = smallData("alias-refetch");
+        TrackId id = idOf(data);
+        catalog(entry("refetch1.ogg", data), entry("refetch2.ogg", data));
+        seedAnalysis("refetch1.ogg");
+        seedAnalysis("refetch2.ogg");
+        setStatic(SpeakerPlayback.class, "scanCooldown", Integer.valueOf(3));
 
-            enqueueWrite(job, first, 0, false);
-            enqueueWrite(job, second, 1, true);
-            assertEquals("两块写盘任务按到达顺序排队", 2, io.size());
+        FileFetcher.refetch("refetch1.ogg");
 
-            io.get(0).run();
-            assertTrue("写第一块后临时文件已创建", part.exists());
-            assertTrue("此时不应向主线程回结论", main.isEmpty());
-            io.get(1).run();
-            io.clear();
-
-            assertEquals("收尾完成后只回主线程一条结论", 1, main.size());
-            assertTrue("最后一块收尾后成品已改名落地", target.exists());
-            assertFalse("临时文件应已随改名消失", part.exists());
-            assertNull("收尾应关闭写句柄", job.ioOut);
-            assertArrayEquals("成品内容应与两块顺序拼接一致", whole, Files.readAllBytes(target.toPath()));
-            assertEquals("改名成功时任务仍在 JOBS 中等待主线程登记", job, jobsMap().get(track));
-
-            main.remove(0).run();
-            assertFalse("主线程收尾后应把任务从 JOBS 移除", jobsMap().containsKey(track));
-            assertArrayEquals(whole, Files.readAllBytes(target.toPath()));
-        } finally {
-            if (job.ioOut != null) {
-                try {
-                    job.ioOut.close();
-                } catch (Exception ignored) {
-                    // 清理
-                }
-            }
-            forgetTrack(track);
-            ClientThreads.clearForTest();
-            deleteDir(dir);
-        }
+        assertFalse("主名作废", keysOfTrack().containsKey("refetch1.ogg"));
+        assertFalse("别名一并作废", keysOfTrack().containsKey("refetch2.ogg"));
+        assertEquals("refetch 立即重扫", 0, scanCooldown());
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(id), sentIds());
+        assertTrue("别名共享活动状态", FileFetcher.isActive("refetch2.ogg"));
     }
 
     @Test
-    public void checksumMismatchFailsAndCleansPartFile() throws Exception {
-        File dir = newTempDir();
-        final List<Runnable> io = new ArrayList<Runnable>();
-        final List<Runnable> main = new ArrayList<Runnable>();
-        ClientThreads.setSchedulerForTest(new ClientThreads.Scheduler() {
-            @Override
-            public void execute(ExecutorService fallback, Runnable task) {
-                io.add(task);
-            }
-        });
-        ClientThreads.setMainPosterForTest(new ClientThreads.MainPoster() {
-            @Override
-            public boolean post(Runnable task) {
-                main.add(task);
-                return true;
-            }
-        });
-        String track = "checksum-fail.ogg";
-        byte[] expected = new byte[128];
-        byte[] received = new byte[128];
-        for (int i = 0; i < received.length; i++) {
-            received[i] = (byte) (i * 3 + 9);
-        }
-        File target = new File(dir, "bad.ogg");
-        File part = new File(dir, "bad.ogg.part");
-        FileFetcher.Job job = new FileFetcher.Job(track, idOf(expected));
-        job.target = target;
-        job.part = part;
-        try {
-            jobsMap().put(track, job);
+    public void catalogReplacementPrunesUnknownManualAndKeepsActiveAndKnown() throws Exception {
+        byte[] a = smallData("cat-A");
+        byte[] b = smallData("cat-B");
+        byte[] c = smallData("cat-C");
+        byte[] d = smallData("cat-D");
+        TrackId idA = idOf(a);
+        TrackId idB = idOf(b);
+        TrackId idC = idOf(c);
+        catalog(entry("cat-A.ogg", a), entry("cat-B.ogg", b), entry("cat-C.ogg", c));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "cat-A.ogg", "cat-B.ogg", "cat-C.ogg");
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(idA), sentIds());
+        assertEquals(ManualResult.QUEUED, FileFetcher.requestManual("cat-B.ogg"));
+        assertEquals(ManualResult.QUEUED, FileFetcher.requestManual("cat-C.ogg"));
 
-            enqueueWrite(job, received, 0, true);
-            assertEquals(1, io.size());
-            io.remove(0).run();
+        catalog(entry("cat-A.ogg", a), entry("cat-B-new.ogg", b), entry("cat-D.ogg", d));
+        FileFetcher.onCatalogReplaced();
+        FileFetcher.tick(true, NOW);
+        assertEquals("目录替换不打断活动任务", 1, sent.size());
+        assertTrue(FileFetcher.isActive("cat-A.ogg"));
 
-            assertEquals("校验失败应交主线程一条失败结论", 1, main.size());
-            assertFalse("校验失败不得把错内容改名成成品", target.exists());
-            assertNull("收尾应已关闭写句柄", job.ioOut);
-
-            main.remove(0).run();
-            assertFalse("主线程失败出口应把任务从 JOBS 移除", jobsMap().containsKey(track));
-            assertTrue("失败出口应作废任务现场", job.released);
-            assertEquals("失败出口应排一个后台清理任务", 1, io.size());
-            io.remove(0).run();
-
-            assertFalse("清理任务应删掉临时文件", part.exists());
-            assertFalse(target.exists());
-            assertEquals("失败应记一次失败计数", Integer.valueOf(1),
-                staticMap("FAILURES").get(track));
-        } finally {
-            if (job.ioOut != null) {
-                try {
-                    job.ioOut.close();
-                } catch (Exception ignored) {
-                    // 清理
-                }
-            }
-            forgetTrack(track);
-            ClientThreads.clearForTest();
-            deleteDir(dir);
-        }
+        completeSingle("cat-A.ogg", a);
+        clearQueuesAndSent(io, main, sent);
+        FileFetcher.tick(true, NOW);
+        assertEquals("只保留仍在新目录里的手动项，已消失的 C 与不在快照的 D 都不取",
+            Collections.singletonList(idB), sentIds());
+        assertTrue(FileFetcher.isActive("cat-B-new.ogg"));
+        assertFalse(sentIds().contains(idC));
     }
 
     @Test
-    public void runningWriteTasksOutOfOrderFailsChecksum() throws Exception {
-        File dir = newTempDir();
-        final List<Runnable> io = new ArrayList<Runnable>();
-        final List<Runnable> main = new ArrayList<Runnable>();
-        ClientThreads.setSchedulerForTest(new ClientThreads.Scheduler() {
-            @Override
-            public void execute(ExecutorService fallback, Runnable task) {
-                io.add(task);
-            }
-        });
-        ClientThreads.setMainPosterForTest(new ClientThreads.MainPoster() {
-            @Override
-            public boolean post(Runnable task) {
-                main.add(task);
-                return true;
-            }
-        });
-        String track = "order-fail.ogg";
-        byte[] first = new byte[ChunkPlan.CHUNK_BYTES];
-        byte[] second = new byte[64];
-        for (int i = 0; i < second.length; i++) {
-            second[i] = (byte) (i + 2);
-        }
-        byte[] whole = new byte[first.length + second.length];
-        System.arraycopy(first, 0, whole, 0, first.length);
-        System.arraycopy(second, 0, whole, first.length, second.length);
-        File target = new File(dir, "order.ogg");
-        File part = new File(dir, "order.ogg.part");
-        FileFetcher.Job job = new FileFetcher.Job(track, idOf(whole));
-        job.target = target;
-        job.part = part;
-        try {
-            jobsMap().put(track, job);
+    public void reloadClearStateCancelsActiveAndDropsManualQueue() throws Exception {
+        byte[] a = smallData("reload-A");
+        byte[] b = smallData("reload-B");
+        TrackId idA = idOf(a);
+        catalog(entry("reload-A.ogg", a), entry("reload-B.ogg", b));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "reload-A.ogg", "reload-B.ogg");
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(idA), sentIds());
+        assertEquals(ManualResult.QUEUED, FileFetcher.requestManual("reload-B.ogg"));
 
-            enqueueWrite(job, first, 0, false);
-            enqueueWrite(job, second, 1, true);
-            assertEquals(2, io.size());
+        FileFetcher.clearState();
+        assertFalse("reload 取消活动任务", FileFetcher.isActive("reload-A.ogg"));
+        ClientSpeakerCache.clear();
+        clearQueuesAndSent(io, main, sent);
+        FileFetcher.tick(true, NOW);
+        assertTrue("reload 后手动等待表也清空", sent.isEmpty());
+    }
 
-            // 故意先跑最后一块：摘要只覆盖后半段，校验应失败
-            Runnable lastTask = io.get(1);
-            lastTask.run();
-            assertEquals("乱序写盘导致摘要不符，应回失败结论", 1, main.size());
-            main.remove(0).run();
-            assertTrue("失败后任务作废", job.released);
-            assertFalse(jobsMap().containsKey(track));
+    @Test
+    public void sessionResetCancelsActiveAndDropsWaitQueue() throws Exception {
+        byte[] a = smallData("reset-A");
+        byte[] b = smallData("reset-B");
+        TrackId idA = idOf(a);
+        catalog(entry("reset-A.ogg", a), entry("reset-B.ogg", b));
+        snapshot(1, PlaybackState.PLAYING, 0, PlayMode.SEQUENCE, 0L, 600000L, NOW,
+            "reset-A.ogg", "reset-B.ogg");
+        FileFetcher.tick(true, NOW);
+        assertEquals(Collections.singletonList(idA), sentIds());
+        assertEquals(ManualResult.QUEUED, FileFetcher.requestManual("reset-B.ogg"));
 
-            // 剩余任务与清理任务依次跑完：被作废的写任务跳过，清理删掉临时文件
-            for (Runnable task : io) {
-                task.run();
-            }
-            io.clear();
-            assertFalse(target.exists());
-            assertFalse(part.exists());
-        } finally {
-            if (job.ioOut != null) {
-                try {
-                    job.ioOut.close();
-                } catch (Exception ignored) {
-                    // 清理
-                }
-            }
-            forgetTrack(track);
-            ClientThreads.clearForTest();
-            deleteDir(dir);
-        }
+        FileFetcher.reset();
+        assertFalse("断线 / 换服取消活动任务", FileFetcher.isActive("reset-A.ogg"));
+        ClientSpeakerCache.clear();
+        clearQueuesAndSent(io, main, sent);
+        FileFetcher.tick(true, NOW);
+        assertTrue("reset 后手动等待表清空且不再发请求", sent.isEmpty());
     }
 }

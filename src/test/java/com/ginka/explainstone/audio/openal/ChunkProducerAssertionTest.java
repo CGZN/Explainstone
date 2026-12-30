@@ -108,4 +108,50 @@ public class ChunkProducerAssertionTest {
             Thread.setDefaultUncaughtExceptionHandler(previous);
         }
     }
+
+    @Test(timeout = 5000)
+    public void illegalArgumentExceptionFromDecoderEndsTrackWithoutUncaughtError() throws Exception {
+        final AtomicReference<Throwable> uncaught = new AtomicReference<Throwable>();
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                uncaught.compareAndSet(null, e);
+            }
+        });
+        try {
+            PcmSource boom = new PcmSource() {
+                @Override
+                public int channels() {
+                    return 2;
+                }
+
+                @Override
+                public int sampleRate() {
+                    return 48000;
+                }
+
+                @Override
+                public int read(byte[] out) {
+                    throw new IllegalArgumentException("OPUS_BAD_ARG while decoding");
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+
+            ChunkProducer producer = new ChunkProducer(boom, 0L);
+            long deadline = System.currentTimeMillis() + 3000L;
+            while (!producer.isFinished() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertTrue("RuntimeException 应把生产者收尾为 finished，而不是卡住", producer.isFinished());
+            Thread.sleep(50L);
+            assertNull("不应有异常逃出解码线程成为未捕获异常", uncaught.get());
+            assertNull("出错曲目不应产出 PCM 块", producer.poll());
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous);
+        }
+    }
 }

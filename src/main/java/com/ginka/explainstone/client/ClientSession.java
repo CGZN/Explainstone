@@ -20,56 +20,65 @@ import net.minecraftforge.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public final class ClientSession {
 
-    private static int protocolVersion;
-    private static int opLevel;
-    private static int sessionId = Protocol.SESSION_NONE;
-    /** 收到过 ServerHello 没有。没收到时界面按"什么都不知道"处理（不画管理员区）。 */
-    private static boolean known;
+    /** 一次连接的握手身份：四个字段同生命周期，一起写入、一起清空。 */
+    private static final class State {
+        int protocolVersion;
+        int opLevel;
+        int sessionId = Protocol.SESSION_NONE;
+        /** 收到过 ServerHello 没有。没收到时界面按"什么都不知道"处理（不画管理员区）。 */
+        boolean known;
+
+        void reset() {
+            known = false;
+            protocolVersion = 0;
+            opLevel = 0;
+            sessionId = Protocol.SESSION_NONE;
+        }
+    }
+
+    private static final State STATE = new State();
 
     private ClientSession() {
     }
 
     public static void accept(PacketServerHello message) {
-        protocolVersion = message.protocolVersion();
-        opLevel = message.opLevel();
-        sessionId = message.sessionId();
-        known = true;
-        Log.info("服务端握手 protocol=" + protocolVersion
-            + " op=" + opLevel + " session="
-            + sessionId);
+        STATE.protocolVersion = message.protocolVersion();
+        STATE.opLevel = message.opLevel();
+        STATE.sessionId = message.sessionId();
+        STATE.known = true;
+        Log.info("服务端握手 protocol=" + STATE.protocolVersion
+            + " op=" + STATE.opLevel + " session="
+            + STATE.sessionId);
         // 不协商"服务端会不会 27/28"：门槛是 [6.2.2,7.0.0)，能连上的对端一定认识这两条包。
         // 所以握手一成就要一份删除账本
         DeletedMirror.request(true);
     }
 
     public static void reset() {
-        known = false;
-        protocolVersion = 0;
-        opLevel = 0;
-        sessionId = Protocol.SESSION_NONE;
+        STATE.reset();
     }
 
     /** 收到过握手包没有。 */
     public static boolean isKnown() {
-        return known;
+        return STATE.known;
     }
 
     public static int protocolVersion() {
-        return protocolVersion;
+        return STATE.protocolVersion;
     }
 
     public static int opLevel() {
-        return opLevel;
+        return STATE.opLevel;
     }
 
     public static int sessionId() {
-        return sessionId;
+        return STATE.sessionId;
     }
 
     /** 服务端说这个玩家是管理员（{@code opLevel >= 2}）。**只有单测在读**：界面不按它画管理员区，
      *  `/es server` 每次都由服务端现查；留着只为排障时确认"服务端认为我是不是 OP"。 */
     public static boolean isOp() {
-        return known && opLevel >= 2;
+        return STATE.known && STATE.opLevel >= 2;
     }
 
 }

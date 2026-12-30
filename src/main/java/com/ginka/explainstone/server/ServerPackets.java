@@ -67,9 +67,7 @@ public final class ServerPackets {
                     return;
                 }
                 PacketCatalogRequest request = (PacketCatalogRequest) message;
-                if (request.malformed() != null) {
-                    Log.warn("丢弃一条畸形的目录请求 player=" + player.getName()
-                        + " reason=" + request.malformed());
+                if (dropMalformed(player, "目录请求", request.malformed(), true)) {
                     return;
                 }
                 PacketCatalogDigest.sendCatalog(player, request.knownVersion(), request.capabilities());
@@ -79,13 +77,8 @@ public final class ServerPackets {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketUploadQuery query = (PacketUploadQuery) message;
-                if (query.malformed() != null) {
-                    // 畸形分支不走 UploadStore.onQuery，额度要在这里扣（否则畸形包可以无限刷 WARN）
-                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
-                        return;
-                    }
-                    Log.warn("丢弃一条畸形的上传询问 player=" + player.getName()
-                        + " reason=" + query.malformed());
+                // 畸形分支不走 UploadStore.onQuery，额度要由 dropMalformed 补扣（否则畸形包可以无限刷 WARN）
+                if (dropMalformed(player, "上传询问", query.malformed(), false)) {
                     return;
                 }
                 UploadStore.onQuery(player, query);
@@ -95,12 +88,7 @@ public final class ServerPackets {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketUploadChunk chunk = (PacketUploadChunk) message;
-                if (chunk.malformed() != null) {
-                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
-                        return;
-                    }
-                    Log.warn("丢弃一条畸形的上传分片 player=" + player.getName()
-                        + " reason=" + chunk.malformed());
+                if (dropMalformed(player, "上传分片", chunk.malformed(), false)) {
                     return;
                 }
                 UploadStore.onChunk(player, chunk);
@@ -110,12 +98,7 @@ public final class ServerPackets {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketUploadDone done = (PacketUploadDone) message;
-                if (done.malformed() != null) {
-                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
-                        return;
-                    }
-                    Log.warn("丢弃一条畸形的上传收尾 player=" + player.getName()
-                        + " reason=" + done.malformed());
+                if (dropMalformed(player, "上传收尾", done.malformed(), false)) {
                     return;
                 }
                 UploadStore.onDone(player, done);
@@ -125,13 +108,8 @@ public final class ServerPackets {
             @Override
             public void accept(EntityPlayerMP player, IMessage message) {
                 PacketFileRequest request = (PacketFileRequest) message;
-                if (request.malformed() != null) {
-                    if (!ChunkBudget.allowMeta(player.getUniqueID())) {
-                        return;
-                    }
-                    // 不回"没有"：那会把这首记成 60 秒内不存在，畸形的空包不该有这个后果
-                    Log.warn("丢弃一条畸形的取文件请求 player=" + player.getName()
-                        + " reason=" + request.malformed());
+                // 不回"没有"：那会把这首记成 60 秒内不存在，畸形的空包不该有这个后果
+                if (dropMalformed(player, "取文件请求", request.malformed(), false)) {
                     return;
                 }
                 PacketFileRequest.apply(player, request);
@@ -144,10 +122,8 @@ public final class ServerPackets {
                     return;
                 }
                 PacketSyncRequest request = (PacketSyncRequest) message;
-                if (request.malformed() != null) {
+                if (dropMalformed(player, "对账请求", request.malformed(), true)) {
                     // 下一拍（5 秒）客户端自己会再问一次，这里丢掉就行
-                    Log.warn("丢弃一条畸形的对账请求 player=" + player.getName()
-                        + " reason=" + request.malformed());
                     return;
                 }
                 PacketSyncRequest.apply(player, request);
@@ -175,4 +151,23 @@ public final class ServerPackets {
             }
         });
     }
+    /**
+     * 畸形包的统一出口：记一行 WARN 并回 true（调用方直接 return）。
+     *
+     * <p>metaAlreadyCharged = true 表示调用方已经先扣过元数据额度（目录请求 / 对账请求走的是
+     * 入口先扣额度再判畸形的顺序）；false 表示正常路径会由下游扣额度、畸形分支要在这里补扣。
+     * 额度不够时静默丢弃，连 WARN 都不写（否则改过的客户端可无限刷日志）。
+     */
+    private static boolean dropMalformed(EntityPlayerMP player, String what, String malformed,
+                                         boolean metaAlreadyCharged) {
+        if (malformed == null) {
+            return false;
+        }
+        if (!metaAlreadyCharged && !ChunkBudget.allowMeta(player.getUniqueID())) {
+            return true;
+        }
+        Log.warn("丢弃一条畸形的" + what + " player=" + player.getName() + " why=" + malformed);
+        return true;
+    }
+
 }

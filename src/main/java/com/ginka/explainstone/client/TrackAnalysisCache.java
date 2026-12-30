@@ -36,12 +36,16 @@ import net.minecraftforge.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public final class TrackAnalysisCache {
 
-    private static TrackAnalyzer analyzer;
+    /** 分析器、失败回调映射与失效表同属一份客户端分析缓存，随 clear / 目录变更一起清。 */
+    private static final class State {
+        TrackAnalyzer analyzer;
+        /** 分析键 → 曲目名：{@link DecodeAnalyzer.FailureListener} 回调要拿回曲名交给缓存校验器。 */
+        final Map<String, String> trackOfKey = new HashMap<String, String>();
+        /** 曲目名 → 它用过的所有分析键（invalidate(track) 要清掉每个键，包括换文件前的旧键）。 */
+        final Map<String, Set<String>> keysOfTrack = new HashMap<String, Set<String>>();
+    }
 
-    /** 分析键 → 曲目名：{@link DecodeAnalyzer.FailureListener} 回调要拿回曲名交给缓存校验器。 */
-    private static final Map<String, String> TRACK_OF_KEY = new HashMap<String, String>();
-    /** 曲目名 → 它用过的所有分析键（invalidate(track) 要清掉每个键，包括换文件前的旧键）。 */
-    private static final Map<String, Set<String>> KEYS_OF_TRACK = new HashMap<String, Set<String>>();
+    private static final State STATE = new State();
 
     private TrackAnalysisCache() {
     }
@@ -60,56 +64,71 @@ public final class TrackAnalysisCache {
 
     /** 装上分析器。与 {@link SpeakerPlayback#install} 一起在 {@code ClientSetup#init} 里调用。 */
     public static void install(AudioBackend backend) {
+        install(backend, null);
+    }
+
+    /**
+     * 单测注入后台解码执行器（传 {@code null} 等同 {@link #install(AudioBackend)} 的真实单线程）：
+     * 门禁要求"异步最终收敛"由测试手动推进，不靠墙钟轮询。
+     */
+    static void installWithWorkerForTest(AudioBackend backend, Executor worker) {
+        install(backend, worker);
+    }
+
+    private static void install(AudioBackend backend, final Executor worker) {
         Executor mainThread = new Executor() {
             @Override
             public void execute(Runnable command) {
                 ClientThreads.postToMain(command);
             }
         };
-        analyzer = new DecodeAnalyzer(backend, mainThread, new DecodeAnalyzer.FailureListener() {
+        DecodeAnalyzer.FailureListener listener = new DecodeAnalyzer.FailureListener() {
             @Override
             public void onAnalyzeFailed(String key, File file, boolean corrupt) {
                 if (!corrupt) {
                     return;
                 }
                 String track;
-                synchronized (TRACK_OF_KEY) {
-                    track = TRACK_OF_KEY.get(key);
+                synchronized (STATE.trackOfKey) {
+                    track = STATE.trackOfKey.get(key);
                 }
                 if (track != null) {
                     CacheVerifier.suspect(track, file);
                 }
             }
-        });
+        };
+        STATE.analyzer = worker == null
+            ? new DecodeAnalyzer(backend, mainThread, listener)
+            : new DecodeAnalyzer(backend, mainThread, listener, worker);
     }
 
     /** 已算好的摘要；还没好（或失败）返回 {@code null}。键按曲名 + 当前文件指纹查。 */
     public static TrackAnalysis get(String track, File file) {
-        if (analyzer == null || track == null || file == null) {
+        if (STATE.analyzer == null || track == null || file == null) {
             return null;
         }
-        return analyzer.get(keyFor(track, file));
+        return STATE.analyzer.get(keyFor(track, file));
     }
 
     /** 当前文件指纹这一份是否分析失败过。 */
     public static boolean hasFailed(String track, File file) {
-        return analyzer != null && track != null && file != null
-            && analyzer.hasFailed(keyFor(track, file));
+        return STATE.analyzer != null && track != null && file != null
+            && STATE.analyzer.hasFailed(keyFor(track, file));
     }
 
     /** 异步分析；同一个"曲名 + 文件指纹"重复调用只会有一次实际工作。 */
     public static void request(String track, File file) {
-        TrackAnalyzer current = analyzer;
+        TrackAnalyzer current = STATE.analyzer;
         if (current == null || track == null || file == null) {
             return;
         }
         String key = keyFor(track, file);
-        synchronized (TRACK_OF_KEY) {
-            TRACK_OF_KEY.put(key, track);
-            Set<String> keys = KEYS_OF_TRACK.get(track);
+        synchronized (STATE.trackOfKey) {
+            STATE.trackOfKey.put(key, track);
+            Set<String> keys = STATE.keysOfTrack.get(track);
             if (keys == null) {
                 keys = new HashSet<String>();
-                KEYS_OF_TRACK.put(track, keys);
+                STATE.keysOfTrack.put(track, keys);
             }
             keys.add(key);
         }
@@ -124,12 +143,12 @@ public final class TrackAnalysisCache {
      * 服务端会继续按旧时长推进曲末。同时通知在播组清掉手上那份旧摘要（G9-C4）。
      */
     public static void clear() {
-        if (analyzer != null) {
-            analyzer.clear();
+        if (STATE.analyzer != null) {
+            STATE.analyzer.clear();
         }
-        synchronized (TRACK_OF_KEY) {
-            TRACK_OF_KEY.clear();
-            KEYS_OF_TRACK.clear();
+        synchronized (STATE.trackOfKey) {
+            STATE.trackOfKey.clear();
+            STATE.keysOfTrack.clear();
         }
         SpeakerPlayback.onTrackAnalysisCleared();
     }
@@ -148,16 +167,16 @@ public final class TrackAnalysisCache {
             return;
         }
         List<String> keys;
-        synchronized (TRACK_OF_KEY) {
-            Set<String> removed = KEYS_OF_TRACK.remove(track);
+        synchronized (STATE.trackOfKey) {
+            Set<String> removed = STATE.keysOfTrack.remove(track);
             keys = removed == null ? new ArrayList<String>() : new ArrayList<String>(removed);
             for (String key : keys) {
-                TRACK_OF_KEY.remove(key);
+                STATE.trackOfKey.remove(key);
             }
         }
-        if (analyzer != null) {
+        if (STATE.analyzer != null) {
             for (String key : keys) {
-                analyzer.invalidate(key);
+                STATE.analyzer.invalidate(key);
             }
         }
         SpeakerPlayback.onTrackAnalysisInvalidated(track);
@@ -165,8 +184,8 @@ public final class TrackAnalysisCache {
 
     /** 只清失败标记（目录新增了曲目时允许重试），保留已有结果。 */
     public static void clearFailures() {
-        if (analyzer != null) {
-            analyzer.clearFailures();
+        if (STATE.analyzer != null) {
+            STATE.analyzer.clearFailures();
         }
     }
 }

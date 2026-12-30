@@ -64,17 +64,29 @@ public class UploaderProbeCallbackTest {
     }
 
     private static Field field(String name) throws Exception {
-        Field field = Uploader.class.getDeclaredField(name);
+        try {
+            Field field = Uploader.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (java.lang.NoSuchFieldException e) {
+            Field field = state().getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        }
+    }
+
+    private static Object state() throws Exception {
+        Field field = Uploader.class.getDeclaredField("STATE");
         field.setAccessible(true);
-        return field;
+        return field.get(null);
     }
 
     @SuppressWarnings("unchecked")
     private static void clearState() throws Exception {
-        field("job").set(null, null);
-        ((Deque<Object>) field("queue").get(null)).clear();
-        ((Deque<Object>) field("confirmQueue").get(null)).clear();
-        ((Queue<Object>) field("READ_RESULTS").get(null)).clear();
+        field("job").set(state(), null);
+        ((Deque<Object>) field("queue").get(state())).clear();
+        ((Deque<Object>) field("confirmQueue").get(state())).clear();
+        ((Queue<Object>) field("READ_RESULTS").get(state())).clear();
     }
 
     private static Object newJob(File file, String name, long size) throws Exception {
@@ -100,7 +112,7 @@ public class UploaderProbeCallbackTest {
         assertEquals("后台探测完应回主线程一条回调", 1, mainTasks.size());
 
         // 还没跑到主线程前任务已被取消 / 换服
-        field("job").set(null, null);
+        field("job").set(state(), null);
         int before = UploadNotice.sequence();
         mainTasks.remove(0).run();
         assertEquals("已作废任务的提示不能写进 UploadNotice", before, UploadNotice.sequence());
@@ -109,7 +121,7 @@ public class UploaderProbeCallbackTest {
     @Test
     public void liveProbeCallbackStillPostsNotice() throws Exception {
         Object live = newJob(file, "fake-live.ogg", file.length());
-        field("job").set(null, live);
+        field("job").set(state(), live);
         invokeCheckOgg(live);
         assertEquals(1, probeTasks.size());
         probeTasks.remove(0).run();

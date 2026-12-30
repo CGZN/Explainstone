@@ -202,10 +202,8 @@ public class UploadStoreFinalizeTest {
 
     // ------------------------------------------------------------------ applyFinalized（主线程登记）
 
-    private static int uploadEpoch() throws Exception {
-        Field field = UploadStore.class.getDeclaredField("uploadEpoch");
-        field.setAccessible(true);
-        return field.getInt(null);
+    private static int uploadEpoch() {
+        return ServerSessionEpoch.current();
     }
 
     private static long finalizingBytes() throws Exception {
@@ -238,8 +236,10 @@ public class UploadStoreFinalizeTest {
         Constructor<?> finalizedCtor = finalizedClass.getDeclaredConstructor(jobClass,
             UploadStore.FileResult.class);
         finalizedCtor.setAccessible(true);
+        // 后台收尾成功按“临时文件已移成目标实体”建模（movedTarget=true），
+        // 回滚只删本次移出的实体（U56，决策 DL）。
         Object finalized = finalizedCtor.newInstance(job,
-            new UploadStore.FileResult(outcome, Codec.VORBIS, durationMs, null));
+            new UploadStore.FileResult(outcome, Codec.VORBIS, durationMs, null, true));
         Field queueField = UploadStore.class.getDeclaredField("FINISHED");
         queueField.setAccessible(true);
         ((Queue<Object>) queueField.get(null)).add(finalized);

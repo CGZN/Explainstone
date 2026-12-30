@@ -16,8 +16,10 @@ import com.ginka.explainstone.audio.TrackAnalysis;
 import com.ginka.explainstone.client.SpeakerPlayback;
 import com.ginka.explainstone.logic.AdminAction;
 import com.ginka.explainstone.logic.LocalFile;
+import com.ginka.explainstone.logic.LocalPlayability;
 import com.ginka.explainstone.logic.RejectGate;
 import com.ginka.explainstone.logic.ClientSubcommand;
+import com.ginka.explainstone.logic.InteractionRadius;
 import com.ginka.explainstone.logic.TrackNames;
 import com.ginka.explainstone.logic.TrackRef;
 import com.ginka.explainstone.media.CatalogFilter;
@@ -26,6 +28,7 @@ import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketAdminAction;
 import com.ginka.explainstone.net.PacketSpeakerAction;
+import com.ginka.explainstone.playback.PlaybackClock;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.speaker.PlayMode;
 import com.ginka.explainstone.tile.SpeakerTileEntity;
@@ -47,7 +50,7 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 /**
  * 客户端控制台：**方块的全部操作都能用命令完成，完全不依赖界面**。
  *
- * <p>为什么要有它：界面（{@code GuiSpeaker}）里的操作很难验收——
+ * <p>为什么要有它：界面（{@code SpeakerScreen} / {@code UploadScreen}）里的操作很难验收——
  * 玩家连"暂停再播放"都点不利索。所以把**能力**从界面里剥出来：命令直接调
  * {@link PacketSpeakerAction}，与界面走**完全相同的服务端路径**。
  * 于是"功能能不能用"与"界面好不好看"彻底解耦。
@@ -69,13 +72,13 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
  *   /es status            目标状态 + 本设备是否出声 + 本设备播到第几秒
  *   /es query             让服务端把这块此刻的实况回到聊天栏（排障用）
  *   /es near              附近所有讲解石一览
- *   /es test C418.ogg     调试：本设备直放一个文件（不经过方块）
  *   /es upload C418.ogg   把本设备 music/ 里的文件上传到服务端
  *   /es upload C418.ogg confirm  服务端删过这首时，确认后重传
+ *   /es fetch <编号|曲名> 手动取回一首本设备还没有的曲目（不打断当前下载）
  *   /es server del <名字|sha1>   下架一首（仅管理员；sha1 可以是完整串或前 8 位）
  *   /es server rescan          立刻重扫服务端投放口，并审计 store/（仅管理员 / 控制台）
  *   /es server adopt           索引丢了时认领 store/ 里的实体（仅管理员 / 控制台）
- *   /es reload            重扫音频文件目录
+ *   /es reload            全局同步：清缓存记忆、重扫本地与投放口、重问目录与删除账本、在播立即对账（同界面「全局同步」）
  * </pre>
  *
  * <p><b>下架只有 {@code /es server del} 一条路</b>：它删的是服务端的两处文件 + 条目（谁那儿都
@@ -85,15 +88,23 @@ import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 public class CommandExplainstone implements ICommand {
 
     private static final int LIST_PAGE_SIZE = 10;
-    private static final double TARGET_RANGE = 8.0D;
+    private static final double TARGET_RANGE = InteractionRadius.INTERACT_BLOCKS;
 
     private final File musicDir;
-    /** 当前操作目标；null 表示还没选。跨命令保留，免得每次都要重选。断线 / 换世界时清空。 */
-    private static BlockPos target;
-    /** 等解码结果出来再补报一次时长的等待表（见 {@link #scheduleDeferredDuration}）。 */
-    private static final List<DeferredDuration> DEFERRED_DURATION = new ArrayList<DeferredDuration>();
     /** 最多等多少 tick（120 tick = 6 秒，与原先 60 × 100ms 同一口径）。 */
     private static final int DEFERRED_DURATION_TICKS = 120;
+
+    /**
+     * 命令行的会话状态：当前操作目标与等时长补报等待表；断线 / 换世界由 {@link #reset()} 清空。
+     */
+    private static final class State {
+        /** 当前操作目标；null 表示还没选。跨命令保留，免得每次都要重选。断线 / 换世界时清空。 */
+        BlockPos target;
+        /** 等解码结果出来再补报一次时长的等待表（见 {@link #scheduleDeferredDuration}）。 */
+        final List<DeferredDuration> DEFERRED_DURATION = new ArrayList<DeferredDuration>();
+    }
+
+    private static final State STATE = new State();
 
     public CommandExplainstone(File musicDir) {
         this.musicDir = musicDir;
@@ -197,6 +208,9 @@ public class CommandExplainstone implements ICommand {
             case UPLOAD:
                 cmdUpload(player, args);
                 return;
+            case FETCH:
+                cmdFetch(player, args);
+                return;
             case SERVER:
                 cmdServer(args);
                 return;
@@ -277,7 +291,7 @@ public class CommandExplainstone implements ICommand {
                     reply(player, "msg.explainstone.target.not_speaker", fmt(pos));
                     return;
                 }
-                target = pos;
+                STATE.target = pos;
                 reply(player, "msg.explainstone.target.set", fmt(pos));
                 printStatus(player);
                 return;
@@ -291,7 +305,7 @@ public class CommandExplainstone implements ICommand {
             reply(player, "msg.explainstone.target.none_near");
             return;
         }
-        target = found;
+        STATE.target = found;
         reply(player, "msg.explainstone.target.set", fmt(found));
         printStatus(player);
     }
@@ -461,8 +475,16 @@ public class CommandExplainstone implements ICommand {
         try {
             int value = Integer.parseInt(args[1]);
             if (volume) {
+                if (value < SpeakerTileEntity.VOLUME_MIN || value > SpeakerTileEntity.VOLUME_MAX) {
+                    reply(player, "msg.explainstone.number.usage_volume");
+                    return;
+                }
                 send(player, "vol", PacketSpeakerAction.volume(pos, value));
             } else {
+                if (value < SpeakerTileEntity.RANGE_MIN || value > SpeakerTileEntity.RANGE_MAX) {
+                    reply(player, "msg.explainstone.number.usage_range");
+                    return;
+                }
                 send(player, "range", PacketSpeakerAction.range(pos, value));
             }
         } catch (NumberFormatException e) {
@@ -531,7 +553,7 @@ public class CommandExplainstone implements ICommand {
             builder.append('\n').append(GuiText.format("msg.explainstone.near.line", fmt(tile.getPos()),
                 state, track == null ? "-" : track,
                 String.valueOf(snapshot == null ? tile.getVolume() : snapshot.volume),
-                audibleName(player, tile)));
+                LocalStatusText.summary(SpeakerPlayback.localState(tile.getPos(), tile))));
         }
         replyRaw(player, builder.toString());
     }
@@ -566,6 +588,38 @@ public class CommandExplainstone implements ICommand {
             Uploader.startConfirmed(file, name);
         } else {
             Uploader.start(file, name);
+        }
+    }
+
+    /**
+     * 手动取回：只调 {@link FileFetcher#requestManual(String)} 并按返回值反馈，不自行决定排队 / 下载。
+     *
+     * <p>参数是编号或曲名（可带空格）；曲名里没写 `.ogg` 时按现有 `resolveName` 补全。
+     */
+    private void cmdFetch(EntityPlayer player, String[] args) {
+        if (args.length < 2) {
+            reply(player, "msg.explainstone.fetch.usage");
+            return;
+        }
+        String token = args.length == 2 ? args[1]
+            : String.join(" ", Arrays.copyOfRange(args, 1, args.length));
+        String resolved = resolveName(availableTracks(), token);
+        String name = resolved == null ? token : resolved;
+        FileFetcher.ManualResult result = FileFetcher.requestManual(name);
+        switch (result) {
+            case UNKNOWN:
+                reply(player, "msg.explainstone.fetch.unknown", name);
+                break;
+            case ALREADY_PRESENT:
+                reply(player, "msg.explainstone.fetch.present", name);
+                break;
+            case ACTIVE:
+                reply(player, "msg.explainstone.fetch.active", name);
+                break;
+            case QUEUED:
+            default:
+                reply(player, "msg.explainstone.fetch.queued", name);
+                break;
         }
     }
 
@@ -621,13 +675,13 @@ public class CommandExplainstone implements ICommand {
     }
 
     private void printStatus(EntityPlayer player) {
-        BlockPos pos = target;
+        BlockPos pos = STATE.target;
         SpeakerTileEntity tile = tileAt(player.world, pos);
         if (tile == null) {
             reply(player, "msg.explainstone.target.gone_at", fmt(pos));
             return;
         }
-        long now = player.world.getTotalWorldTime();
+        long now = PlaybackClock.nowMs();
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
         if (snapshot == null) {
             // 没有快照就问一次，这一轮先按方块实体的配置打印
@@ -679,13 +733,15 @@ public class CommandExplainstone implements ICommand {
             reply(player, "msg.explainstone.status.codec",
                 String.valueOf(catalog.size()), String.valueOf(opusCount));
         }
-        long localMs = SpeakerPlayback.positionMsOf(pos);
+        // 本机轴独立呈现：先可播性（文件在不在 / 打开中 / 失败枚举），再静音原因
+        LocalPlayability.State local = SpeakerPlayback.localState(pos, tile);
         String active = String.valueOf(SpeakerPlayback.activeCount());
+        reply(player, "msg.explainstone.status.local_playability",
+            LocalStatusText.playability(local), active);
+        reply(player, "msg.explainstone.status.local_silence", LocalStatusText.silence(local));
+        long localMs = SpeakerPlayback.positionMsOf(pos);
         if (localMs >= 0) {
-            reply(player, "msg.explainstone.status.device_position", audibleName(player, tile),
-                mmss(localMs), active);
-        } else {
-            reply(player, "msg.explainstone.status.device", audibleName(player, tile), active);
+            reply(player, "msg.explainstone.status.device_position", mmss(localMs));
         }
 
         if (snapshot == null) {
@@ -745,12 +801,12 @@ public class CommandExplainstone implements ICommand {
         if (track == null || pos == null) {
             return;
         }
-        for (DeferredDuration pending : DEFERRED_DURATION) {
+        for (DeferredDuration pending : STATE.DEFERRED_DURATION) {
             if (pending.pos.equals(pos) && pending.track.equals(track)) {
                 return; // 同一块同一首已经在等：不重复排
             }
         }
-        DEFERRED_DURATION.add(new DeferredDuration(pos, track));
+        STATE.DEFERRED_DURATION.add(new DeferredDuration(pos, track));
     }
 
     /**
@@ -758,19 +814,19 @@ public class CommandExplainstone implements ICommand {
      * 等满 {@link #DEFERRED_DURATION_TICKS} 还没结果就作废。断线 / 换世界由 {@link #reset()} 清空。
      */
     void tickDeferred() {
-        if (DEFERRED_DURATION.isEmpty()) {
+        if (STATE.DEFERRED_DURATION.isEmpty()) {
             return;
         }
-        for (int i = DEFERRED_DURATION.size() - 1; i >= 0; i--) {
-            DeferredDuration pending = DEFERRED_DURATION.get(i);
+        for (int i = STATE.DEFERRED_DURATION.size() - 1; i >= 0; i--) {
+            DeferredDuration pending = STATE.DEFERRED_DURATION.get(i);
             pending.waitedTicks++;
             File pendingFile = TrackFiles.fileOf(pending.track);
             TrackAnalysis analysis = TrackAnalysisCache.get(pending.track, pendingFile);
             if (analysis != null) {
-                DEFERRED_DURATION.remove(i);
+                STATE.DEFERRED_DURATION.remove(i);
                 EntityPlayer current = Minecraft.getMinecraft().player;
                 long ms = reportDuration(pending.track, analysis, pending.pos);
-                if (current != null && ms > 0L && pending.pos.equals(target)) {
+                if (current != null && ms > 0L && pending.pos.equals(STATE.target)) {
                     // 直接把完整状态再打一遍：玩家敲一次命令，等一秒就能看到总时长
                     reply(current, "msg.explainstone.status.duration_measured", mmss(ms));
                     printStatus(current);
@@ -778,15 +834,15 @@ public class CommandExplainstone implements ICommand {
                 continue;
             }
             if (pending.waitedTicks >= DEFERRED_DURATION_TICKS) {
-                DEFERRED_DURATION.remove(i);
+                STATE.DEFERRED_DURATION.remove(i);
             }
         }
     }
 
     /** 断线 / 换世界：清掉选中的目标与还在等的时长查询（它们都属于上一个世界 / 连接）。 */
     static void reset() {
-        target = null;
-        DEFERRED_DURATION.clear();
+        STATE.target = null;
+        STATE.DEFERRED_DURATION.clear();
     }
 
     /** 一条"等时长"的等待：哪一块、哪一首、已等了多少 tick。 */
@@ -801,49 +857,12 @@ public class CommandExplainstone implements ICommand {
         }
     }
 
-    private String audibleName(EntityPlayer player, SpeakerTileEntity tile) {
-        SpeakerPlayback.Audible reason = SpeakerPlayback.audibleReason(tile.getPos(), tile);
-        switch (reason) {
-            case AUDIBLE:
-                return GuiText.format("msg.explainstone.audible.audible");
-            case FILE_MISSING: {
-                if (FileFetcher.isAbsent(tile.currentTrack())) {
-                    return GuiText.format("msg.explainstone.audible.file_missing_absent");
-                }
-                int percent = FileFetcher.progressPercent(tile.currentTrack());
-                return percent >= 0
-                    ? GuiText.format("msg.explainstone.audible.file_missing_downloading",
-                        String.valueOf(percent))
-                    : GuiText.format("msg.explainstone.audible.file_missing");
-            }
-            case CANNOT_OPEN: {
-                // 报**本设备打不开**这件事，而不是把服务端在不在播再说一遍
-                String detail = SpeakerPlayback.openFailureReasonOf(tile.getPos());
-                return GuiText.format("msg.explainstone.audible.cannot_open",
-                    detail == null ? "" : detail);
-            }
-            case VOLUME_ZERO:
-                return GuiText.format("msg.explainstone.audible.volume_zero");
-            case OUT_OF_RANGE:
-                return GuiText.format("msg.explainstone.audible.out_of_range");
-            case FINISHED:
-                return GuiText.format("msg.explainstone.audible.finished");
-            case SUSPENDED_ESC:
-                return GuiText.format("msg.explainstone.audible.suspended");
-            case NOT_FOUND:
-                return GuiText.format("msg.explainstone.audible.block_missing");
-            case STARTING:
-            default:
-                return GuiText.format("msg.explainstone.audible.starting");
-        }
-    }
-
     // ------------------------------------------------------------------ 工具
 
     private void send(EntityPlayer player, String label, IMessage message) {
         // 命令行的操作目标就是当前 target：拒收回包靠它判断该不该影响界面状态行
-        if (target != null) {
-            RejectGate.noteActionSent(target.toLong());
+        if (STATE.target != null) {
+            RejectGate.noteActionSent(STATE.target.toLong());
         }
         ModNetwork.sendToServer(message);
         // 立刻重扫：命令点完播放，本设备应在下一 tick 建源，而不是等扫描周期
@@ -852,20 +871,20 @@ public class CommandExplainstone implements ICommand {
     }
 
     private BlockPos target(EntityPlayer player) {
-        if (target == null) {
+        if (STATE.target == null) {
             BlockPos found = resolveTarget(player);
             if (found == null) {
                 reply(player, "msg.explainstone.target.missing");
                 return null;
             }
-            target = found;
+            STATE.target = found;
         }
-        if (tileAt(player.world, target) == null) {
+        if (tileAt(player.world, STATE.target) == null) {
             reply(player, "msg.explainstone.target.gone");
-            target = null;
+            STATE.target = null;
             return null;
         }
-        return target;
+        return STATE.target;
     }
 
     private BlockPos resolveTarget(EntityPlayer player) {
@@ -1005,6 +1024,13 @@ public class CommandExplainstone implements ICommand {
             && ("delete".equalsIgnoreCase(args[1]) || "del".equalsIgnoreCase(args[1]))) {
             List<String> out = new ArrayList<String>(ClientCatalog.names());
             Collections.sort(out, String.CASE_INSENSITIVE_ORDER);
+            return out;
+        }
+        if (args.length == 2 && "fetch".equalsIgnoreCase(args[0])) {
+            List<String> out = new ArrayList<String>();
+            for (int i = 1; i <= availableTracks().size(); i++) {
+                out.add(String.valueOf(i));
+            }
             return out;
         }
         if (args.length >= 2 && ("add".equalsIgnoreCase(args[0]) || "del".equalsIgnoreCase(args[0]))) {

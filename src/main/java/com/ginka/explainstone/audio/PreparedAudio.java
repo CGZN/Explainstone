@@ -24,8 +24,10 @@ public interface PreparedAudio {
     AudioTrack openTrack(long startMs) throws IOException;
 
     /**
-     * 这份准备结果没有被用上（任务作废 / 换歌 / 断线）：释放它持有的资源。调用方必须同时丢掉
-     * 对该对象的所有引用——纯 Java 实现（{@code OpenAlBackend}）没有原生资源可释放，靠丢掉引用让 GC 回收。
+     * 释放这份准备结果的引用：成功建源（{@link #openTrack(long)} 已返回独立声源）之后、或它没有被用上
+     * （任务作废 / 换歌 / 断线）时，调用方都必须调用且只调用一次，并丢掉对该对象的引用。
+     * 多个等待者共享同一份准备结果时，外层按等待者引用计数，最后一个引用释放时才真正调用底层
+     * {@code discard()}。纯 Java 实现（{@code OpenAlBackend}）没有原生资源可释放，靠丢掉引用让 GC 回收。
      */
     void discard();
 }

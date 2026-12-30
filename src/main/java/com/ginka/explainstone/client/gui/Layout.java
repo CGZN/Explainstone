@@ -3,8 +3,8 @@ package com.ginka.explainstone.client.gui;
 /**
  * **两页共用的几何**：竖排标题列、左栏宽度、右侧内容区矩形、左栏底部的输入框、底部状态行与列表下沿。
  *
- * <p>全部是纯算术、不碰渲染，所以能单测。只算状态行的 {@code StatusLayout} 解决不了
- * "两页各写一套 {@code listTop/listBottom}、改一处忘一处"，所以版面算术都收到这里。
+ * <p>全部是纯算术、不碰渲染，所以能单测。只算状态行、或让两页各写一套
+ * {@code listTop/listBottom} 都解决不了"改一处忘一处"，所以版面算术都收到这里。
  *
  * <p><b>几条版面口径</b>：
  * <ol>
@@ -86,6 +86,8 @@ public final class Layout {
     public static final int SIDE_FIELD_W = SIDE_W - SIDE_LABEL_W - FIELD_FRAME;
     /** 两个输入框连缝一共占的高度。 */
     public static final int SIDE_FIELDS_H = 2 * SIDE_FIELD_H + SIDE_FIELD_GAP;
+    /** 页内容与翻页按钮之间至少要留的空白。 */
+    public static final int SIDE_PAGE_CONTENT_GAP = 2;
 
     /** 竖排标题的左边：贴着界面最左边（只让出通用留白）。 */
     public static int titleLeft() {
@@ -124,6 +126,27 @@ public final class Layout {
      */
     public static int sideFieldY(int height, int index) {
         return sideFieldsTop(height) + index * (SIDE_FIELD_H + SIDE_FIELD_GAP);
+    }
+
+    /**
+     * 分页时翻页按钮与音量输入块之间那条分组线的占位块顶边。
+     *
+     * <p>与整列其它分隔线同规格：块高 {@link Sidebar#DIV_H}（线上 4px + 线 1px + 线下 4px），
+     * 正下方就是音量输入块（{@link #sideFieldsTop}），线本身由 {@link Sidebar#dividerAt}
+     * 画在块顶 + 4px 处。
+     */
+    public static int sidePageDividerTop(int height) {
+        return sideFieldsTop(height) - Sidebar.DIV_H;
+    }
+
+    /**
+     * 翻页按钮的顶边：钉在音量输入块上方那条分组线之上（只在左栏分页时用）。
+     *
+     * <p>按钮底边与分隔线块顶之间仍留 {@link Sidebar#BTN_STEP} 里的那 1px 缝（与整列相邻按钮
+     * 之间的缝一致）；按钮高同整列按钮（{@link Sidebar#BTN_H}）。
+     */
+    public static int sidePageBtnTop(int height) {
+        return sidePageDividerTop(height) - Sidebar.BTN_STEP;
     }
 
     /** 状态行**最后一行**的顶边：右侧没有输入框了，贴着底边。 */
@@ -187,6 +210,26 @@ public final class Layout {
         }
         int sideLimit = sideFields > 0 ? sideFieldsTop(height) : height - PAD;
         if (sideBottom > sideLimit) {
+            return false;
+        }
+        return listBottom(height, statusLines) - (contentTop() + ROW_TOP) >= ROW_H;
+    }
+
+    /**
+     * 分页排版时这个尺寸还排得下吗。
+     *
+     * <p>要求：宽度不小于下限；最高那一页的内容下边界与翻页按钮之间至少留
+     * {@link #SIDE_PAGE_CONTENT_GAP}（翻页按钮自己又钉在底部输入块上方的分隔线上，见
+     * {@link #sidePageBtnTop}）；右侧列表至少留一行（与 {@link #fits} 同一口径）。
+     *
+     * @param sideContentBottom 分页时最高的那一页内容的下边界（固定区 + 分隔线 + 最高的那组按钮）
+     */
+    public static boolean fitsPaged(int width, int height, int minWidth,
+                                    int sideContentBottom, int statusLines) {
+        if (width < minWidth) {
+            return false;
+        }
+        if (sideContentBottom + SIDE_PAGE_CONTENT_GAP > sidePageBtnTop(height)) {
             return false;
         }
         return listBottom(height, statusLines) - (contentTop() + ROW_TOP) >= ROW_H;

@@ -121,7 +121,7 @@ public class PacketClientHello implements IMessage {
     public static void apply(EntityPlayerMP player, PacketClientHello message) {
         if (message.malformed() != null) {
             // 读不全就拒收：这条包本该带齐版本与能力位，缺了说明对面不是同一代或包被截断
-            Log.warn("client hello 畸形 player=" + player.getName() + " reason=" + message.malformed());
+            Log.warn("client hello 畸形 player=" + player.getName() + " why=" + message.malformed());
             return;
         }
         int capabilities = message.capabilities();

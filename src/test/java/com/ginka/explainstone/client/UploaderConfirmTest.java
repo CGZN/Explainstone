@@ -40,37 +40,49 @@ public class UploaderConfirmTest {
     }
 
     private static Field field(String name) throws Exception {
-        Field field = Uploader.class.getDeclaredField(name);
+        try {
+            Field field = Uploader.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (java.lang.NoSuchFieldException e) {
+            Field field = state().getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        }
+    }
+
+    private static Object state() throws Exception {
+        Field field = Uploader.class.getDeclaredField("STATE");
         field.setAccessible(true);
-        return field;
+        return field.get(null);
     }
 
     @SuppressWarnings("unchecked")
     private static void clearState() throws Exception {
-        field("job").set(null, null);
-        ((Deque<Object>) field("queue").get(null)).clear();
-        ((Deque<Object>) field("confirmQueue").get(null)).clear();
-        field("tick").setLong(null, 0L);
-        field("sessionBytes").setLong(null, 0L);
-        field("sessionTracks").setInt(null, 0);
+        field("job").set(state(), null);
+        ((Deque<Object>) field("queue").get(state())).clear();
+        ((Deque<Object>) field("confirmQueue").get(state())).clear();
+        field("tick").setLong(state(), 0L);
+        field("sessionBytes").setLong(state(), 0L);
+        field("sessionTracks").setInt(state(), 0);
     }
 
     @SuppressWarnings("unchecked")
     private static Deque<Object> queue() throws Exception {
-        return (Deque<Object>) field("queue").get(null);
+        return (Deque<Object>) field("queue").get(state());
     }
 
     @SuppressWarnings("unchecked")
     private static Deque<Object> confirmQueue() throws Exception {
-        return (Deque<Object>) field("confirmQueue").get(null);
+        return (Deque<Object>) field("confirmQueue").get(state());
     }
 
     private static int confirmTicks() throws Exception {
-        return field("CONFIRM_TICKS").getInt(null);
+        return field("CONFIRM_TICKS").getInt(state());
     }
 
     private static void setTick(long value) throws Exception {
-        field("tick").setLong(null, value);
+        field("tick").setLong(state(), value);
     }
 
     private static Class<?> jobType() throws Exception {

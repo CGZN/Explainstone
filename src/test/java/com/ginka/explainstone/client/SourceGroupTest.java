@@ -15,6 +15,7 @@ import com.ginka.explainstone.audio.AudioBackend;
 import com.ginka.explainstone.audio.AudioException;
 import com.ginka.explainstone.audio.AudioTrack;
 import com.ginka.explainstone.audio.PcmSource;
+import com.ginka.explainstone.logic.LocalPlayability;
 import com.ginka.explainstone.logic.RetryBackoff;
 
 import net.minecraft.util.math.BlockPos;
@@ -36,33 +37,32 @@ public class SourceGroupTest {
     @Test
     public void pendingSeekOverridesSnapshotClockUntilConsumed() {
         SourceGroup group = new SourceGroup(pos(), "song.ogg");
-        assertEquals("没有对账目标时按快照时钟走", 1234L, group.effectiveElapsedMs(1234L, 100L));
+        assertEquals("没有对账目标时按快照时钟走", 1234L, group.effectiveElapsedMs(1234L, 1000L));
 
-        group.requestSeek(5000L, 100L);
+        group.requestSeek(5000L, 1000L);
         assertTrue(group.hasPendingSeek());
-        assertEquals("对账目标优先于旧快照", 5000L, group.effectiveElapsedMs(1234L, 100L));
-        assertEquals("等了几 tick 才建源：目标要跟着往前补", 5250L,
-            group.effectiveElapsedMs(1234L, 105L));
+        assertEquals("对账目标优先于旧快照", 5000L, group.effectiveElapsedMs(1234L, 1000L));
+        assertEquals("等了一百五十毫秒才建源：目标要跟着往前补", 5150L,
+            group.effectiveElapsedMs(1234L, 1150L));
 
         group.consumePendingSeek();
         assertFalse("建源消费掉之后不再覆盖快照", group.hasPendingSeek());
-        assertEquals(1234L, group.effectiveElapsedMs(1234L, 106L));
+        assertEquals(1234L, group.effectiveElapsedMs(1234L, 1160L));
     }
 
     /**
-     * G9-C7：重来一次（单曲循环 / 自愈）必须从下一 tick 的 0 起播，不能被快照里的旧进度覆盖；
+     * G9-C7：重来一次（单曲循环 / 自愈）必须从当前时刻的 0 起播，不能被快照里的旧进度覆盖；
      * 时长未知时若沿用旧进度，重开会直接落到曲末立即结束。
      */
     @Test
     public void restartSchedulesZeroSeekForNextTick() {
         SourceGroup group = new SourceGroup(pos(), "song.ogg");
-        group.lastWorldTick = 100L;
-        group.requestSeek(5000L, 100L);
-        group.restart();
-        assertTrue("重来一次要留下 0 起播目标，下一 tick 不能被快照旧进度冲掉",
+        group.requestSeek(5000L, 1000L);
+        group.restart(1000L);
+        assertTrue("重来一次要留下 0 起播目标，不能被快照旧进度冲掉",
             group.hasPendingSeek());
-        assertEquals("下一 tick 从 0 起播", 0L, group.effectiveElapsedMs(1234L, 101L));
-        assertEquals("目标照常随经过的 tick 往前补", 50L, group.effectiveElapsedMs(1234L, 102L));
+        assertEquals("重建当时从 0 起播", 0L, group.effectiveElapsedMs(1234L, 1000L));
+        assertEquals("目标照常随经过的毫秒往前补", 50L, group.effectiveElapsedMs(1234L, 1050L));
         group.consumePendingSeek();
         assertFalse("建源消费掉之后才回到快照时钟", group.hasPendingSeek());
     }
@@ -105,24 +105,43 @@ public class SourceGroupTest {
     }
 
     /**
-     * 打不开的原因要留在组上。
+     * 打不开的失败要以受限枚举留在组上（绑定代次与文件指纹），成功 / 换文件 / 换代次都清掉。
      *
      * <p>界面上的"正在播放"说的是**服务端**在不在播；本设备为什么不出声是另一回事。
      * 原因丢了，这次失败就只剩日志里的一行 WARN，玩家在界面上看不出任何异样。
      */
     @Test
-    public void failedOpenRecordsTheReasonAndSuccessClearsIt() throws Exception {
+    public void failedOpenRecordsStructuredReasonAndInvalidatesIt() throws Exception {
         File file = File.createTempFile("explainstone-open-reason", ".ogg");
         try {
             SourceGroup group = new SourceGroup(pos(), "bad.ogg");
             group.file = file;
-            assertNull("没失败过不该有原因", group.openFailureReason);
+            assertNull("没失败过不该有原因", group.openFailure());
 
             PlaybackDriver.drive(new FailingBackend(), group, 1.0f, false, 1000L);
-            assertEquals("失败原因要留在组上", "no", group.openFailureReason);
+            assertEquals("失败原因要落在受限枚举上",
+                LocalPlayability.Failure.UNSUPPORTED, group.openFailure());
 
+            // 文件指纹变化（补全 / 重新下载）：旧失败立即失效
+            FileOutputStream out = new FileOutputStream(file);
+            try {
+                out.write(new byte[] {1, 2, 3});
+            } finally {
+                out.close();
+            }
+            assertNull("换过文件后旧失败不再成立", group.openFailure());
+
+            PlaybackDriver.drive(new FailingBackend(), group, 1.0f, false, 2000L);
+            assertEquals(LocalPlayability.Failure.UNSUPPORTED, group.openFailure());
             group.noteOpenSucceeded();
-            assertNull("打开成功后原因不再成立", group.openFailureReason);
+            assertNull("打开成功后失败不再成立", group.openFailure());
+
+            PlaybackDriver.drive(new FailingBackend(), group, 1.0f, false, 3000L);
+            assertEquals(LocalPlayability.Failure.UNSUPPORTED, group.openFailure());
+            long oldGeneration = group.generation;
+            group.restart();
+            assertTrue("重来一次要推进代次", group.generation > oldGeneration);
+            assertNull("换代次后旧失败不再成立", group.openFailure());
         } finally {
             file.delete();
         }

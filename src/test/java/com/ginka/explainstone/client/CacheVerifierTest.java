@@ -49,14 +49,17 @@ public class CacheVerifierTest {
     }
 
     private static void setCatalog(String name, TrackEntry entry) throws Exception {
-        Field byName = ClientCatalog.class.getDeclaredField("byName");
+        Field stateField = ClientCatalog.class.getDeclaredField("STATE");
+        stateField.setAccessible(true);
+        Object state = stateField.get(null);
+        Field byName = state.getClass().getDeclaredField("byName");
         byName.setAccessible(true);
         Map<String, TrackEntry> map = new HashMap<String, TrackEntry>();
         map.put(name, entry);
-        byName.set(null, map);
-        Field entries = ClientCatalog.class.getDeclaredField("entries");
+        byName.set(state, map);
+        Field entries = state.getClass().getDeclaredField("entries");
         entries.setAccessible(true);
-        entries.set(null, Collections.singletonList(entry));
+        entries.set(state, Collections.singletonList(entry));
     }
 
     @Before

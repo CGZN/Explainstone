@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Queue;
@@ -12,7 +13,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
-import com.ginka.explainstone.logic.AdmissionRules;
 import com.ginka.explainstone.media.Codec;
 import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.OggCodec;
@@ -22,7 +22,7 @@ import com.ginka.explainstone.util.Log;
 import com.ginka.explainstone.util.Threads;
 
 /**
- * 导入时的哈希调度面：**待算队列、在飞名单、算完的结果、线程池、代次**。
+ * 导入时的哈希调度面：**待算队列、在飞名单、算完的结果、线程池、投出令牌**。
  *
  * <p>从 {@code CatalogStore} 里拆出来的理由：那一类同时管"目录是什么"与"新文件怎么被算出来"。
  * 后者的失败方式是**卡住**（一个结果丢了，队列从此停摆），前者的失败方式是**列表不对**；
@@ -34,8 +34,9 @@ import com.ginka.explainstone.util.Threads;
  *   <li><b>登记按投出顺序</b>：结果回得来的先后取决于文件大小，但登记次序必须是"目录列举次序"。
  *       实现是 {@link #submitted}（在飞，按投出顺序）+ {@link #ready}（算完但轮不到），
  *       只有队头那份才算"轮到"；</li>
- *   <li><b>代次作废</b>：{@link #reset()} 让 {@link #epoch}+1，之前投出的结果回来时对不上代次，
- *       一律丢掉——否则它会被登记进**新世界**的列表；</li>
+ *   <li><b>代次作废</b>：会话代次统一由 {@link ServerSessionEpoch} 管（换存档 / 停服推进），
+ *       每次投出另带递增令牌；{@link #reset()} 清空在飞名单后旧结果既对不上会话代次、也对不上
+ *       当前令牌，一律丢掉——否则它会被登记进**新世界**的列表；</li>
  *   <li><b>一个结果都不能漏</b>：{@link Task} 里那个 {@code catch (Throwable)} 不能删。
  *       漏一条，它的名字就永远堵在 {@link #submitted} 里，后面的结果全被它挡住。</li>
  * </ol>
@@ -71,11 +72,14 @@ public final class HashPipeline {
          */
         public final boolean notAudio;
         public final long durationMs;
-        /** 投出时的代次；只有与当前代次相同才认。 */
+        /** 投出时的会话代次；只有与 {@link ServerSessionEpoch#current()} 相同才认。 */
         final int epoch;
+        /** 投出令牌（每次 start 递增）：同名字重新投出后旧结果也认不出来。 */
+        final long token;
 
         Result(String name, TrackId id, long lengthBytes, long mtimeMs, boolean sourceChanged,
-               IOException error, int epoch, Codec codec, long durationMs, boolean notAudio) {
+               IOException error, int epoch, long token, Codec codec, long durationMs,
+               boolean notAudio) {
             this.name = name;
             this.id = id;
             this.lengthBytes = lengthBytes;
@@ -83,6 +87,7 @@ public final class HashPipeline {
             this.sourceChanged = sourceChanged;
             this.error = error;
             this.epoch = epoch;
+            this.token = token;
             this.codec = codec;
             this.durationMs = durationMs;
             this.notAudio = notAudio;
@@ -121,8 +126,11 @@ public final class HashPipeline {
      */
     private final LinkedHashSet<String> pending = new LinkedHashSet<String>();
 
-    /** 已经投出去、还没登记的名字，**按投出顺序**（同时是限流阀：{@code size()} 就是在途数）。 */
-    private final LinkedHashSet<String> submitted = new LinkedHashSet<String>();
+    /**
+     * 已经投出去、还没登记的名字 → 投出令牌，**按投出顺序**（同时是限流阀：{@code size()} 就是在途数）。
+     * 令牌用来拒绝换一轮加载前的旧任务结果（会话代次之外的第二道身份）。
+     */
+    private final LinkedHashMap<String, Long> submitted = new LinkedHashMap<String, Long>();
 
     /** 算完但还不能登记的结果（前面还有更早投出的名字没回来）；键集合是 {@link #submitted} 的子集。 */
     private final Map<String, Result> ready = new HashMap<String, Result>();
@@ -131,8 +139,8 @@ public final class HashPipeline {
     private final Queue<Result> results = new ArrayDeque<Result>();
     private final Object RESULT_LOCK = new Object();
 
-    /** 代次：{@link #reset()} 时 +1，用来作废在飞任务的结果。 */
-    private int epoch;
+    /** 投出令牌序号：只增不减，{@link #reset()} 也不归零（否则旧结果可能撞上新令牌）。 */
+    private long submitSeq;
 
     /**
      * 后台任务的调度口子（单测注入）：把 `HASHER.execute` 换成测试自己的队列 / 同步执行。
@@ -192,7 +200,7 @@ public final class HashPipeline {
 
     /** 这个名字是否"已经在排队或在算"（扫描据此跳过重复发现）。 */
     public boolean isQueuedOrRunning(String name) {
-        return pending.contains(name) || submitted.contains(name);
+        return pending.contains(name) || submitted.containsKey(name);
     }
 
     /** 排进待算队列；已经在里面就不重复排。 */
@@ -226,9 +234,11 @@ public final class HashPipeline {
 
     /** 投出一个任务（调用方已确认文件还在、且 {@link #inFlight()} 没到上限）。 */
     public void start(String name, File source) {
-        submitted.add(name);
+        final int epoch = ServerSessionEpoch.current();
+        final long token = ++submitSeq;
+        submitted.put(name, Long.valueOf(token));
         Log.debug("hash start name=" + name + " inflight=" + submitted.size());
-        Task task = new Task(name, source, epoch);
+        Task task = new Task(name, source, epoch, token);
         TaskQueue queue = taskQueue;
         if (queue != null) {
             queue.execute(task);
@@ -252,7 +262,9 @@ public final class HashPipeline {
             if (done == null) {
                 break;
             }
-            if (done.epoch != epoch || !submitted.contains(done.name)) {
+            Long token = submitted.get(done.name);
+            if (!ServerSessionEpoch.isCurrent(done.epoch) || token == null
+                || token.longValue() != done.token) {
                 // 上一个世界/上一次加载的任务，或者已经不在队列里的名字：对新表没有意义
                 Log.debug("hash result dropped name=" + done.name + " epoch=" + done.epoch);
                 continue;
@@ -260,7 +272,7 @@ public final class HashPipeline {
             ready.put(done.name, done);
         }
         while (!submitted.isEmpty()) {
-            String head = submitted.iterator().next();
+            String head = submitted.keySet().iterator().next();
             Result next = ready.remove(head);
             if (next == null) {
                 // 还在算：它后面的先不登记，等下一拍
@@ -271,7 +283,10 @@ public final class HashPipeline {
         }
     }
 
-    /** 停服 / 换存档：三个表清空、代次 +1（在飞任务的结果回来时会被丢掉）。 */
+    /**
+     * 停服 / 换存档 / 重新读盘：三个表清空。会话代次由会话重置入口统一推进；
+     * 重新读盘不推进会话代次，靠清空投出令牌让旧任务的结果对不上号而被丢掉。
+     */
     public void reset() {
         pending.clear();
         submitted.clear();
@@ -279,7 +294,6 @@ public final class HashPipeline {
         synchronized (RESULT_LOCK) {
             results.clear();
         }
-        epoch++;
     }
 
     /**
@@ -292,11 +306,13 @@ public final class HashPipeline {
         private final String name;
         private final File source;
         private final int epoch;
+        private final long token;
 
-        Task(String name, File source, int epoch) {
+        Task(String name, File source, int epoch, long token) {
             this.name = name;
             this.source = source;
             this.epoch = epoch;
+            this.token = token;
         }
 
         @Override
@@ -311,6 +327,10 @@ public final class HashPipeline {
             boolean notAudio = false;
             long durationMs = 0L;
             try {
+                if (!ServerSessionEpoch.isCurrent(epoch)) {
+                    // 旧会话：不再读盘 / 写临时副本，交一条旧代次结果让 drain 按代次丢弃
+                    error = new IOException("session epoch changed");
+                } else {
                 // 读前拍快照：长度与 mtime 一起作为"读到的是哪一份"的凭据，随结果带回主线程复核
                 length = source.length();
                 mtime = source.lastModified();
@@ -321,6 +341,9 @@ public final class HashPipeline {
                 if (source.length() != length || source.lastModified() != mtime) {
                     changed = true;
                     id = null;
+                } else if (!ServerSessionEpoch.isCurrent(epoch)) {
+                    // 算哈希期间换了会话：不落实体，临时副本由 finally 清掉
+                    error = new IOException("session epoch changed");
                 } else {
                     // 目标名要等哈希算完才知道：临时副本在这里落成 store/<id>.ogg（已有同内容就丢掉）
                     StoreFiles.settle(id, tmp);
@@ -334,8 +357,9 @@ public final class HashPipeline {
                         EntityProbe probe = entityProbe;
                         OggCodec.Head head = probe.headOf(entity);
                         codec = head == null ? Codec.UNKNOWN : head.codec;
-                        // 判据只有一条（logic/AdmissionRules）："确定认不出"才拒收；"读不到"只是判不了，不下结论
-                        notAudio = AdmissionRules.decide(head) == AdmissionRules.Decision.REJECT;
+                        // 判据与入口策略收在 CatalogAdmission（决策 DK）：投放口只有"确定认不出"才拒收；
+                        // "读不到"只是判不了，按投放口策略放行，不下结论
+                        notAudio = CatalogAdmission.dropRejects(head);
                         durationMs = probe.durationMsOf(entity);
                     } catch (Throwable t) {
                         Log.warn("hash entity probe failed id=" + id.shortHex(), t);
@@ -348,6 +372,7 @@ public final class HashPipeline {
                     if (source.length() != length || source.lastModified() != mtime) {
                         changed = true;
                     }
+                }
                 }
             } catch (IOException e) {
                 error = e;
@@ -374,7 +399,7 @@ public final class HashPipeline {
                 }
             }
             synchronized (RESULT_LOCK) {
-                results.add(new Result(name, id, length, mtime, changed, error, epoch,
+                results.add(new Result(name, id, length, mtime, changed, error, epoch, token,
                     codec, durationMs, notAudio));
             }
         }

@@ -172,25 +172,25 @@ final class Ndjson {
     /**
      * 同 {@link #replace(File, byte[])}，但内容边编码边写进临时文件，写完再原子改名。
      *
-     * <p>与字节版同样先写 `.tmp`：写一半失败（编码抛异常 / 盘满）会删掉临时文件，原文件不动。
+     * <p>与字节版同样先写 `.tmp`：写一半失败（编码抛异常 / 盘满 / `Error`）会删掉临时文件，原文件不动。
+     * 失败原因一律原样抛出，不吞异常；`Error`（如 OOM / 断言）也要清理，否则盘上会留下半份 `.tmp`。
      *
-     * @return 最终文件字节数（写线程拿它更新基线）
+     * @return 临时文件（调用方随后经 {@link #commitTemp} 改名；改名失败时由它清理）
      */
     static File writeTemp(File file, Writer content) throws IOException {
         createParent(file);
         File tmp = new File(file.getPath() + ".tmp");
+        boolean ok = false;
         try {
             try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp))) {
                 content.writeTo(out);
             }
+            ok = true;
             return tmp;
-        } catch (IOException e) {
-            tmp.delete();
-            throw e;
-        } catch (RuntimeException e) {
-            // 调用方用这个口子传编码失败（WriteQueue.EncodeFailure）：同样别在盘上留半份临时文件
-            tmp.delete();
-            throw e;
+        } finally {
+            if (!ok) {
+                tmp.delete();
+            }
         }
     }
 

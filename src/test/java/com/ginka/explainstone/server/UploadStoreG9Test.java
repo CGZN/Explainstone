@@ -63,24 +63,6 @@ public class UploadStoreG9Test {
     private final List<String> texts = new ArrayList<String>();
     private final List<Integer> tokens = new ArrayList<Integer>();
 
-    private static final class ManualUploadQueue implements UploadStore.TaskQueue {
-        final List<Runnable> tasks = new ArrayList<Runnable>();
-
-        @Override
-        public void execute(ExecutorService fallback, Runnable task) {
-            tasks.add(task);
-        }
-
-        void runNext() {
-            assertFalse("没有待执行的上传收尾任务", tasks.isEmpty());
-            tasks.remove(0).run();
-        }
-
-        int size() {
-            return tasks.size();
-        }
-    }
-
     private static final class DiscardCatalogQueue implements CatalogStore.TaskQueue {
         @Override
         public void execute(ExecutorService fallback, Runnable task) {
@@ -184,8 +166,11 @@ public class UploadStoreG9Test {
         File music = new File(CatalogStore.musicDir(), "pending.ogg");
         assertTrue(music.getParentFile().isDirectory() || music.getParentFile().mkdirs());
         Files.write(music.toPath(), vorbisPage5s());
+        ManualTasks.ManualQueue uploads = new ManualTasks.ManualQueue();
+        UploadStore.setTaskQueueForTest(uploads);
 
         query(hexId(9201), "free.ogg", 10L, 7);
+        pumpUpload(uploads);
 
         assertEquals(Integer.valueOf(PacketUploadReply.ACCEPT), lastCode());
         assertEquals(Integer.valueOf(7), lastToken());
@@ -197,34 +182,43 @@ public class UploadStoreG9Test {
         assertTrue("空库应建立可信基线", CatalogStore.isTrusted());
         byte[] page = vorbisPage5s();
         TrackId id = idOf(page);
-        ManualUploadQueue uploads = new ManualUploadQueue();
+        ManualTasks.ManualQueue uploads = new ManualTasks.ManualQueue();
         UploadStore.setTaskQueueForTest(uploads);
 
         query(id, "dup.ogg", page.length, 1);
+        pumpUpload(uploads);
         assertEquals(Integer.valueOf(PacketUploadReply.ACCEPT), lastCode());
+        assertEquals(Integer.valueOf(1), lastToken());
         File part1 = currentPart();
         UploadStore.onChunk(player, new PacketUploadChunk(id, 0, page));
-        UploadStore.onDone(player, new PacketUploadDone(id));
-        assertEquals("旧会话收尾任务应已入队", 1, uploads.size());
+        pumpUpload(uploads);
 
+        UploadStore.onDone(player, new PacketUploadDone(id));
+        assertEquals("旧会话 Done 探测任务应已入队", 1, uploads.size());
+
+        // 旧会话的 Done 还没在后台探测完，同一玩家同内容又开了一次
         query(id, "dup.ogg", page.length, 2);
-        assertEquals(Integer.valueOf(PacketUploadReply.ACCEPT), lastCode());
+        uploads.runAll();
+        UploadStore.tick();
         File part2 = currentPart();
         assertFalse("同玩家同内容重复 Query 必须换一份残片",
             part1.getAbsolutePath().equals(part2.getAbsolutePath()));
-        assertTrue(part1.isFile());
-        assertTrue(part2.isFile());
+        assertEquals("重复 Query 的 ACCEPT 由 tick 应用结果时发送",
+            Integer.valueOf(PacketUploadReply.ACCEPT), lastCode());
+        assertEquals(Integer.valueOf(2), lastToken());
+        assertTrue("旧收尾应用前两份残片都还在", part1.isFile() && part2.isFile());
+        assertEquals("旧会话收尾任务应已入队（新会话分片排在它后面）", 1, uploads.size());
 
         UploadStore.onChunk(player, new PacketUploadChunk(id, 0, page));
-        uploads.runNext();
-        assertFalse("旧收尾移动了自己的残片", part1.isFile());
+        pumpUpload(uploads);
+        assertFalse("旧收尾只移动自己的残片", part1.isFile());
         assertTrue("新会话的残片不能被旧收尾删/移走", part2.isFile());
         assertEquals(page.length, part2.length());
+        assertEquals(id, CatalogStore.idOf("dup.ogg"));
 
         UploadStore.onDone(player, new PacketUploadDone(id));
-        assertEquals("新会话收尾任务应已入队", 1, uploads.size());
-        uploads.runNext();
-        UploadStore.tick();
+        assertEquals("新会话 Done 探测任务应已入队", 1, uploads.size());
+        pumpUpload(uploads);
 
         assertEquals(id, CatalogStore.idOf("dup.ogg"));
         assertFalse("新会话收尾成功后残片应删掉", part2.exists());
@@ -278,6 +272,26 @@ public class UploadStoreG9Test {
         assertEquals(Integer.valueOf(PacketUploadReply.DONE), lastCode());
         assertEquals(Integer.valueOf(12), lastToken());
         assertEquals("两条都轮到 playerFinder", 2, finderCalls[0]);
+    }
+
+    private static void pumpUpload(ManualTasks.ManualQueue queue) {
+        for (int i = 0; i < 50; i++) {
+            queue.runAll();
+            UploadStore.tick();
+            if (queue.isEmpty()) {
+                return;
+            }
+        }
+        throw new AssertionError("上传后台任务未收敛");
+    }
+
+    private boolean hasCodeWithToken(int code, int token) {
+        for (int i = 0; i < codes.size(); i++) {
+            if (codes.get(i).intValue() == code && tokens.get(i).intValue() == token) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void query(TrackId id, String name, long bytes, int token) {
@@ -374,10 +388,8 @@ public class UploadStoreG9Test {
         return ((Map<?, ?>) field.get(null)).size();
     }
 
-    private static int uploadEpoch() throws Exception {
-        Field field = UploadStore.class.getDeclaredField("uploadEpoch");
-        field.setAccessible(true);
-        return field.getInt(null);
+    private static int uploadEpoch() {
+        return ServerSessionEpoch.current();
     }
 
     @SuppressWarnings("unchecked")

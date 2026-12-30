@@ -9,15 +9,18 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.Test;
 
 import com.ginka.explainstone.media.Codec;
+import com.ginka.explainstone.media.TrackId;
 
-/** 上传界面那六个状态的判定：纯逻辑，不碰渲染、也不碰磁盘（输入是扫描快照）。 */
+/** 上传界面那八个状态的判定：纯逻辑，不碰渲染、也不碰磁盘（输入是扫描快照）。 */
 public class LocalTrackStatusTest {
 
     /** 造一条扫描结果：不落盘，只带名字与体积。 */
@@ -192,5 +195,129 @@ public class LocalTrackStatusTest {
         List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
             Collections.singletonList(file("a.ogg", 1024L)), set(), null, null, null, 0L);
         assertEquals(LocalTrackStatus.State.READY, rows.get(0).state);
+    }
+
+    // ------------------------------------------------------------------ 需改名（U48）
+
+    @Test
+    public void needRenameWhenRelationSaysDuplicateOtherName() {
+        LocalAudioIndex index = new LocalAudioIndex();
+        index.observeFile("a.ogg", 10L, 0L);
+        LocalAudioIndex.Relation relation = relationOfNeedRename(index, "a.ogg",
+            LocalAudioIndex.REASON_DUPLICATE_OTHER_NAME, "server.ogg");
+        List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
+            Collections.singletonList(file("a.ogg", 10)), set(), null, null, null, 0L,
+            single("a.ogg", relation));
+        assertEquals(LocalTrackStatus.State.NEED_RENAME, rows.get(0).state);
+        assertEquals(LocalAudioIndex.REASON_DUPLICATE_OTHER_NAME, rows.get(0).reason);
+        assertEquals("server.ogg", rows.get(0).otherName);
+        assertFalse(rows.get(0).actionable());
+    }
+
+    @Test
+    public void needRenameWhenRelationSaysNameTaken() {
+        LocalAudioIndex index = new LocalAudioIndex();
+        index.observeFile("a.ogg", 10L, 0L);
+        LocalAudioIndex.Relation relation = relationOfNeedRename(index, "a.ogg",
+            LocalAudioIndex.REASON_NAME_TAKEN, "");
+        List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
+            Collections.singletonList(file("a.ogg", 10)), set(), null, null, null, 0L,
+            single("a.ogg", relation));
+        assertEquals(LocalTrackStatus.State.NEED_RENAME, rows.get(0).state);
+        assertEquals(LocalAudioIndex.REASON_NAME_TAKEN, rows.get(0).reason);
+        assertEquals("", rows.get(0).otherName);
+        assertFalse(rows.get(0).actionable());
+    }
+
+    @Test
+    public void needRenameWinsOverUploadedForSameNameDifferentContent() {
+        LocalAudioIndex index = new LocalAudioIndex();
+        index.observeFile("a.ogg", 10L, 0L);
+        LocalAudioIndex.Relation relation = relationOfNeedRename(index, "a.ogg",
+            LocalAudioIndex.REASON_NAME_TAKEN, "");
+        List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
+            Collections.singletonList(file("a.ogg", 10)), set("a.ogg"), null, null, null, 0L,
+            single("a.ogg", relation));
+        assertEquals(LocalTrackStatus.State.NEED_RENAME, rows.get(0).state);
+        assertEquals(LocalAudioIndex.REASON_NAME_TAKEN, rows.get(0).reason);
+        assertFalse(rows.get(0).actionable());
+    }
+
+    @Test
+    public void blockedValidationBeatsNeedRename() {
+        LocalAudioIndex index = new LocalAudioIndex();
+        index.observeFile("note.txt", 10L, 0L);
+        index.observeFile("empty.ogg", 0L, 0L);
+        index.observeFile("big.ogg", LocalTrackStatus.MAX_BYTES + 1L, 0L);
+        Map<String, LocalAudioIndex.Relation> relations =
+            new HashMap<String, LocalAudioIndex.Relation>();
+        relations.put("note.txt", relationOfNeedRename(index, "note.txt",
+            LocalAudioIndex.REASON_NAME_TAKEN, ""));
+        relations.put("empty.ogg", relationOfNeedRename(index, "empty.ogg",
+            LocalAudioIndex.REASON_NAME_TAKEN, ""));
+        relations.put("big.ogg", relationOfNeedRename(index, "big.ogg",
+            LocalAudioIndex.REASON_NAME_TAKEN, ""));
+        List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
+            Arrays.asList(file("note.txt", 10), file("empty.ogg", 0),
+                file("big.ogg", LocalTrackStatus.MAX_BYTES + 1L)),
+            set(), null, null, null, 0L, relations);
+        assertEquals(LocalTrackStatus.State.BLOCKED, rows.get(0).state);
+        assertEquals("not_ogg", rows.get(0).reason);
+        assertEquals(LocalTrackStatus.State.BLOCKED, rows.get(1).state);
+        assertEquals("empty", rows.get(1).reason);
+        assertEquals(LocalTrackStatus.State.BLOCKED, rows.get(2).state);
+        assertEquals("too_large", rows.get(2).reason);
+    }
+
+    @Test
+    public void onlyNeedRenameRelationChangesTheRow() {
+        LocalAudioIndex unsent = new LocalAudioIndex();
+        unsent.observeFile("a.ogg", 10L, 0L);
+        assertTrue(unsent.markUploadFailure(SERVER, "a.ogg", LocalAudioIndex.REASON_IO_ERROR));
+        LocalAudioIndex pending = new LocalAudioIndex();
+        pending.observeFile("b.ogg", 10L, 0L);
+        assertTrue(pending.applyHash("b.ogg", 10L, 0L, sha("pending")));
+        assertTrue(pending.markPending(SERVER, "b.ogg"));
+        LocalAudioIndex deleted = new LocalAudioIndex();
+        deleted.observeFile("c.ogg", 10L, 0L);
+        assertTrue(deleted.applyHash("c.ogg", 10L, 0L, sha("deleted")));
+        assertTrue(deleted.markDeleted(SERVER, "c.ogg"));
+
+        Map<String, LocalAudioIndex.Relation> relations =
+            new HashMap<String, LocalAudioIndex.Relation>();
+        relations.put("a.ogg", unsent.relation(SERVER, "a.ogg"));
+        relations.put("b.ogg", pending.relation(SERVER, "b.ogg"));
+        relations.put("c.ogg", deleted.relation(SERVER, "c.ogg"));
+        List<LocalTrackStatus.Row> rows = LocalTrackStatus.build(
+            Arrays.asList(file("a.ogg", 10), file("b.ogg", 10), file("c.ogg", 10)),
+            set(), null, null, null, 0L, relations);
+        assertEquals(LocalTrackStatus.State.READY, rows.get(0).state);
+        assertEquals(LocalTrackStatus.State.READY, rows.get(1).state);
+        assertEquals(LocalTrackStatus.State.READY, rows.get(2).state);
+    }
+
+    private static final String SERVER = "mp/a.example/25565";
+
+    private static LocalAudioIndex.Relation relationOfNeedRename(LocalAudioIndex index,
+            String name, String reason, String otherName) {
+        assertTrue(index.markNeedRename(SERVER, name, reason, otherName));
+        return index.relation(SERVER, name);
+    }
+
+    private static Map<String, LocalAudioIndex.Relation> single(String name,
+            LocalAudioIndex.Relation relation) {
+        Map<String, LocalAudioIndex.Relation> map = new HashMap<String, LocalAudioIndex.Relation>();
+        map.put(name, relation);
+        return map;
+    }
+
+    private static TrackId sha(String seed) {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-1");
+            return TrackId.fromDigest(digest.digest(seed.getBytes(
+                java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 }

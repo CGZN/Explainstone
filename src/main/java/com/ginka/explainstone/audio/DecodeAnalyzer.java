@@ -5,7 +5,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 
@@ -58,12 +57,23 @@ public final class DecodeAnalyzer implements TrackAnalyzer {
      */
     private final Map<String, Integer> keyGeneration = new ConcurrentHashMap<String, Integer>();
 
-    private final ExecutorService worker = Threads.single("explainstone-decode");
+    /** 解码后台执行器：默认单线程（见类注释）；单测可注入手动执行器逐步推进。 */
+    private final Executor worker;
 
     public DecodeAnalyzer(AudioBackend backend, Executor mainThread, FailureListener listener) {
+        this(backend, mainThread, listener, Threads.single("explainstone-decode"));
+    }
+
+    /**
+     * 单测注入后台执行器：{@link #request} 只把任务交给它，测试想什么时候跑就什么时候跑，
+     * 不必等真实线程；结果仍经 `mainThread` 回来、仍受代次检查。
+     */
+    public DecodeAnalyzer(AudioBackend backend, Executor mainThread, FailureListener listener,
+                          Executor worker) {
         this.backend = backend;
         this.mainThread = mainThread;
         this.listener = listener;
+        this.worker = worker;
     }
 
     @Override

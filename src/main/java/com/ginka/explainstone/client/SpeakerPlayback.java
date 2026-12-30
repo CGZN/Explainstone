@@ -18,11 +18,14 @@ import com.ginka.explainstone.block.SpeakerBlock;
 import com.ginka.explainstone.client.gui.GuiText;
 import com.ginka.explainstone.logic.GainBudget;
 import com.ginka.explainstone.logic.GainMixer;
+import com.ginka.explainstone.logic.InteractionRadius;
+import com.ginka.explainstone.logic.LocalPlayability;
 import com.ginka.explainstone.logic.OpenFailureNotice;
 import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketSpeakerAction;
 import com.ginka.explainstone.net.PacketSyncRequest;
 import com.ginka.explainstone.net.PacketSyncState;
+import com.ginka.explainstone.playback.PlaybackClock;
 import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.playback.SeekPlan;
 import com.ginka.explainstone.speaker.PlayMode;
@@ -69,8 +72,8 @@ import net.minecraft.util.math.BlockPos;
  * 若共享一路流，任一方的对账都会把另一方的位置一起拽走，表现是"进度反复跳变"。响度仍由
  * {@link GainBudget} 跨组归一（它把各组的功率加起来算总增益）。
  *
- * <p><b>晚到 / 走近 / 重连</b>：建源时直接 seek 到方块实体给出的已播毫秒
- * （{@code tile.elapsedTicks(now) × 50}），所以从正确的位置出声，而不是曲首。
+ * <p><b>晚到 / 走近 / 重连</b>：建源时直接 seek 到快照给出的已播毫秒
+ * （按单调时钟累加并扣掉起播准备期），所以从正确的位置出声，而不是曲首。
  *
  * <p>线程：全部在客户端主线程调用（{@link #tick()} 挂在客户端 tick 事件上）。
  */
@@ -79,49 +82,70 @@ public final class SpeakerPlayback {
     /** 扫描周期（tick）。操作后立即重扫（{@link #requestScan()}），最长等待 5 tick。 */
     private static final int SCAN_INTERVAL = 5;
     /** 扫描半径：不小于可听范围上限（48）。 */
-    private static final double SCAN_RADIUS = 48.0D;
+    private static final double SCAN_RADIUS = InteractionRadius.DATA_BLOCKS;
     /**
      * 预留余量。A1 时代是 0.6（引擎把增益钳在 1.0）；自建源的兜底上限是 8 倍，
      * 且 {@link GainBudget} 已按素材峰值归一，所以这里回到 1.0，不再白白压低 4dB。
      */
     private static final float HEADROOM = 1.0F;
-    /** 空组诊断的最小间隔（tick）。 */
-    private static final int DIAG_INTERVAL = 40;
+    /** 空组诊断的最小间隔（毫秒）。 */
+    private static final long DIAG_INTERVAL_MS = 2000L;
 
-    /** 音频后端。由 {@link #install} 注入，之后只读。 */
-    private static AudioBackend backend;
 
-    private static int scanCooldown;
-    private static final List<BlockPos> SPEAKERS = new ArrayList<BlockPos>();
-    /** 在播方块 → 它自己那一路流。**一块一个组**：进度、位置、对账都按方块各走各的。 */
-    private static final Map<BlockPos, SourceGroup> GROUPS = new LinkedHashMap<BlockPos, SourceGroup>();
-    private static boolean escSuspended;
     /**
-     * Esc 恢复后"等快照"的截止 tick：pos → 截止 tick（决策 AC）。
-     *
-     * <p>恢复时宁可先不出声（几十毫秒），也不从 0 起播——错位置出声比晚一点出声难查得多。
-     * 超过 {@link #RESUME_TIMEOUT_TICKS} 还没等到快照就退回旧行为（从 0 起播），
-     * 免得服务端不回包时永久静音。
+    /** 等快照的上限（毫秒）：3 秒，正常几十毫秒就回来。 */
+    private static final long RESUME_TIMEOUT_MS = 3000L;
+    /** 对账周期（毫秒）：5 秒（决策 W）。 */
+    private static final long SYNC_INTERVAL_MS = 5000L;
+    /** 包年龄补偿上限（毫秒），与状态快照同一口径（1 秒）。 */
+    private static final long SYNC_MAX_AGE_MS = 1000L;
+    /** 状态请求节流间隔（毫秒）。 */
+    private static final long STATE_REQUEST_INTERVAL_MS = 2000L;
+    /** 等快照到期后写回的哨兵：不再 arm，直接按超时处理。 */
+    private static final long WAIT_EXPIRED = Long.MIN_VALUE;
+
+    /**
+     * 播放引擎会话状态：音频后端、扫描节流、在播组与按坐标记的等待 / 对账 / 请求节流表；
+     * 断线 / 换服从 {@link #stopAll()} 清理，换世界 / 换维度由
+     * {@link #resetSyncStateIfWorldChanged(WorldClient)} 清按坐标表。
      */
-    private static final Map<BlockPos, Long> RESUME_PENDING = new HashMap<BlockPos, Long>();
-    /** 等快照的上限（tick）：60 tick ≈ 3 秒，正常几十毫秒就回来。 */
-    private static final int RESUME_TIMEOUT_TICKS = 60;
-    /** 对账周期：5 秒（决策 W）。 */
-    private static final int SYNC_INTERVAL_TICKS = 100;
-    /** 包年龄补偿上限（tick），与状态快照同一口径。 */
-    private static final long SYNC_MAX_AGE_TICKS = 20L;
-    /** 每个方块最后一次对账请求的序号：只认自己最后发出的那个。 */
-    private static final Map<BlockPos, Integer> SYNC_SEQ = new HashMap<BlockPos, Integer>();
-    /** 每个方块下一次该发对账的 tick。
-     *
-     * <p>存的是**世界 tick**，所以它的寿命只能是一个世界实例——换存档 / 换维度必须整体作废，
-     * 见 {@link #resetSyncStateIfWorldChanged(WorldClient)}。 */
-    private static final Map<BlockPos, Long> SYNC_NEXT_AT = new HashMap<BlockPos, Long>();
-    /** 最近一次对账请求发出时的本设备世界 tick：回包年龄只用本设备往返估，不再拿两端时钟相减。 */
-    private static final Map<BlockPos, Long> SYNC_SENT_AT = new HashMap<BlockPos, Long>();
-    /** 上一 tick 见到的客户端世界。用弱引用：维度切换会换实例，又不会把旧世界拖住不放。 */
-    private static WeakReference<WorldClient> lastSyncWorld = new WeakReference<WorldClient>(null);
-    private static long lastEmptyDiagTick = Long.MIN_VALUE / 2L;
+    private static final class State {
+        /** 音频后端。由 {@link #install} 注入，之后只读。 */
+        AudioBackend backend;
+
+        int scanCooldown;
+        final List<BlockPos> SPEAKERS = new ArrayList<BlockPos>();
+        /** 在播方块 → 它自己那一路流。**一块一个组**：进度、位置、对账都按方块各走各的。 */
+        final Map<BlockPos, SourceGroup> GROUPS = new LinkedHashMap<BlockPos, SourceGroup>();
+        boolean escSuspended;
+        /** 进入暂停菜单那一刻的单调毫秒；多人恢复时用来补上服务端在菜单期间继续走过的时长。 */
+        long escSuspendedAtMs;
+        /**
+         * 没有快照时"等快照"的截止时刻（单调毫秒）：pos → 截止时刻。
+         *
+         * <p>刚进服 / 刚走进可听范围还没有快照：先不出声等快照，宁可晚一点出声也不从 0 错位起播；
+         * 超过 {@link #RESUME_TIMEOUT_MS} 还没等到才退回旧行为（从 0 起播），免得服务端不回包时永久静音。
+         */
+        final Map<BlockPos, Long> RESUME_PENDING = new HashMap<BlockPos, Long>();
+        /** 每个方块最后一次对账请求的序号：只认自己最后发出的那个。 */
+        final Map<BlockPos, Integer> SYNC_SEQ = new HashMap<BlockPos, Integer>();
+        /**
+         * 每个方块下一次该发对账的单调毫秒时刻（{@link Long#MIN_VALUE} = 下一 tick 立刻发）。
+         *
+         * <p>换存档 / 换维度时与其它按坐标记的状态一起作废，见 {@link #resetSyncStateIfWorldChanged(WorldClient)}。
+         */
+        final Map<BlockPos, Long> SYNC_NEXT_AT = new HashMap<BlockPos, Long>();
+        /** 最近一次对账请求发出时的本设备单调毫秒：回包年龄只用本设备往返估，不再拿两端时钟相减。 */
+        final Map<BlockPos, Long> SYNC_SENT_AT = new HashMap<BlockPos, Long>();
+        /** 上一 tick 见到的客户端世界。用弱引用：维度切换会换实例，又不会把旧世界拖住不放。 */
+        WeakReference<WorldClient> lastSyncWorld = new WeakReference<WorldClient>(null);
+        long lastEmptyDiagMs = Long.MIN_VALUE;
+        /** 每块方块的"上次请求快照"的单调毫秒时刻，避免每 tick 都发。 */
+        final Map<BlockPos, Long> STATE_REQUESTED_AT =
+            new ConcurrentHashMap<BlockPos, Long>();
+    }
+
+    private static final State STATE = new State();
 
     private SpeakerPlayback() {
     }
@@ -135,7 +159,7 @@ public final class SpeakerPlayback {
         if (audioBackend == null) {
             throw new IllegalArgumentException("音频后端不能为空");
         }
-        backend = audioBackend;
+        STATE.backend = audioBackend;
     }
 
     /**
@@ -151,7 +175,7 @@ public final class SpeakerPlayback {
 
     /** 玩家在界面上点了按钮之后调一次：立刻重扫，不等 5 tick。 */
     public static void requestScan() {
-        scanCooldown = 0;
+        STATE.scanCooldown = 0;
         // 新文件可能刚落进缓存或目录：那份"名字 → 文件"的记忆必须重算，
         // 否则刚下完的歌要等到下一次目录重扫才被看见（最多 2 秒的空档）
         clearFileMemo();
@@ -160,52 +184,19 @@ public final class SpeakerPlayback {
     /**
      * 立刻对账：把每个在播方块的"下一次对账"清零，下一 tick 就发 {@code PacketSyncRequest}。
      *
-     * <p>平时靠 {@link #SYNC_INTERVAL_TICKS} 那个 5 秒周期（决策 W）；这里给「全局同步」一个
+     * <p>平时靠 {@link #SYNC_INTERVAL_MS} 那个 5 秒周期（决策 W）；这里给「全局同步」一个
      * 不用等的入口。只清排期——**不动流、不动进度**，要不要纠偏仍由 {@link #acceptSync} 按
      * {@code SeekPlan} 判。没有在播的方块时什么也不会发。
      */
     public static void requestSyncNow() {
-        // 用哨兵 tick 表示"下一次 tick 立刻发"：直接清空会让新逻辑把首次对账再排到 5 秒后
-        SYNC_NEXT_AT.clear();
-        for (BlockPos pos : GROUPS.keySet()) {
-            SYNC_NEXT_AT.put(pos, Long.MIN_VALUE);
+        // 用哨兵时刻表示"下一次 tick 立刻发"：直接清空会让新逻辑把首次对账再排到 5 秒后
+        STATE.SYNC_NEXT_AT.clear();
+        for (BlockPos pos : STATE.GROUPS.keySet()) {
+            STATE.SYNC_NEXT_AT.put(pos, Long.MIN_VALUE);
         }
     }
 
     // ------------------------------------------------------------------ 对外查询
-
-    /**
-     * 方块在本设备不出声的**具体**原因。
-     *
-     * <p>只回一句"本设备未加入本文件"的话，"站太远""音量为 0""文件不存在""刚起播"会混成一个
-     * 无法自查的提示。这里每种给一个值，界面翻译成人话（E.7 的 G14 就是这条）。
-     */
-    public enum Audible {
-        /** 正在出声。 */
-        AUDIBLE,
-        /** 方块实体不在（区块没加载 / 已被移除）。 */
-        NOT_FOUND,
-        /** 音频文件不在本设备。 */
-        FILE_MISSING,
-        /**
-         * 音频文件在，但**打不开**（内容不成立 / 这一版解不了 / 读不到）。
-         *
-         * <p>这一条是"界面显示正在播放、实际不出声"的实话：服务端确实在播，
-         * 而本设备连声源都建不起来。不把它单列出来，就会被后面的"刚起播"盖住，
-         * 玩家永远不知道自己这份文件根本放不出来。
-         */
-        CANNOT_OPEN,
-        /** 这一块的音量为 0。 */
-        VOLUME_ZERO,
-        /** 玩家不在这一块的可听范围内。 */
-        OUT_OF_RANGE,
-        /** 刚起播，本设备还没来得及建源（扫描周期内），不是故障。 */
-        STARTING,
-        /** 本文件已放完，等服务端换歌。 */
-        FINISHED,
-        /** 玩家开着暂停菜单（Esc），本设备挂起；服务端照播、别人照听。 */
-        SUSPENDED_ESC
-    }
 
     /**
      * 这一块"现在该播哪一首"：**优先服务端快照**（D.28）；没有快照，或快照已到但名单还没拼出当前曲目时，退回方块实体。
@@ -230,51 +221,56 @@ public final class SpeakerPlayback {
         return tileTrack;
     }
 
-    public static Audible audibleReason(BlockPos pos, SpeakerTileEntity tile) {
-        if (tile == null) {
-            return Audible.NOT_FOUND;
+    /** 按坐标取本机轴结论（界面用：自己从客户端世界拿方块实体）。 */
+    public static LocalPlayability.State localState(BlockPos pos) {
+        Minecraft minecraft = Minecraft.getMinecraft();
+        if (minecraft == null || minecraft.world == null || pos == null) {
+            return LocalPlayability.resolve(new LocalPlayability.Facts());
         }
-        if (ClientSuspension.isSuspended(pos)) {
-            return Audible.SUSPENDED_ESC;
-        }
-        ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
-        int volume = snapshot != null ? snapshot.volume : tile.getVolume();
-        double range = snapshot != null ? snapshot.audibleRange : tile.getAudibleRange();
-        String track = currentTrackOf(pos, tile);
-        SourceGroup group = GROUPS.get(pos);
-        if (group != null && track != null && group.track.equals(track) && group.audio != null) {
-            return group.awaitingStart ? Audible.STARTING : Audible.AUDIBLE;
-        }
-        if (group != null && group.isFinished()) {
-            return Audible.FINISHED;
-        }
-        // 打不开：文件在，但这份内容建不出声源。别把它说成"刚起播"——那会把问题藏起来。
-        // 只认"这一组正在放的就是当前这首"的失败：换了歌以后，上一首的失败不该算到新歌头上。
-        if (group != null && group.openFailureReason != null
-                && (track == null || group.track.equals(track))) {
-            return Audible.CANNOT_OPEN;
-        }
-        if (volume <= 0) {
-            return Audible.VOLUME_ZERO;
-        }
-        EntityPlayer player = Minecraft.getMinecraft().player;
-        if (player != null && player.getDistanceSq(pos) > range * range) {
-            return Audible.OUT_OF_RANGE;
-        }
-        if (track != null && trackFile(track) == null) {
-            return Audible.FILE_MISSING;
-        }
-        return Audible.STARTING;
+        TileEntity raw = minecraft.world.getTileEntity(pos);
+        SpeakerTileEntity tile = raw instanceof SpeakerTileEntity ? (SpeakerTileEntity) raw : null;
+        return localState(pos, tile);
     }
 
     /**
-     * 这块在本设备"打不开音频文件"的原因（人类可读）；没有打不开过返回 null。
+     * 本机轴结论：可播性（文件在不在 / 打开中 / 失败枚举）+ 静音原因 + 归属 {@code (track, generation)}。
      *
-     * <p>给 {@code /es status} 用：它要报的是**本设备为什么不出声**，而不是服务端在不在播。
+     * <p>服务端在播状态由 {@link ClientSpeakerCache.Snapshot} 单独提供，两条轴不再混在一个枚举里；
+     * 判定规则与优先级全在纯逻辑 {@link LocalPlayability#resolve}，这里只负责采集事实。
      */
-    public static String openFailureReasonOf(BlockPos pos) {
-        SourceGroup group = GROUPS.get(pos);
-        return group == null ? null : group.openFailureReason;
+    public static LocalPlayability.State localState(BlockPos pos, SpeakerTileEntity tile) {
+        LocalPlayability.Facts facts = new LocalPlayability.Facts();
+        if (pos == null || tile == null) {
+            return LocalPlayability.resolve(facts);
+        }
+        ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
+        facts.volume = snapshot != null ? snapshot.volume : tile.getVolume();
+        double range = snapshot != null ? snapshot.audibleRange : tile.getAudibleRange();
+        facts.suspendedEsc = ClientSuspension.isSuspended(pos);
+        EntityPlayer player = Minecraft.getMinecraft().player;
+        facts.outOfRange = player != null && player.getDistanceSq(pos) > range * range;
+        String track = currentTrackOf(pos, tile);
+        facts.track = track;
+        boolean hasTrack = track != null && !track.isEmpty();
+        facts.filePresent = hasTrack && trackFile(track) != null;
+        if (hasTrack && !facts.filePresent) {
+            facts.absentOnServer = FileFetcher.isAbsent(track);
+            // 缺席优先于下载中：服务端说没有这首时，进度没有意义
+            facts.downloadPercent = facts.absentOnServer ? -1 : FileFetcher.progressPercent(track);
+        }
+        SourceGroup group = STATE.GROUPS.get(pos);
+        boolean matches = group != null && hasTrack && group.track.equals(track);
+        facts.groupMatches = matches;
+        if (matches) {
+            // 归属只认当前曲目这一组：旧曲目的失败记录 / 代次不能算到新歌头上
+            facts.generation = group.generation;
+            facts.failure = group.openFailure();
+            facts.opening = group.pendingOpen != null;
+            facts.hasAudio = group.audio != null;
+            facts.awaitingStart = group.awaitingStart;
+            facts.finished = group.isFinished();
+        }
+        return LocalPlayability.resolve(facts);
     }
 
     /** 某个方块正在播的曲目在本设备播到第几毫秒；没有在播返回 -1。界面进度条读它。 */
@@ -288,7 +284,7 @@ public final class SpeakerPlayback {
             return -1L;
         }
         // 曲目同样以快照为准：用 TE 的副本会在换歌瞬间查不到组，进度条就"消失"一次
-        SourceGroup group = GROUPS.get(pos);
+        SourceGroup group = STATE.GROUPS.get(pos);
         if (group == null || group.audio == null) {
             return -1L;
         }
@@ -298,7 +294,7 @@ public final class SpeakerPlayback {
 
     public static int activeCount() {
         int count = 0;
-        for (SourceGroup group : GROUPS.values()) {
+        for (SourceGroup group : STATE.GROUPS.values()) {
             if (group.audio != null && !group.awaitingStart) {
                 count++;
             }
@@ -307,110 +303,108 @@ public final class SpeakerPlayback {
     }
 
     public static void stopAll() {
-        for (SourceGroup group : GROUPS.values()) {
+        for (SourceGroup group : STATE.GROUPS.values()) {
             group.dispose();
         }
-        GROUPS.clear();
-        SPEAKERS.clear();
+        STATE.GROUPS.clear();
+        STATE.SPEAKERS.clear();
         ClientSpeakerCache.clear();
         ClientSuspension.clear();
-        STATE_REQUESTED_AT.clear();
-        RESUME_PENDING.clear();
-        SYNC_SEQ.clear();
-        SYNC_NEXT_AT.clear();
-        SYNC_SENT_AT.clear();
-        // 断开/换服：在途的取回任务也要收掉（句柄与 .part 只在断线时没人管）
-        FileFetcher.reset();
+        STATE.STATE_REQUESTED_AT.clear();
+        STATE.RESUME_PENDING.clear();
+        STATE.SYNC_SEQ.clear();
+        STATE.SYNC_NEXT_AT.clear();
+        STATE.SYNC_SENT_AT.clear();
+        STATE.escSuspendedAtMs = 0L;
         // 断开/换服：曲目列表与缓存目录都可能换一套，"名字 → 文件"的记忆没有跨会话的意义
         clearFileMemo();
         // 换服后同名曲目未必是同一份内容：摘要缓存也跟着会话清掉（G9-C4）
         TrackAnalysisCache.clear();
         // 断线 / 换服：上一段会话报过的"打不开"重新算一次（否则新会话里不再提示）
         OpenFailureNotice.reset();
-        lastSyncWorld = new WeakReference<WorldClient>(null);
+        STATE.lastSyncWorld = new WeakReference<WorldClient>(null);
     }
 
     /**
-     * 换世界 / 换维度 / 重进存档时，把"以世界 tick 记截止时刻"的状态整体作废。
+     * 换世界 / 换维度 / 重进存档时，把按坐标记的等待 / 节流 / 对账排期整体作废。
      *
-     * <p><b>为什么必须做</b>：{@code SYNC_NEXT_AT}、{@code RESUME_PENDING}、{@code STATE_REQUESTED_AT}
-     * 存的都是**世界 tick**，而两个存档（以及同一存档的两个维度）的 `totalTime` 毫不相干
-     * （新维度从 0 起）。不清的话：
+     * <p><b>为什么必须做</b>：{@code SYNC_NEXT_AT}、{@code RESUME_PENDING}、{@code STATE_REQUESTED_AT}、
+     * {@code SYNC_SENT_AT} 都是按坐标记的状态。新世界（或新维度）里同一坐标可能已经是一块不同的方块，
+     * 旧世界的等待 / 排期 / 节流不得带过去：
      * <ul>
-     *   <li>同一坐标上的方块要等新世界的 tick 追上旧值才会重新对账——玩到 5 万 tick 再换新存档，
-     *       就是四十多分钟一条 {@code 对账} 日志都没有，看起来像"一直在播却从不纠偏"（附录 C 踩坑 38）；</li>
-     *   <li>等快照的截止时刻留在未来，{@link #waitingForSnapshot} 会一直判"还在等"，
-     *       那块方块在新世界里长时间不出声（只有坐标恰好相同才会撞上，但撞上就查不出原因）；</li>
-     *   <li>{@code now - last} 在时钟后退后是负数，{@link #requestStateThrottled} 的节流会一直拦着，
-     *       新快照永远要不回来——正好和上一条叠加成"永久静音"。</li>
+     *   <li>旧世界留下的对账排期若落在未来，新世界的同一坐标会迟迟不重新对账，看起来像"一直在播却从不纠偏"；</li>
+     *   <li>等快照的截止时刻若留在未来，{@link #waitingForSnapshot} 会一直判"还在等"，那块方块长时间不出声；</li>
+     *   <li>节流记住的旧时刻会拦住新世界第一次状态请求，新快照要不回来，叠加成"永久静音"。</li>
      * </ul>
      *
-     * <p>用世界实例比较而不是"时间倒退就清"：{@code /time set} 不动 `totalTime`，
-     * 而客户端时钟会因为晚到的时间同步包往回跳最多 20 tick——拿时间当判据会误清。
+     * <p>单调时钟本身跨世界连续，不以此清表；判据仍用世界实例比较：{@code /time set} 与世界 tick 漂移
+     * 都不影响单调时钟，也不该导致误清。
      */
     private static void resetSyncStateIfWorldChanged(WorldClient world) {
-        if (lastSyncWorld.get() == world) {
+        if (STATE.lastSyncWorld.get() == world) {
             return;
         }
-        lastSyncWorld = new WeakReference<WorldClient>(world);
-        SYNC_SEQ.clear();
-        SYNC_NEXT_AT.clear();
-        SYNC_SENT_AT.clear();
-        RESUME_PENDING.clear();
-        STATE_REQUESTED_AT.clear();
+        STATE.lastSyncWorld = new WeakReference<WorldClient>(world);
+        STATE.SYNC_SEQ.clear();
+        STATE.SYNC_NEXT_AT.clear();
+        STATE.SYNC_SENT_AT.clear();
+        STATE.RESUME_PENDING.clear();
+        STATE.STATE_REQUESTED_AT.clear();
     }
 
     // ------------------------------------------------------------------ tick
 
     public static void tick() {
-        if (backend == null) {
+        if (STATE.backend == null) {
             return; // 初始化还没走到（理论上不会发生）
         }
         Minecraft minecraft = Minecraft.getMinecraft();
         if (minecraft.world == null || minecraft.player == null) {
             stopAll();
-            escSuspended = false;
+            STATE.escSuspended = false;
             return;
         }
         resetSyncStateIfWorldChanged(minecraft.world);
+        long nowMs = PlaybackClock.nowMs();
 
         // 挂起只从"暂停菜单"开始；**恢复必须等真的回到游戏（没有界面）**。
         // 否则在暂停菜单里点"选项/统计信息"，currentScreen 从 GuiIngameMenu 换成别的界面，
         // 会被误判成"回来了"，声音就在菜单里自己响起来。
-        if (!escSuspended) {
+        if (!STATE.escSuspended) {
             if (minecraft.currentScreen instanceof GuiIngameMenu) {
-                escSuspended = true;
+                STATE.escSuspended = true;
+                STATE.escSuspendedAtMs = nowMs;
                 suspendSources();
             }
         } else if (minecraft.currentScreen == null) {
-            escSuspended = false;
-            beginResume(minecraft);
+            STATE.escSuspended = false;
+            resumeSources(nowMs, !minecraft.isSingleplayer());
         }
         // 挂起期间**整段跳过**：多人下世界不暂停，不在这里挡住的话，
         // 扫描会把刚挂起的源重新建出来，Esc 就等于没按（决策 AC）
-        if (escSuspended) {
+        if (STATE.escSuspended) {
             return;
         }
 
         FileFetcher.tick();
 
-        if (--scanCooldown <= 0) {
-            scanCooldown = SCAN_INTERVAL;
+        if (--STATE.scanCooldown <= 0) {
+            STATE.scanCooldown = SCAN_INTERVAL;
             scan(minecraft);
         }
 
         float category = minecraft.gameSettings.getSoundLevel(SoundCategory.RECORDS);
-        tickGroups(minecraft, category);
+        tickGroups(minecraft, category, nowMs);
     }
 
     /** Esc：所有自建源一起暂停（保留位置），并把"本来要在响"的方块记进挂起集合。 */
     private static void suspendSources() {
-        suspendGroups(GROUPS);
+        suspendGroups(STATE.GROUPS);
     }
 
     /**
      * 挂起这些组（Esc 用）：已建声源的暂停并记进挂起集合；还在后台打开中的组没有声源可停，
-     * 但同样要记——否则恢复时不会为这个位置重取快照，它会带着挂起前的旧快照从旧进度建源。
+     * 但同样要记——恢复时要为这些位置补发 REQUEST_STATE（没有声源的组还要取消过期的后台打开）。
      */
     static void suspendGroups(Map<BlockPos, SourceGroup> groups) {
         for (SourceGroup group : groups.values()) {
@@ -421,36 +415,62 @@ public final class SpeakerPlayback {
                 group.audio.pause();
             }
             ClientSuspension.suspend(group.pos);
+            // 挂起期间不做对账：清掉排期，也挡住上一条在途对账的迟到回包
+            forgetSyncState(group.pos);
         }
     }
 
     /**
-     * 关掉菜单回到游戏（决策 AC）：不直接继续播，而是**先要快照**。
+     * 关掉暂停菜单回到游戏：保留原声源立即续播，不再丢源重开、也不等新快照。
      *
-     * <p>Esc 期间服务端照播，别人还可能换歌、暂停——本设备那份旧快照（和旧位置）已经不可信。
-     * 这里把涉及方块的快照作废、逐个请求一份新的，并记下截止 tick；快照到达后
-     * {@link #tickGroups} 才会按它建源。调试源不依赖服务端，直接继续。
+     * <p>多人下服务端在 Esc 期间照播：把菜单停留的毫秒数补进各组的解码丢弃量
+     * （{@link SourceGroup#pendingSkipMs}），下一 tick 的 {@link PlaybackDriver#drive} 先把位置
+     * 追到服务端当前进度再出声；单人的服务端时间轴随游戏暂停，不补。同时仍逐个发一次
+     * REQUEST_STATE：Esc 期间别人可能换歌 / 暂停，新快照到达后由 {@link #tickGroups} /
+     * {@link #acceptSync} 按正常规则切换或停声。
      */
-    private static void beginResume(Minecraft minecraft) {
-        long now = minecraft.world.getTotalWorldTime();
-        // 已建好的源都停在 Esc 那一刻的位置上，继续 play 就会与服务端差出整段 Esc 时间。
-        // 一律丢掉、下一 tick 按快照的 elapsed 重建（open() 会 seek），这也是"按服务端进度起播"的落点。
-        for (SourceGroup group : GROUPS.values()) {
-            group.dispose();
-            forgetSyncState(group.pos);
-        }
-        GROUPS.clear();
-        for (BlockPos pos : ClientSuspension.drain()) {
-            ClientSpeakerCache.invalidate(pos);
-            RESUME_PENDING.put(pos, now + RESUME_TIMEOUT_TICKS);
-            STATE_REQUESTED_AT.put(pos, now);
+    private static void resumeSources(long nowMs, boolean serverKeptPlaying) {
+        long missedMs = serverKeptPlaying ? sinceMs(STATE.escSuspendedAtMs, nowMs) : 0L;
+        List<BlockPos> suspended = ClientSuspension.drain();
+        resumeGroups(STATE.GROUPS, suspended, missedMs);
+        for (BlockPos pos : suspended) {
+            STATE.STATE_REQUESTED_AT.put(pos, nowMs);
             ModNetwork.sendToServer(PacketSpeakerAction.requestState(pos));
+        }
+        STATE.escSuspendedAtMs = 0L;
+    }
+
+    /**
+     * 恢复被 Esc 挂起的组：保留声源；多人把菜单停留时长记进 {@code pendingSkipMs} 让下一 tick
+     * 的驱动先解码丢弃再出声（单人不补）；还没打开完的组取消过期起播点，下一 tick 按当前进度重开。
+     */
+    static void resumeGroups(Map<BlockPos, SourceGroup> groups, List<BlockPos> suspended,
+                             long missedMs) {
+        if (groups == null || suspended == null) {
+            return;
+        }
+        for (BlockPos pos : suspended) {
+            forgetSyncState(pos);
+            SourceGroup group = groups.get(pos);
+            if (group == null) {
+                continue;
+            }
+            if (group.audio != null) {
+                if (missedMs > 0L) {
+                    long base = Math.max(0L, group.pendingSkipMs);
+                    group.pendingSkipMs = missedMs > Long.MAX_VALUE - base
+                        ? Long.MAX_VALUE : base + missedMs;
+                }
+            } else if (group.pendingOpen != null) {
+                // 还没出声就按 Esc 的组：旧起播点已过期，取消后在下一 tick 按当前进度重开
+                PlaybackDriver.cancelPendingOpen(group);
+            }
         }
     }
 
     private static void scan(Minecraft minecraft) {
         ClientSpeakerCache.forgetMissing(minecraft.world);
-        SPEAKERS.clear();
+        STATE.SPEAKERS.clear();
         BlockPos center = minecraft.player.getPosition();
         double radiusSq = SCAN_RADIUS * SCAN_RADIUS;
         // 只遍历已加载的方块实体，不做三维坐标遍历——48 格半径下那是几十万次查询
@@ -464,24 +484,38 @@ public final class SpeakerPlayback {
             if (center.distanceSq(pos) > radiusSq) {
                 continue;
             }
-            SPEAKERS.add(pos);
+            STATE.SPEAKERS.add(pos);
         }
     }
 
-    private static void tickGroups(Minecraft minecraft, float category) {
-        // 先收集、再统一决定"哪些组该在"（规则在 SourceRegistry，可单测），最后回填字段。
-        // 这一段原来是一边遍历一边建组、换歌、丢弃，规则混在副作用里，拆不开也测不了。
-        List<SourceRegistry.Live> live = new ArrayList<SourceRegistry.Live>();
-        Map<BlockPos, Pending> pending = new LinkedHashMap<BlockPos, Pending>();
-        EntityPlayer player = minecraft.player;
-        long now = minecraft.world.getTotalWorldTime();
-        int playingSeen = 0;
-        int skippedNoTrack = 0;
-        int skippedSilent = 0;
-        int skippedSuspended = 0;
-        int skippedStarting = 0;
+    /**
+     * 每 tick 的播放调度：按阶段串起四个私有步骤，顺序、短路与副作用与拆分前一致。
+     *
+     * <ol>
+     *   <li>{@link #resolveTargets}：目标与状态解析（逐块过滤、等快照、曲目、振幅、起播点）；</li>
+     *   <li>{@link #startGroups}：打开 / 起播 / 暂停的组计划（建 / 换 / 丢、回填组字段、对账排期与粒子）；</li>
+     *   <li>{@link #applyGainsAndDrive}：增益与漂移补偿（峰值摘要、跨组增益预算、逐路驱动）；</li>
+     *   <li>{@link #finishTickGroups}：失效清理与失败通知（打开失败提示、空组诊断）。</li>
+     * </ol>
+     */
+    private static void tickGroups(Minecraft minecraft, float category, long nowMs) {
+        TickResolution resolved = resolveTargets(minecraft, nowMs);
+        List<SourceGroup> running = startGroups(minecraft, resolved, nowMs);
+        applyGainsAndDrive(running, category);
+        finishTickGroups(resolved, nowMs);
+    }
 
-        for (BlockPos pos : SPEAKERS) {
+    /**
+     * 阶段一（目标与状态解析）：遍历本 tick 扫描到的方块，过滤掉不该出声的，
+     * 为每个该在的方块算出目标曲目、已播位置、时长、播放模式、振幅与起播等待状态。
+     */
+    private static TickResolution resolveTargets(Minecraft minecraft, long nowMs) {
+        // 先收集、再统一决定"哪些组该在"（规则在 SourceRegistry，可单测），最后回填字段。
+        // 这一段是一边遍历一边建组、换歌、丢弃，规则混在副作用里，拆不开也测不了。
+        TickResolution resolved = new TickResolution();
+        EntityPlayer player = minecraft.player;
+
+        for (BlockPos pos : STATE.SPEAKERS) {
             if (!minecraft.world.isBlockLoaded(pos)) {
                 continue;
             }
@@ -499,28 +533,28 @@ public final class SpeakerPlayback {
             }
             // Esc 挂起：本设备不出声，但服务端照播、别人照听（决策 AC）
             if (ClientSuspension.isSuspended(pos)) {
-                skippedSuspended++;
+                resolved.skippedSuspended++;
                 continue;
             }
             // 曲目**优先取服务端快照**（PacketSpeakerState）：方块实体的 NBT 同步出现过
             // "整份状态被重置"，不能拿它当播放依据。TE 只作为快照还没到时的兜底。
             ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
             if (snapshot != null) {
-                RESUME_PENDING.remove(pos);
-            } else if (waitingForSnapshot(pos, now)) {
-                // Esc 刚恢复：还没拿到新快照。这一段宁可不出声，也不从 0 起播（决策 AC）
-                skippedSuspended++;
+                STATE.RESUME_PENDING.remove(pos);
+            } else if (waitingForSnapshot(pos, nowMs)) {
+                // 还没有快照（刚进服 / 走进范围）：先不出声等快照，也不从 0 错位起播
+                resolved.skippedSuspended++;
                 continue;
             } else {
-                // 刚进服 / 中途走进来 / 从存档重进：手上没有快照，**先不出声**，等它（最多 60 tick）。
+                // 刚进服 / 中途走进来 / 从存档重进：手上没有快照，**先不出声**，等它（最多 3 秒）。
                 //
                 // 若先按方块实体的列表从 0 起播、指望快照晚到再纠正，结果没人纠正：建源之后只按
                 // 本地时钟往前跑，快照晚到也不会 seek，于是有几率从 0 一直放到曲末，暂停再播才对齐。
                 // 宁可晚 1 秒出声，也不要错位一整首。
-                armSnapshotWait(pos, now);
-                requestStateThrottled(pos, now);
-                if (waitingForSnapshot(pos, now)) {
-                    skippedSuspended++;
+                armSnapshotWait(pos, nowMs);
+                requestStateThrottled(pos, nowMs);
+                if (waitingForSnapshot(pos, nowMs)) {
+                    resolved.skippedSuspended++;
                     continue;
                 }
             }
@@ -529,63 +563,77 @@ public final class SpeakerPlayback {
                 // 名字一时查不到（名单正在重拉、方块实体那份被重置）**不等于歌没了**：
                 // 这一块还在播，就把手上这一路留着。拆掉的话要等下一份名单回来才能重建，
                 // 中间那一段就是可听的空档。
-                SourceGroup playing = GROUPS.get(pos);
+                SourceGroup playing = STATE.GROUPS.get(pos);
                 if (playing == null) {
                     // 本来就没有声源，也确实没有可播的东西：明确计数后跳过
-                    skippedNoTrack++;
+                    resolved.skippedNoTrack++;
                     continue;
                 }
                 track = playing.track;
             }
             if (trackFile(track) == null) {
-                // 本设备没有这首：向服务端要一份（多人下这首可能是别人放的）
-                FileFetcher.request(track);
+                // 本设备没有这首：只上报当前曲目缺失，由 FileFetcher 统一决定要不要取回
+                FileFetcher.reportCurrent(track);
             }
             float amplitude = amplitude(player, pos, speaker, snapshot);
             if (!GainMixer.audible(amplitude)) {
-                skippedSilent++;
+                resolved.skippedSilent++;
                 continue;
             }
-            playingSeen++;
+            resolved.playingSeen++;
             // 起播/换歌有 1.7 秒准备时间（决策 BI ②）：锚点还没到时**照样建组并提前准备声源**，
             // 但锚点前不出声（drive 收到 suspended=true）。准备期用来读盘 / 建源，锚点一到就 play；
             // 若等到锚点才建源，准备耗时会让本机比服务端晚出声，起播后第一次对账看到落后
             // 超过 750ms 就会 SKIP_FORWARD 直接跳掉一段。
-            boolean awaitingStart = snapshot != null && snapshot.msUntilStart(now) > 0L;
+            boolean awaitingStart = snapshot != null && snapshot.msUntilStart(nowMs) > 0L;
             if (awaitingStart) {
-                skippedStarting++;
+                resolved.skippedStarting++;
             }
             // 已播位置：**只认快照**（快照 + 本设备时钟累加）。等不到快照（等待超时兜底）才从 0 起；
             // 快照晚到不会主动改现有声源，偏差由后续 5 秒对账纠正。
-            long elapsedMs = snapshot != null ? snapshot.elapsedMs(now) : 0L;
+            long elapsedMs = snapshot != null ? snapshot.elapsedMs(nowMs) : 0L;
             long serverDurationMs = snapshot != null ? snapshot.durationMs : 0L;
             PlayMode mode = snapshot != null ? snapshot.mode : speaker.getMode();
-            live.add(new SourceRegistry.Live(pos, track));
-            pending.put(pos, new Pending(elapsedMs, serverDurationMs,
+            resolved.live.add(new SourceRegistry.Live(pos, track));
+            resolved.pending.put(pos, new Pending(elapsedMs, serverDurationMs,
                 mode == PlayMode.REPEAT_ONE, amplitude, awaitingStart));
         }
+        return resolved;
+    }
 
+    /**
+     * 阶段二（打开 / 起播 / 暂停）：按 {@link SourceRegistry#reconcile} 的结论建 / 换 / 丢组，
+     * 把阶段一算好的数字回填到组上，排下一次对账并按需生成粒子；返回本 tick 要驱动的组。
+     */
+    private static List<SourceGroup> startGroups(Minecraft minecraft, TickResolution resolved,
+                                                 long nowMs) {
         // 一块一个组、曲目没变不重建、这一 tick 不播了就丢——三条规则都在 SourceRegistry 里
-        applyPlan(SourceRegistry.reconcile(live, tracksOf(GROUPS)));
+        applyPlan(SourceRegistry.reconcile(resolved.live, tracksOf(STATE.GROUPS)));
 
-        List<SourceGroup> running = new ArrayList<SourceGroup>(live.size());
-        for (SourceRegistry.Live item : live) {
+        List<SourceGroup> running = new ArrayList<SourceGroup>(resolved.live.size());
+        for (SourceRegistry.Live item : resolved.live) {
             // applyPlan 之后这一块必然有组；没有就是 reconcile 与 applyPlan 对不上了
-            SourceGroup group = GROUPS.get(item.pos);
-            Pending numbers = pending.get(item.pos);
+            SourceGroup group = STATE.GROUPS.get(item.pos);
+            Pending numbers = resolved.pending.get(item.pos);
             // 对账判了 RESTART 之后、建源消费掉之前，以那次算出的目标为准（快照那份是旧的，
             // 直接写 elapsedMs 会把刚判出的跳转目标冲掉）
-            group.elapsedMs = group.effectiveElapsedMs(numbers.elapsedMs, now);
-            group.lastWorldTick = now;
+            group.elapsedMs = group.effectiveElapsedMs(numbers.elapsedMs, nowMs);
             group.serverDurationMs = numbers.serverDurationMs;
             group.repeatOne = numbers.repeatOne;
             group.amplitude = numbers.amplitude;
             group.awaitingStart = numbers.awaitingStart;
             running.add(group);
-            requestSync(item.pos, now);
+            requestSync(item.pos, nowMs);
             spawnNotes(minecraft, item.pos);
         }
+        return running;
+    }
 
+    /**
+     * 阶段三（增益与漂移补偿）：先补齐各组的峰值摘要，再按跨组增益预算算出各自增益，
+     * 最后交给 {@link PlaybackDriver#drive}（对账追赶与建源 / 出声都在那里）。
+     */
+    private static void applyGainsAndDrive(List<SourceGroup> running, float category) {
         double[] powers = new double[running.size()];
         float[] peaks = new float[running.size()];
         for (int i = 0; i < running.size(); i++) {
@@ -597,21 +645,28 @@ public final class SpeakerPlayback {
         for (int i = 0; i < running.size(); i++) {
             SourceGroup group = running.get(i);
             // 起播准备期内也走 drive（提前打开 / 填缓冲），只是先不 play
-            PlaybackDriver.drive(backend, group, gains[i], escSuspended || group.awaitingStart);
+            PlaybackDriver.drive(STATE.backend, group, gains[i], STATE.escSuspended || group.awaitingStart);
         }
+    }
+
+    /**
+     * 阶段四（失效清理与失败通知）：驱动之后检查打开失败并提示玩家，再按需打空组诊断。
+     * 失效组的清理（丢弃 / 替换）在阶段二的 {@link #applyPlan} 里已经完成。
+     */
+    private static void finishTickGroups(TickResolution resolved, long nowMs) {
         // 驱动之后才看：打开失败是这一 tick 的驱动里发生的
         notifyOpenFailures();
 
         // 诊断：有方块在播、却一个组都没建起来——这是"点了播放没声音且日志空白"的唯一形态，
-        // 每 40 tick 最多一行，避免刷屏
+        // 每 2 秒最多一行，避免刷屏
         // 起播等待期内没有源是**正常现象**，不能报成故障
-        if (playingSeen > 0 && GROUPS.isEmpty() && skippedStarting == 0
-            && now - lastEmptyDiagTick >= DIAG_INTERVAL) {
-            lastEmptyDiagTick = now;
-            Log.warn("有 " + playingSeen + " 块在播但没有建声源："
-                + "无曲目名 " + skippedNoTrack + " 块、振幅为 0 " + skippedSilent + " 块、Esc 挂起/等快照 "
-                + skippedSuspended + " 块；"
-                + "扫描到方块 " + SPEAKERS.size() + " 块");
+        if (resolved.playingSeen > 0 && STATE.GROUPS.isEmpty() && resolved.skippedStarting == 0
+            && (STATE.lastEmptyDiagMs == Long.MIN_VALUE || nowMs - STATE.lastEmptyDiagMs >= DIAG_INTERVAL_MS)) {
+            STATE.lastEmptyDiagMs = nowMs;
+            Log.warn("有 " + resolved.playingSeen + " 块在播但没有建声源："
+                + "无曲目名 " + resolved.skippedNoTrack + " 块、振幅为 0 " + resolved.skippedSilent + " 块、Esc 挂起/等快照 "
+                + resolved.skippedSuspended + " 块；"
+                + "扫描到方块 " + STATE.SPEAKERS.size() + " 块");
         }
     }
 
@@ -626,12 +681,12 @@ public final class SpeakerPlayback {
      * 每次都提示就是刷屏；原因变了（文件被换掉、内容换了）才再报一次。
      */
     private static void notifyOpenFailures() {
-        for (SourceGroup group : GROUPS.values()) {
-            String reason = group.openFailureReason;
-            if (reason == null) {
+        for (SourceGroup group : STATE.GROUPS.values()) {
+            LocalPlayability.Failure failure = group.openFailure();
+            if (failure == null) {
                 continue;
             }
-            if (!OpenFailureNotice.firstTime(group.track, reason)) {
+            if (!OpenFailureNotice.firstTime(group.track, group.generation, failure.name())) {
                 continue;
             }
             Minecraft minecraft = Minecraft.getMinecraft();
@@ -639,7 +694,8 @@ public final class SpeakerPlayback {
                 continue;
             }
             minecraft.player.sendMessage(new TextComponentString(Explainstone.CHAT_PREFIX
-                + GuiText.format("msg.explainstone.playback.open_failed", group.track, reason)));
+                + GuiText.format("msg.explainstone.playback.open_failed", group.track,
+                    LocalStatusText.failure(failure))));
         }
     }
 
@@ -661,6 +717,17 @@ public final class SpeakerPlayback {
         }
     }
 
+    /** 每一 tick 四个阶段之间传递的解析结果（只在本次 tick 内使用，不是跨 tick 的静态状态）。 */
+    private static final class TickResolution {
+        final List<SourceRegistry.Live> live = new ArrayList<SourceRegistry.Live>();
+        final Map<BlockPos, Pending> pending = new LinkedHashMap<BlockPos, Pending>();
+        int playingSeen;
+        int skippedNoTrack;
+        int skippedSilent;
+        int skippedSuspended;
+        int skippedStarting;
+    }
+
     /** 现有组 → 正在播的曲目（只给 {@link SourceRegistry#reconcile} 判"换没换"）。 */
     private static Map<BlockPos, String> tracksOf(Map<BlockPos, SourceGroup> groups) {
         Map<BlockPos, String> tracks = new LinkedHashMap<BlockPos, String>();
@@ -678,61 +745,61 @@ public final class SpeakerPlayback {
      */
     private static void applyPlan(SourceRegistry.Plan plan) {
         for (BlockPos pos : plan.drop) {
-            SourceGroup stale = GROUPS.remove(pos);
+            SourceGroup stale = STATE.GROUPS.remove(pos);
             forgetSyncState(pos);
             if (stale != null) {
                 stale.dispose();
             }
         }
         for (SourceRegistry.Live item : plan.replace) {
-            SourceGroup old = GROUPS.remove(item.pos);
+            SourceGroup old = STATE.GROUPS.remove(item.pos);
             forgetSyncState(item.pos);
             if (old != null) {
                 old.dispose();
             }
-            GROUPS.put(item.pos, new SourceGroup(item.pos, item.track));
+            STATE.GROUPS.put(item.pos, new SourceGroup(item.pos, item.track));
         }
         for (SourceRegistry.Live item : plan.create) {
             forgetSyncState(item.pos);
-            GROUPS.put(item.pos, new SourceGroup(item.pos, item.track));
+            STATE.GROUPS.put(item.pos, new SourceGroup(item.pos, item.track));
         }
     }
 
     /** 丢掉一个位置的同步排期 / 序号 / 请求发出时刻（组被丢弃、替换或重建时）。 */
     private static void forgetSyncState(BlockPos pos) {
-        SYNC_NEXT_AT.remove(pos);
-        SYNC_SENT_AT.remove(pos);
-        SYNC_SEQ.remove(pos);
+        STATE.SYNC_NEXT_AT.remove(pos);
+        STATE.SYNC_SENT_AT.remove(pos);
+        STATE.SYNC_SEQ.remove(pos);
     }
 
     // ------------------------------------------------------------------ 5 秒对账
 
     /** 这个方块自己那一路流；不在播返回 null。 */
     private static SourceGroup groupAt(BlockPos pos) {
-        return GROUPS.get(pos);
+        return STATE.GROUPS.get(pos);
     }
 
     /** 每 5 秒问一次服务端"这首该在播到哪"（决策 W 的兜底那条腿）。 */
-    private static void requestSync(BlockPos pos, long now) {
+    private static void requestSync(BlockPos pos, long nowMs) {
         SourceGroup group = groupAt(pos);
         if (group == null || group.audio == null || group.awaitingStart) {
             return;
         }
-        Long next = SYNC_NEXT_AT.get(pos);
+        Long next = STATE.SYNC_NEXT_AT.get(pos);
         if (next == null) {
             // 新一组声源：第一次对账排到出声后 5 秒。刚起播时服务端时间轴可能还在追帧 /
             // 本机刚打开声源，立刻对账会把瞬态差异当成真实落后直接跳段。
-            SYNC_NEXT_AT.put(pos, now + SYNC_INTERVAL_TICKS);
+            STATE.SYNC_NEXT_AT.put(pos, deadlineAfter(nowMs, SYNC_INTERVAL_MS));
             return;
         }
-        if (now < next.longValue()) {
+        if (nowMs < next.longValue()) {
             return;
         }
-        SYNC_NEXT_AT.put(pos, now + SYNC_INTERVAL_TICKS);
-        Integer previous = SYNC_SEQ.get(pos);
+        STATE.SYNC_NEXT_AT.put(pos, deadlineAfter(nowMs, SYNC_INTERVAL_MS));
+        Integer previous = STATE.SYNC_SEQ.get(pos);
         int seq = (previous == null ? 0 : previous.intValue()) + 1;
-        SYNC_SEQ.put(pos, seq);
-        SYNC_SENT_AT.put(pos, now);
+        STATE.SYNC_SEQ.put(pos, seq);
+        STATE.SYNC_SENT_AT.put(pos, nowMs);
         ModNetwork.sendToServer(new PacketSyncRequest(pos, seq, group.enginePositionMs()));
     }
 
@@ -744,7 +811,7 @@ public final class SpeakerPlayback {
      */
     public static void acceptSync(PacketSyncState message) {
         BlockPos pos = message.pos();
-        Integer seq = SYNC_SEQ.get(pos);
+        Integer seq = STATE.SYNC_SEQ.get(pos);
         if (seq == null || seq.intValue() != message.seq()) {
             return; // 过期回包：网络抖动时前一次可能比后一次晚到
         }
@@ -752,15 +819,14 @@ public final class SpeakerPlayback {
         if (group == null || group.audio == null) {
             return; // 还没建源：起播等待期里不要乱动
         }
-        Minecraft minecraft = Minecraft.getMinecraft();
-        long now = minecraft.world == null ? 0L : minecraft.world.getTotalWorldTime();
-        // 包年龄只用本设备往返时间估：不能拿本设备 tick 去减服务端包的 serverTick——
-        // 两端世界 tick 是两套时钟，追帧 / 暂停恢复 / 掉帧后的偏移会被限幅成 +20 tick（+1000ms），
+        long nowMs = PlaybackClock.nowMs();
+        // 包年龄只用本设备单调时钟的往返时间估：不能拿本设备时间去减服务端包的 serverTick——
+        // 两端时钟是两套时钟，追帧 / 暂停恢复 / 掉帧后的偏移会被限幅成 +20 tick（+1000ms），
         // 目标凭空提前 1 秒，起播后第一次对账就 SKIP_FORWARD 跳掉一段。
-        Long sentAt = SYNC_SENT_AT.get(pos);
-        long age = sentAt == null ? 0L : syncAgeTicks(sentAt.longValue(), now);
+        Long sentAt = STATE.SYNC_SENT_AT.get(pos);
+        long ageMs = sentAt == null ? 0L : syncAgeMs(sentAt.longValue(), nowMs);
         long target = message.state() == PlaybackState.PLAYING
-            ? message.elapsedMs() + age * 50L
+            ? message.elapsedMs() + ageMs
             : message.elapsedMs();
         if (message.durationMs() > 0L) {
             target = Math.min(target, message.durationMs());
@@ -780,18 +846,25 @@ public final class SpeakerPlayback {
         group.dispose();
         // 目标记在 group 上，等下一次建源消费（tickGroups 每 tick 从快照重算 elapsedMs，
         // 只写 elapsedMs 会被下一 tick 冲掉）
-        group.requestSeek(target, now);
+        group.requestSeek(target, nowMs);
         group.elapsedMs = target;
     }
 
     /**
-     * 对账回包的包年龄（tick）：只用本设备时钟量"请求发出 → 回包到达"的往返，取一半
-     * （服务端在往返中段算出 elapsed）。两端世界 tick 不参与相减，不受 tick 偏移影响。
+     * 对账回包的包年龄（毫秒）：只用本设备时钟量"请求发出 → 回包到达"的往返，取一半
+     * 并向上取整到整毫秒（服务端在往返中段算出 elapsed）。两端世界 tick 不参与相减，
+     * 不受 tick 偏移影响；封顶 1000ms，时钟倒退按 0。
      */
-    static long syncAgeTicks(long sentAtTick, long nowTick) {
-        long rttTicks = Math.max(0L, nowTick - sentAtTick);
-        long half = (rttTicks + 1L) / 2L;
-        return Math.min(SYNC_MAX_AGE_TICKS, half);
+    static long syncAgeMs(long sentAtMs, long nowMs) {
+        if (nowMs <= sentAtMs) {
+            return 0L;
+        }
+        long rttMs = nowMs - sentAtMs;
+        if (rttMs < 0L) {
+            rttMs = Long.MAX_VALUE;
+        }
+        long half = rttMs / 2L + rttMs % 2L;
+        return Math.min(SYNC_MAX_AGE_MS, half);
     }
 
     private static void ensurePeak(SourceGroup group) {
@@ -825,7 +898,7 @@ public final class SpeakerPlayback {
         if (track == null) {
             return;
         }
-        for (SourceGroup group : GROUPS.values()) {
+        for (SourceGroup group : STATE.GROUPS.values()) {
             if (track.equals(group.track)) {
                 group.analysis = null;
                 group.analysisKey = null;
@@ -835,7 +908,7 @@ public final class SpeakerPlayback {
 
     /** 整表分析缓存作废（reload / 换服）：所有在播组下一 tick 按当前文件重新查摘要。 */
     static void onTrackAnalysisCleared() {
-        for (SourceGroup group : GROUPS.values()) {
+        for (SourceGroup group : STATE.GROUPS.values()) {
             group.analysis = null;
             group.analysisKey = null;
         }
@@ -859,48 +932,58 @@ public final class SpeakerPlayback {
         return GainMixer.amplitude(volume, range, Math.sqrt(player.getDistanceSq(pos)));
     }
 
-    /** 每块方块的"上次请求快照"的 tick，避免每 tick 都发。 */
-    private static final Map<BlockPos, Long> STATE_REQUESTED_AT =
-        new ConcurrentHashMap<BlockPos, Long>();
 
-    private static void requestStateThrottled(BlockPos pos, long now) {
-        Long last = STATE_REQUESTED_AT.get(pos);
-        if (last != null && now - last < 40L) {
+    private static void requestStateThrottled(BlockPos pos, long nowMs) {
+        Long last = STATE.STATE_REQUESTED_AT.get(pos);
+        if (last != null && sinceMs(last.longValue(), nowMs) < STATE_REQUEST_INTERVAL_MS) {
             return;
         }
-        STATE_REQUESTED_AT.put(pos, now);
+        STATE.STATE_REQUESTED_AT.put(pos, nowMs);
         ModNetwork.sendToServer(PacketSpeakerAction.requestState(pos));
     }
 
     /**
      * 开始等这块的快照（已经有截止时间就不动它）。
      *
-     * <p>Esc 恢复（{@code RESUME_PENDING.put(…)}）与"没有快照"共用同一张表：两者的意思都是
-     * "暂时不知道播到哪，别急着建源"。
+     * <p>"没有快照"（刚进服 / 刚走进可听范围）用这张表：暂时不知道播到哪，别急着建源。
      */
-    private static void armSnapshotWait(BlockPos pos, long now) {
-        if (!RESUME_PENDING.containsKey(pos)) {
-            RESUME_PENDING.put(pos, now + RESUME_TIMEOUT_TICKS);
+    private static void armSnapshotWait(BlockPos pos, long nowMs) {
+        if (!STATE.RESUME_PENDING.containsKey(pos)) {
+            STATE.RESUME_PENDING.put(pos, deadlineAfter(nowMs, RESUME_TIMEOUT_MS));
         }
     }
 
     /**
      * 还在等这块的快照吗。
      *
-     * <p>截止 tick 之前返回 true（这一轮不建源、不出声）；超时后返回 false 并**把标记置成 -1**
-     * （别再 arm）——否则每 tick 都会重新开始等，这一块就不在 live 里，组会被 drop 掉，
-     * 变成"永远不出声"。服务端一直不回包时退回"从 0 起播"，不能永久静音。
+     * <p>截止时刻之前返回 true（这一轮不建源、不出声）；超时后返回 false 并**把标记置成
+     * {@link #WAIT_EXPIRED}**（别再 arm）——否则每 tick 都会重新开始等，这一块就不在 live 里，
+     * 组会被 drop 掉，变成"永远不出声"。服务端一直不回包时退回"从 0 起播"，不能永久静音。
      */
-    private static boolean waitingForSnapshot(BlockPos pos, long now) {
-        Long until = RESUME_PENDING.get(pos);
-        if (until == null || until.longValue() <= 0L) {
+    private static boolean waitingForSnapshot(BlockPos pos, long nowMs) {
+        Long until = STATE.RESUME_PENDING.get(pos);
+        if (until == null || until.longValue() == WAIT_EXPIRED) {
             return false;
         }
-        if (now < until.longValue()) {
+        if (nowMs < until.longValue()) {
             return true;
         }
-        RESUME_PENDING.put(pos, Long.valueOf(-1L));
+        STATE.RESUME_PENDING.put(pos, Long.valueOf(WAIT_EXPIRED));
         return false;
+    }
+
+    /** 经过的毫秒数：时钟倒退按 0，差值溢出饱和到 {@link Long#MAX_VALUE}。 */
+    private static long sinceMs(long fromMs, long nowMs) {
+        if (nowMs <= fromMs) {
+            return 0L;
+        }
+        long elapsed = nowMs - fromMs;
+        return elapsed < 0L ? Long.MAX_VALUE : elapsed;
+    }
+
+    /** 截止时刻：毫秒加法饱和，极大值不能溢出成负数。 */
+    private static long deadlineAfter(long nowMs, long timeoutMs) {
+        return nowMs > Long.MAX_VALUE - timeoutMs ? Long.MAX_VALUE : nowMs + timeoutMs;
     }
 
     /** 曲目名 → 本设备文件（记忆在 {@link TrackFiles}）；文件不存在返回 null。 */

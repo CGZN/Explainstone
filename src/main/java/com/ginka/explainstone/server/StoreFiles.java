@@ -13,6 +13,7 @@ import java.nio.file.StandardCopyOption;
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.logic.AdoptRules;
 import com.ginka.explainstone.logic.EntityAudit;
+import com.ginka.explainstone.media.Hasher;
 import com.ginka.explainstone.media.TrackId;
 import com.ginka.explainstone.util.Log;
 
@@ -41,6 +42,26 @@ public final class StoreFiles {
      */
     public interface Cancel {
         boolean cancelled();
+    }
+
+    /**
+     * 校验已有实体内容时算摘要的口子（生产为 {@link Hasher#sha1Of(File)}）；单测注入读失败用。
+     */
+    interface EntityDigest {
+        TrackId of(File file) throws IOException;
+    }
+
+    private static final EntityDigest HASHER = new EntityDigest() {
+        @Override
+        public TrackId of(File file) throws IOException {
+            return Hasher.sha1Of(file);
+        }
+    };
+
+    private static volatile EntityDigest entityDigest = HASHER;
+
+    static void setEntityDigestForTest(EntityDigest digest) {
+        entityDigest = digest == null ? HASHER : digest;
     }
 
     /** 单测检查点：列目录前与每次移动前各调一次（生产为 null）。 */
@@ -144,9 +165,28 @@ public final class StoreFiles {
      * （跨卷、部分网络盘）时退回 {@code REPLACE_EXISTING}。临时文件在异常路径上删掉。
      */
     public static void copy(File source, File target) throws IOException {
+        copyInternal(source, target, null);
+    }
+
+    /**
+     * 带取消检查的复制（决策 DN）：「代次变了就中止」——不在旧会话里把临时副本改名成实体。
+     *
+     * <p>每读一块、每次写前与改名落地前都问一次 {@code cancel}（后台线程无锁复核会话代次）；
+     * 取消时关流、删临时副本并返回 {@code false}，不创建目标、不调用 {@link #noteRosterChanged()}。
+     * 返回 {@code true} 表示目标已落成（此时名册版本已 +1）。
+     */
+    static boolean copyIfCurrent(File source, File target, Cancel cancel) throws IOException {
+        return copyInternal(source, target, cancel);
+    }
+
+    private static boolean copyInternal(File source, File target, Cancel cancel) throws IOException {
         synchronized (COPY_LOCK) {
+            if (sweepCancelled(cancel)) {
+                return false;
+            }
             File tmp = new File(target.getParentFile(), target.getName() + COPY_SUFFIX);
             try {
+                boolean cancelled = false;
                 InputStream in = new FileInputStream(source);
                 try {
                     OutputStream out = new FileOutputStream(tmp);
@@ -154,6 +194,10 @@ public final class StoreFiles {
                         byte[] buffer = new byte[64 * 1024];
                         int read;
                         while ((read = in.read(buffer)) > 0) {
+                            if (sweepCancelled(cancel)) {
+                                cancelled = true;
+                                break;
+                            }
                             out.write(buffer, 0, read);
                         }
                     } finally {
@@ -162,12 +206,21 @@ public final class StoreFiles {
                 } finally {
                     in.close();
                 }
+                if (cancelled || sweepCancelled(cancel)) {
+                    tmp.delete();
+                    return false;
+                }
                 try {
                     Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
                 } catch (AtomicMoveNotSupportedException e) {
                     Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
+                if (sweepCancelled(cancel)) {
+                    // 改名刚落成时换了会话：不再推进名册版本（旧实体留给孤儿清扫处理）
+                    return false;
+                }
                 noteRosterChanged();
+                return true;
             } catch (IOException e) {
                 tmp.delete();
                 throw e;
@@ -201,17 +254,21 @@ public final class StoreFiles {
     /**
      * 把 {@link #incoming()} 写好的副本落成正式名 `store/<id>.ogg`。
      *
-     * <p>三件事：目录不在就建；目标已经有一份同样的内容（同曲多块、或内容已在库里）就
-     * **丢掉临时文件**——内容相同，字节留着只是多占一份盘；否则原子改名。
+     * <p>三件事：目录不在就建；目标已经有一份内容就校验它的 SHA-1 是否等于 `id`（内容寻址）——
+     * 一致才只丢临时文件（同曲多块 / 内容已在库里），非空但不一致（损坏半成品 / 截断）用临时文件
+     * 原子替换；目标不存在或 0 字节则直接原子改名。
+     *
+     * <p>校验读不了现有目标时保守处理：**不删现有目标**，异常交给调用方；临时文件也不在此处删，
+     * 由调用方（`HashPipeline` 的 finally）清理。
      *
      * @param tmp {@link #incoming()} 给出的临时文件
-     * @throws IOException 改名失败且目标确实还没有内容（磁盘满 / 权限）
+     * @throws IOException 校验读盘、建目录或改名失败（校验读目标失败时临时文件保留）
      */
     public static void settle(TrackId id, File tmp) throws IOException {
         File store = dir();
         File target = new File(store, id.hex() + ".ogg");
         if (target.isFile() && target.length() > 0L) {
-            tmp.delete();
+            settleExisting(id, target, tmp);
             return;
         }
         if (!store.isDirectory() && !store.mkdirs()) {
@@ -232,12 +289,12 @@ public final class StoreFiles {
         } catch (AtomicMoveNotSupportedException e) {
             // 跨卷 / 部分网络盘：退回普通改名（此时已经不是原子语义，但目标不存在，够用）
         } catch (IOException e) {
-            // 并发下另一个线程刚好先落了同一份内容：目标已就位，临时文件丢掉即可
+            // 并发下另一个线程刚好先落了同一份内容：目标已就位，同样先校验内容再决定是否替换
             if (!target.isFile() || target.length() <= 0L) {
                 tmp.delete();
                 throw e;
             }
-            tmp.delete();
+            settleExisting(id, target, tmp);
             return;
         }
         try {
@@ -249,6 +306,34 @@ public final class StoreFiles {
             tmp.delete();
             throw e;
         }
+    }
+
+    /**
+     * 目标已有非空内容：校验其 SHA-1 是否等于 id（内容寻址）。一致保留目标只删临时文件；
+     * 不一致（损坏半成品 / 截断）用临时文件原子替换并推进名册版本。
+     */
+    private static void settleExisting(TrackId id, File target, File tmp) throws IOException {
+        if (id.equals(entityDigest.of(target))) {
+            tmp.delete();
+            return;
+        }
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            try {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException fallbackFailed) {
+                tmp.delete();
+                throw fallbackFailed;
+            }
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
+        }
+        noteRosterChanged();
+        Log.warn("catalog store replace mismatched entity id=" + id.shortHex()
+            + " file=" + target.getName());
     }
 
     /**

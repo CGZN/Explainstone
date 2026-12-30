@@ -20,6 +20,7 @@ import com.ginka.explainstone.client.TrackLibrary;
 import com.ginka.explainstone.client.UploadBatch;
 import com.ginka.explainstone.client.UploadNotice;
 import com.ginka.explainstone.client.Uploader;
+import com.ginka.explainstone.logic.LocalAudioIndex;
 import com.ginka.explainstone.logic.LocalFile;
 import com.ginka.explainstone.logic.LocalTrackStatus;
 import com.ginka.explainstone.media.Codec;
@@ -33,12 +34,12 @@ import net.minecraftforge.fml.relauncher.SideOnly;
 /**
  * **上传界面**：本机 {@code music/} 里每一首的去向，一行一个状态。
  *
- * <p>七个状态（判定全在 {@link LocalTrackStatus}，这里只画）：
+ * <p>八个状态（判定全在 {@link LocalTrackStatus}，这里只画）：
  * <b>已上传</b>（服务端目录里已有这个名字）/ <b>上传中</b> / <b>重传中</b> / <b>等待上传</b> /
- * <b>不可上传</b>（附原因）/ <b>可上传</b>。点「可上传」那一行就开始传，**可以连着点多首**，
- * 其余进队列；**除它以外一律不发包**，只在状态行说原因。
+ * <b>不可上传</b>（附原因）/ <b>需改名</b>（同内容异名 / 同名异内容）/ <b>可上传</b>。
+ * 点「可上传」那一行就开始传，**可以连着点多首**，其余进队列；**除它以外一律不发包**，只在状态行说原因。
  *
- * <p>投放口的行之后还接一段 {@code rejected/} 里的文件（第七态 <b>已拒收</b>）：被挪出去的
+ * <p>投放口的行之后还接一段 {@code rejected/} 里的文件（第八态 <b>已拒收</b>）：被挪出去的
  * 失败品**本该有下落**——否则玩家拖进去一份 mp3、两秒后它自己消失，界面上什么都不留。它们排在
  * 最后、不可点、不参与「全部上传」，点一下只说清"为什么在这儿、原件在哪"；多人服上本机没有
  * 这一格，那一段自然为空。
@@ -213,13 +214,19 @@ public class UploadScreen extends GuiScreen {
             setStatus(GuiText.format("gui.explainstone.upload.catalog_pending"));
             return;
         }
-        File dir = ClientSetup.musicDir;
+        File dir = ClientSetup.musicDir();
         UploadBatch.Result result = UploadBatch.uploadAll(dir, rows);
         if (result.ready == 0) {
-            setStatus(GuiText.format("gui.explainstone.upload.all_nothing"));
+            setStatus(result.needRename > 0
+                ? GuiText.format("gui.explainstone.upload.all_need_rename",
+                    String.valueOf(result.needRename))
+                : GuiText.format("gui.explainstone.upload.all_nothing"));
         } else if (result.refused == 0) {
-            setStatus(GuiText.format("gui.explainstone.upload.all_started",
-                String.valueOf(result.queued)));
+            setStatus(result.needRename > 0
+                ? GuiText.format("gui.explainstone.upload.all_started_need_rename",
+                    String.valueOf(result.queued), String.valueOf(result.needRename))
+                : GuiText.format("gui.explainstone.upload.all_started",
+                    String.valueOf(result.queued)));
         } else {
             setStatus(GuiText.format("gui.explainstone.upload.all_partly",
                 String.valueOf(result.queued), String.valueOf(result.refused)));
@@ -238,7 +245,7 @@ public class UploadScreen extends GuiScreen {
      * <p>**界面不关**：玩家拖完文件回来，按「重新扫描本地歌曲」（或等索引自己按 mtime 重扫）。
      */
     private void openFolder() {
-        File dir = ClientSetup.musicDir;
+        File dir = ClientSetup.musicDir();
         if (OpenFolder.open(dir)) {
             TrackLibrary.rescan();
             LocalMusicIndex.requestRefresh();
@@ -276,7 +283,7 @@ public class UploadScreen extends GuiScreen {
     /**
      * 按后台索引的最新快照重排列表（**不落盘**）。
      *
-     * <p>目录扫描与编码判定在 {@link LocalMusicIndex} 的线程里做；这里只是把快照拼成五行状态，
+     * <p>目录扫描与编码判定在 {@link LocalMusicIndex} 的线程里做；这里只是把快照拼成八态行，
      * 几十行也只是一次内存遍历。所以 0.5 秒重建一次不再有任何系统调用。
      *
      * <p>拒收区那几行接在最后（见 {@link LocalTrackStatus#withRejected}）：它们只是"下落说明"，
@@ -289,6 +296,16 @@ public class UploadScreen extends GuiScreen {
             codecs.put(entry.name(), entry.codec());
         }
         rows.clear();
+        // 当前作用域的关系结论（只读快照）：need_rename 用来把冲突行标成「需改名」，
+        // 否则同名异内容会被目录命中误判成「已上传」、同内容异名会显示「可上传」
+        Map<String, LocalAudioIndex.Relation> relations =
+            new HashMap<String, LocalAudioIndex.Relation>();
+        for (LocalFile entry : entries) {
+            LocalAudioIndex.Relation relation = LocalMusicIndex.relationOf(entry.name());
+            if (relation != null) {
+                relations.put(entry.name(), relation);
+            }
+        }
         // 用**服务端报过的**单文件上限：投放口总上限可能小于 32 MiB，
         // 拿常量判会让这些文件显示「可上传」，点下去才被拒
         long limit = Uploader.singleFileLimit();
@@ -297,7 +314,7 @@ public class UploadScreen extends GuiScreen {
             // 「上传中」只给**真的在发片**的那首；算哈希 / 等确认时报 null，
             // 让这一行走 pendingNames 里的「等待上传」
             Uploader.uploadingName(), Uploader.pendingNames(), failed,
-            limit), LocalMusicIndex.rejected(), limit));
+            limit, relations), LocalMusicIndex.rejected(), limit));
         scroll = RowList.clampScroll(scroll, rows.size(), visibleRows());
     }
 
@@ -469,7 +486,7 @@ public class UploadScreen extends GuiScreen {
             rebuildRows();
             return;
         }
-        File dir = ClientSetup.musicDir;
+        File dir = ClientSetup.musicDir();
         File file = dir == null ? null : new File(dir, row.name);
         // 点上传 = "现在就要判"：要一份最新账本（服务端那份 10 秒才推一次）
         DeletedMirror.request(true);
@@ -503,6 +520,16 @@ public class UploadScreen extends GuiScreen {
                 setStatus(GuiText.format("gui.explainstone.upload.blocked." + row.reason,
                     row.name, String.format(java.util.Locale.ROOT, "%.0f",
                         Uploader.singleFileLimit() / 1048576.0D)));
+                break;
+            case NEED_RENAME:
+                // 冲突只有两类：同内容异名（服务端已有这份内容，名字是 otherName）与
+                // 同名异内容（这个名字被另一份内容占着）。两种情况都要求改名，点一下说清怎么做
+                if (LocalAudioIndex.REASON_DUPLICATE_OTHER_NAME.equals(row.reason)) {
+                    setStatus(GuiText.format("gui.explainstone.upload.need_rename.other",
+                        row.name, row.otherName == null ? "" : row.otherName));
+                } else {
+                    setStatus(GuiText.format("gui.explainstone.upload.need_rename.taken", row.name));
+                }
                 break;
             case REJECTED:
                 // 已经在 rejected/ 里：这条不是"能不能传"，而是"它去哪了、原件在哪儿"。
@@ -591,7 +618,7 @@ public class UploadScreen extends GuiScreen {
 
         drawRect(contentLeft() - 1, listTop() - 1,
             contentLeft() + contentWidth() + 1, listRowsBottom() + 1, 0x66000000);
-        // 目录没到：五行一个都判不出来（每行都只能算"不知道"），干脆一条都不画——
+        // 目录没到：每一行都判不出来（只能算"不知道"），干脆一条都不画——
         // 画成「可上传」再拒绝，比不画更像坏了。等服务端答复（通常一两秒）自然就出来
         if (!ClientCatalog.isKnown()) {
             drawWrapped(GuiText.format("gui.explainstone.upload.catalog_pending"),
@@ -681,6 +708,8 @@ public class UploadScreen extends GuiScreen {
                 return GuiText.format("gui.explainstone.upload.state.queued");
             case BLOCKED:
                 return GuiText.format("gui.explainstone.upload.state.blocked");
+            case NEED_RENAME:
+                return GuiText.format("gui.explainstone.upload.state.need_rename");
             case REJECTED:
                 return GuiText.format("gui.explainstone.upload.state.rejected");
             default:
@@ -698,6 +727,7 @@ public class UploadScreen extends GuiScreen {
             case QUEUED:
                 return 0xFFAA00;
             case BLOCKED:
+            case NEED_RENAME:
                 return 0xFF5555;
             case REJECTED:
                 // 比「不可上传」暗一点：那一类是"你还能改"，这一类是"它已经被挪走了"

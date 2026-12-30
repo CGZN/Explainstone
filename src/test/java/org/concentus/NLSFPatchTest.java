@@ -1,4 +1,4 @@
-package io.github.jaredmdobson.concentus;
+package org.concentus;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -6,7 +6,7 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 /**
- * 本地补丁 P1（CVE-2017-0381）的回归测试：Concentus 的 NLSF 稳定器回退分支必须用饱和加法。
+ * CVE-2017-0381 的回归测试：Concentus 1.2 里 NLSF 稳定器回退分支必须用饱和加法（该修复由库侧自带，本项目不再打本地补丁）。
  *
  * <p>直接放在库的包下，才能调到包内可见的 {@link NLSF#silk_NLSF_stabilize}。
  */

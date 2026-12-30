@@ -32,6 +32,19 @@ public class SidebarTest {
             .button(10, "add audio");
     }
 
+    /** 分页时的左栏（与 {@code SpeakerScreen#buildPagedSidebar} 同构：固定区 + 第 1 页三键 + 分隔线 + 翻页两键）。 */
+    private static Sidebar pagedColumn(int height) {
+        return new Sidebar(Layout.sideLeft(), Layout.SIDE_TOP)
+            .button(1, "refresh")
+            .row3(2, "play", 3, "pause", 4, "stop")
+            .divider()
+            .button(5, "all")
+            .button(6, "none")
+            .button(7, "invert")
+            .dividerAt(Layout.sidePageDividerTop(height))
+            .row2At(Layout.sidePageBtnTop(height), 12, "prev", 13, "next");
+    }
+
     /** 上传页的那一列（5 个按钮 + 2 条线）。 */
     private static Sidebar uploadColumn() {
         return new Sidebar(Layout.sideLeft(), Layout.SIDE_TOP)
@@ -161,5 +174,115 @@ public class SidebarTest {
         assertEquals((Sidebar.WIDTH - 2 * Sidebar.ROW3_GAP) / 3, Sidebar.ROW3_W);
         assertFalse(Sidebar.ROW3_W > Sidebar.WIDTH);
         assertTrue(3 * Sidebar.ROW3_W + 2 * Sidebar.ROW3_GAP == Sidebar.WIDTH);
+    }
+
+    @Test
+    public void pageButtonsAreEqualAndSpanTheSameEdgesAsRefresh() {
+        Sidebar sidebar = pagedColumn(262);
+        Sidebar.Slot refresh = null;
+        Sidebar.Slot prev = null;
+        Sidebar.Slot next = null;
+        for (Sidebar.Slot slot : sidebar.slots()) {
+            if (slot.id == 1) {
+                refresh = slot;
+            } else if (slot.id == 12) {
+                prev = slot;
+            } else if (slot.id == 13) {
+                next = slot;
+            }
+        }
+        assertTrue(refresh != null);
+        assertTrue(prev != null);
+        assertTrue(next != null);
+        // 两键等大小：各 48 宽、20 高（2px 缝，列宽 98 正好除尽）
+        assertEquals(48, prev.w);
+        assertEquals(prev.w, next.w);
+        assertEquals(20, prev.h);
+        assertEquals(prev.h, next.h);
+        assertEquals(2, Sidebar.ROW2_GAP);
+        assertEquals(Sidebar.WIDTH, prev.w + next.w + Sidebar.ROW2_GAP);
+        // 左键左边缘对齐「全局刷新」左边缘，右键右边缘对齐「全局刷新」右边缘
+        assertEquals(refresh.x, prev.x);
+        assertEquals(refresh.x + refresh.w, next.x + next.w);
+        assertEquals(Sidebar.ROW2_GAP, next.x - (prev.x + prev.w));
+        // 并排、在音量输入块上方那条分隔线之上，且不压进底部输入块
+        assertEquals(prev.y, next.y);
+        assertEquals(Layout.sidePageBtnTop(262), prev.y);
+        assertEquals(192, prev.y);
+        assertTrue(prev.y + prev.h <= Layout.sideFieldsTop(262));
+    }
+
+    @Test
+    public void pageDividerMatchesOtherDividersAndLeavesFourPixelsEachSide() {
+        Sidebar sidebar = pagedColumn(262);
+        Sidebar.Slot prev = null;
+        Sidebar.Slot divider = null;
+        for (Sidebar.Slot slot : sidebar.slots()) {
+            if (slot.id == 12) {
+                prev = slot;
+            } else if (!slot.isButton() && slot.y > 100) {
+                divider = slot;
+            }
+        }
+        assertTrue(prev != null);
+        assertTrue(divider != null);
+        // 同规格：1px 高、两端各收 1px、块高 9（线上 4px + 线 1px + 线下 4px）
+        assertEquals(1, divider.h);
+        assertEquals(Sidebar.WIDTH - 2 * Sidebar.DIV_INSET_X, divider.w);
+        assertEquals(sidebar.left() + Sidebar.DIV_INSET_X, divider.x);
+        assertEquals(9, Sidebar.DIV_H);
+        // 262 高：音量输入块顶边 222，分隔线块顶 213、线在 217
+        assertEquals(213, Layout.sidePageDividerTop(262));
+        assertEquals(217, divider.y);
+        assertEquals(Layout.sideFieldsTop(262), Layout.sidePageDividerTop(262) + Sidebar.DIV_H);
+        // 线上 4px：线顶比按钮底边 + 1px 缝再往下 4px
+        assertEquals(prev.y + prev.h + 1 + 4, divider.y);
+        // 线下 4px 正好接音量输入块
+        assertEquals(Layout.sideFieldsTop(262), divider.y + divider.h + 4);
+        assertEquals(222, Layout.sideFieldsTop(262));
+        // 与普通分隔线同口径：上一条按钮底边到线 5px、线到下一个按钮顶 4px
+        Sidebar normal = new Sidebar(Layout.sideLeft(), Layout.SIDE_TOP)
+            .button(1, "a").divider().button(2, "b");
+        Sidebar.Slot first = normal.slots().get(0);
+        Sidebar.Slot mid = normal.slots().get(1);
+        Sidebar.Slot last = normal.slots().get(2);
+        assertEquals(first.y + first.h + 1 + 4, mid.y);
+        assertEquals(mid.y + mid.h + 4, last.y);
+    }
+
+    @Test
+    public void pagedColumnKeepsTheFixedPartAndFitsTheHighestPage() {
+        Sidebar sidebar = pagedColumn(191);
+        Sidebar.Slot refresh = null;
+        Sidebar.Slot play = null;
+        Sidebar.Slot all = null;
+        Sidebar.Slot invert = null;
+        for (Sidebar.Slot slot : sidebar.slots()) {
+            if (slot.id == 1) {
+                refresh = slot;
+            } else if (slot.id == 2) {
+                play = slot;
+            } else if (slot.id == 5) {
+                all = slot;
+            } else if (slot.id == 7) {
+                invert = slot;
+            }
+        }
+        assertTrue(refresh != null);
+        assertTrue(play != null);
+        assertTrue(all != null);
+        assertTrue(invert != null);
+        // 固定区与完整左栏同位置：刷新顶边 6、播放三连顶边 27
+        assertEquals(6, refresh.y);
+        assertEquals(27, play.y);
+        // 分隔线之后第 1 页三键：57 / 78 / 99，最后一个底边 119
+        assertEquals(57, all.y);
+        assertEquals(119, invert.y + invert.h);
+        // 191 高时翻页键顶边 121：与 119 正好留出 2px，是分页能排下的最小高度
+        // （比 6.6.1 多出的 9 就是翻页键与音量输入块之间那条分隔线的块高）
+        assertEquals(121, Layout.sidePageBtnTop(191));
+        assertEquals(142, Layout.sidePageDividerTop(191));
+        assertTrue(Layout.fitsPaged(235, 191, 235, 119, 1));
+        assertFalse(Layout.fitsPaged(235, 190, 235, 119, 1));
     }
 }

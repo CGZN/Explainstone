@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.util.Map;
 import java.util.Queue;
 
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.ClassRule;
@@ -49,8 +50,14 @@ public class RestoreDurationTest {
         dir.mkdirs();
     }
 
+    @After
+    public void clearSeams() {
+        CatalogStore.setTaskQueueForTest(null);
+    }
+
     @AfterClass
     public static void tearDown() {
+        CatalogStore.setTaskQueueForTest(null);
         CatalogStore.reset();
     }
 
@@ -110,22 +117,20 @@ public class RestoreDurationTest {
     @SuppressWarnings("unchecked")
     private static void enqueueRestored(TrackId id, String name, File target, long durationMs)
         throws Exception {
-        Field epochField = CatalogStore.class.getDeclaredField("restoreEpoch");
-        epochField.setAccessible(true);
-        int epoch = epochField.getInt(null);
-        Class<?> restoredType = Class.forName("com.ginka.explainstone.server.CatalogStore$Restored");
+        int epoch = ServerSessionEpoch.current();
+        Class<?> restoredType = Class.forName("com.ginka.explainstone.server.CatalogRegistry$Restored");
         Constructor<?> ctor = restoredType.getDeclaredConstructor(
             int.class, TrackId.class, String.class, File.class, long.class);
         ctor.setAccessible(true);
         Object restored = ctor.newInstance(epoch, id, name, target, durationMs);
-        Field queueField = CatalogStore.class.getDeclaredField("RESTORED");
+        Field queueField = CatalogRegistry.class.getDeclaredField("RESTORED");
         queueField.setAccessible(true);
         ((Queue<Object>) queueField.get(null)).add(restored);
     }
 
     @SuppressWarnings("unchecked")
     private static Map<TrackId, Long> serverDurations() throws Exception {
-        Field field = CatalogStore.class.getDeclaredField("SERVER_DURATIONS");
+        Field field = CatalogMediaProbe.class.getDeclaredField("SERVER_DURATIONS");
         field.setAccessible(true);
         return (Map<TrackId, Long>) field.get(null);
     }
@@ -138,6 +143,8 @@ public class RestoreDurationTest {
         assertTrue(musicDir.isDirectory() || musicDir.mkdirs());
         Files.write(new File(musicDir, "heal.ogg").toPath(), page);
 
+        ManualTasks.ManualQueue queue = new ManualTasks.ManualQueue();
+        CatalogStore.setTaskQueueForTest(queue);
         // 登记时 store 实体不存在：服务端读不出时长（0），索引条目先落成 0
         CatalogStore.registerUploaded(id, "heal.ogg", page.length, "alice", "uuid-a", 1L, true);
         assertEquals(0L, entryOf("heal.ogg").durationMs());
@@ -146,19 +153,13 @@ public class RestoreDurationTest {
         assertEquals(0L, entryOf("heal.ogg").durationMs());
 
         // 后台补拷贝把实体补回来并解析出真实时长 5000ms，主线程收口时改正索引
+        int before = queue.size();
         assertTrue(CatalogStore.ensureEntity(id, "heal.ogg"));
-        long deadline = System.currentTimeMillis() + 5000L;
-        boolean revised = false;
-        while (System.currentTimeMillis() < deadline) {
-            CatalogStore.applyRestoredEntities();
-            TrackEntry entry = entryOf("heal.ogg");
-            if (entry != null && entry.durationMs() == 5_000L) {
-                revised = true;
-                break;
-            }
-            Thread.sleep(10L);
-        }
-        assertTrue("补回实体后索引时长应被服务端解析值改正为 5000ms", revised);
+        assertEquals("补拷贝任务应交给注入的队列", before + 1, queue.size());
+        queue.runAll();
+        CatalogStore.applyRestoredEntities();
+        assertEquals("补回实体后索引时长应被服务端解析值改正为 5000ms", 5_000L,
+            entryOf("heal.ogg").durationMs());
         assertEquals(100, CatalogStore.durationTicksOf("heal.ogg"));
         // 改正后再同步也只认文件：保持 5000ms
         assertTrue(CatalogStore.syncDurationFromFile("heal.ogg"));
@@ -191,7 +192,7 @@ public class RestoreDurationTest {
         Map<TrackId, Long> cache = serverDurations();
         assertTrue("登记时应已解析并缓存时长", cache.containsKey(id));
 
-        Method drop = CatalogStore.class.getDeclaredMethod("dropEntity", TrackId.class, String.class);
+        Method drop = CatalogRegistry.class.getDeclaredMethod("dropEntity", TrackId.class, String.class);
         drop.setAccessible(true);
         assertTrue((Boolean) drop.invoke(null, id, "cached.ogg"));
         assertFalse("摘掉条目时时长缓存必须一起清掉", cache.containsKey(id));

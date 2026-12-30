@@ -95,6 +95,24 @@ public class WriteScheduleTest {
         assertEquals(3000L, schedule.deadline());
     }
 
+    /** 重试等待期可区分：isRetrying=true 直到 touch / touchNow / take。 */
+    @Test
+    public void reportsRetryWaitUntilTouchedOrTaken() {
+        WriteSchedule schedule = new WriteSchedule(DEBOUNCE, MAX_WAIT);
+        assertFalse(schedule.isRetrying());
+        schedule.retry(1000L, 5000L);
+        assertTrue(schedule.isRetrying());
+        schedule.touch(2000L);
+        assertFalse(schedule.isRetrying());
+        schedule.retry(3000L, 5000L);
+        assertTrue(schedule.isRetrying());
+        schedule.touchNow(4000L);
+        assertFalse(schedule.isRetrying());
+        schedule.retry(5000L, 5000L);
+        schedule.take();
+        assertFalse(schedule.isRetrying());
+    }
+
     /** 参数写反要在构造时就炸：静默 0 等于"每次 touch 立刻写"，上限比静默还短则没有意义。 */
     @Test(expected = IllegalArgumentException.class)
     public void rejectsNonPositiveDebounce() {

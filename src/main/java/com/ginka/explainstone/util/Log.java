@@ -42,36 +42,90 @@ public final class Log {
 
     private static final Logger LOGGER = LogManager.getLogger("Explainstone");
 
+    /**
+     * 测试专用捕获口子（G.10.1 日志契约门禁）：注入后所有 `Log.*` 行原样交给它，
+     * 由测试断言前缀与字段；传 `null` 恢复真实 log4j2 输出。
+     *
+     * <p>为什么要在唯一出口上加口子：契约测试要断言"这条拒绝会打出哪一行、带哪些字段"，
+     * 直接挂 log4j2 Appender 既依赖框架配置，又会与本模组的 logger 初始化顺序耦合；
+     * 收在 `Log` 这一个出口上，契约就只对着唯一的事实来源验。
+     */
+    public interface Sink {
+        /** @param level `debug` / `info` / `warn` / `error`；{@code error} 为 null 表示无异常重载 */
+        void log(String level, String message, Throwable error);
+    }
+
+    private static volatile Sink sinkForTest;
+
+    /** 单测注入捕获口子（传 `null` 恢复真实输出）。 */
+    public static void setSinkForTest(Sink sink) {
+        sinkForTest = sink;
+    }
+
+    /** 单测清理：恢复真实 log4j2 输出。 */
+    public static void clearSinkForTest() {
+        sinkForTest = null;
+    }
+
     private Log() {
+    }
+
+    /**
+     * 有捕获口子就交给它并返回 true（不再写真实日志，避免测试期间刷屏）；
+     * 没有就返回 false，调用方照旧走 log4j2。捕获口子自己抛异常不能影响业务调用方。
+     */
+    private static boolean capture(String level, String message, Throwable error) {
+        Sink sink = sinkForTest;
+        if (sink == null) {
+            return false;
+        }
+        try {
+            sink.log(level, message, error);
+        } catch (RuntimeException ignored) {
+            // 测试口子坏了不能把业务日志调用变成异常传播
+        }
+        return true;
     }
 
     /** 纯诊断与高频流水；默认不输出。 */
     public static void debug(String message) {
-        LOGGER.debug(message);
+        if (!capture("debug", message, null)) {
+            LOGGER.debug(message);
+        }
     }
 
     /** 状态变更；一局游戏里次数有限。 */
     public static void info(String message) {
-        LOGGER.info(message);
+        if (!capture("info", message, null)) {
+            LOGGER.info(message);
+        }
     }
 
     /** 拒绝了谁、或某条路走不通但会自动重试/降级。 */
     public static void warn(String message) {
-        LOGGER.warn(message);
+        if (!capture("warn", message, null)) {
+            LOGGER.warn(message);
+        }
     }
 
     /** 同上，但带上异常（降级路径也要能看出是哪一行抛的）。 */
     public static void warn(String message, Throwable error) {
-        LOGGER.warn(message, error);
+        if (!capture("warn", message, error)) {
+            LOGGER.warn(message, error);
+        }
     }
 
     /** 读写盘/建目录/解析失败：不修就不会自己好。 */
     public static void error(String message) {
-        LOGGER.error(message);
+        if (!capture("error", message, null)) {
+            LOGGER.error(message);
+        }
     }
 
     /** 同上，但带上异常（log4j2 会把堆栈打出来；只拼 {@code e.toString()} 会丢掉调用链）。 */
     public static void error(String message, Throwable error) {
-        LOGGER.error(message, error);
+        if (!capture("error", message, error)) {
+            LOGGER.error(message, error);
+        }
     }
 }

@@ -41,13 +41,32 @@ final class ChunkProducer {
     private volatile boolean closed;
     private volatile boolean finished;
 
+    /** 解码线程创建口子（单测注入）：默认 `new Thread(body, "explainstone-stream")`。 */
+    interface WorkerFactory {
+        Thread create(Runnable body, String name);
+    }
+
+    private static final WorkerFactory DEFAULT_FACTORY = new WorkerFactory() {
+        @Override
+        public Thread create(Runnable body, String name) {
+            return new Thread(body, name);
+        }
+    };
+
     /**
      * @param startMs 从第几毫秒开始（晚到/重连/续播都走这里，等价于一次 seek）
      */
     ChunkProducer(PcmSource pcm, long startMs) {
+        this(pcm, startMs, DEFAULT_FACTORY);
+    }
+
+    /**
+     * 单测注入线程工厂：只换"线程怎么造出来"（拿引用、等退出、验证锁存器），解码循环不变。
+     */
+    ChunkProducer(PcmSource pcm, long startMs, WorkerFactory factory) {
         this.pcm = pcm;
         final long initial = Math.max(0L, startMs);
-        this.worker = new Thread(new Runnable() {
+        this.worker = factory.create(new Runnable() {
             @Override
             public void run() {
                 decodeLoop(initial);

@@ -1,5 +1,6 @@
 package com.ginka.explainstone.net;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -127,6 +128,27 @@ public class PacketValidationTest {
     }
 
     @Test
+    public void uploadChunkRejectsNegativeIndexAndOutOfRangeLengthAsMalformed() {
+        PacketUploadChunk negativeIndex = uploadChunkWith(-1, 0, new byte[0]);
+        assertNotNull("负片号应判畸形", negativeIndex.malformed());
+        assertEquals("畸形分片不携带数据", 0, negativeIndex.data().length);
+
+        PacketUploadChunk tooLong = uploadChunkWith(0, ChunkPlan.CHUNK_BYTES + 1, new byte[0]);
+        assertNotNull("超长片应判畸形", tooLong.malformed());
+        assertEquals(0, tooLong.data().length);
+
+        PacketUploadChunk negativeLength = uploadChunkWith(0, -1, new byte[0]);
+        assertNotNull("负长度应判畸形", negativeLength.malformed());
+        assertEquals(0, negativeLength.data().length);
+
+        byte[] payload = {1, 2, 3};
+        PacketUploadChunk ok = uploadChunkWith(4, payload.length, payload);
+        assertNull("合法分片不应被判畸形", ok.malformed());
+        assertEquals(4, ok.index());
+        assertArrayEquals(payload, ok.data());
+    }
+
+    @Test
     public void hostNameRequiresNonEmptyOwnerAndCaseInsensitiveMatch() {
         assertFalse(PacketSpeakerAction.isHostName(null, "alice"));
         assertFalse(PacketSpeakerAction.isHostName("", "alice"));
@@ -136,6 +158,17 @@ public class PacketValidationTest {
         assertFalse(PacketSpeakerAction.isHostName("alice", "bob"));
         assertFalse(PacketSpeakerAction.isHostName("alice", null));
         assertFalse(PacketSpeakerAction.isHostName(null, null));
+    }
+
+    private static PacketUploadChunk uploadChunkWith(int index, int length, byte[] payload) {
+        ByteBuf buffer = Unpooled.buffer();
+        ByteBufUtils.writeUTF8String(buffer, ID.hex());
+        buffer.writeInt(index);
+        buffer.writeInt(length);
+        buffer.writeBytes(payload);
+        PacketUploadChunk packet = new PacketUploadChunk();
+        packet.fromBytes(buffer);
+        return packet;
     }
 
     private static PacketCatalogDigest catalogDigestWithName(String name) {

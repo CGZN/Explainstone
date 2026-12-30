@@ -14,8 +14,14 @@ package com.ginka.explainstone.client;
  */
 public final class UploadNotice {
 
-    private static int sequence;
-    private static String text;
+
+    /** 最新提示与版本号：随界面来取 / 清空。 */
+    private static final class State {
+        int sequence;
+        String text;
+    }
+
+    private static final State STATE = new State();
 
     private UploadNotice() {
     }
@@ -25,23 +31,23 @@ public final class UploadNotice {
         if (message == null || message.isEmpty()) {
             return;
         }
-        text = message;
-        sequence++;
+        STATE.text = message;
+        STATE.sequence++;
     }
 
     /** 版本号：界面比对它就知道"有没有新话"，不必每帧比字符串。 */
     public static int sequence() {
-        return sequence;
+        return STATE.sequence;
     }
 
     /** 最新一条；没有就 {@code null}。 */
     public static String text() {
-        return text;
+        return STATE.text;
     }
 
     /** 界面关掉时清掉：同一条错误不该在下次打开时还挂着（那是上一次的事）。 */
     public static void clear() {
-        text = null;
-        sequence++;
+        STATE.text = null;
+        STATE.sequence++;
     }
 }

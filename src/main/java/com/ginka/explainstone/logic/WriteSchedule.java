@@ -19,7 +19,9 @@ package com.ginka.explainstone.logic;
  * （盘满的时候那会变成每秒一条错误日志）。
  *
  * <p>纯逻辑、无时钟依赖（时间一律由调用方传入），单测见 {@code WriteScheduleTest}。
- * **本身不加锁**：调用方（{@code WriteQueue}）在自己的锁里调，单线程使用。
+ * **本身不加锁**：调用方在自己的锁里调，单线程使用（{@code WriteQueue}、{@code LocalIndexStore}）。
+ * 默认 {@link #touch(long)} 在重试等待期内会把截止改回普通静默；需要“重试等待期内新提交仍等到
+ * 既定重试时刻”的调用方先看 {@link #isRetrying()} 再决定是否 touch。
  */
 public final class WriteSchedule {
 
@@ -32,6 +34,8 @@ public final class WriteSchedule {
     private boolean pending;
     /** true = 下一拍就写（显式动作 / 重试），不再等静默。 */
     private boolean forced;
+    /** true = 当前 forced 来自 {@link #retry}（写失败后的等待期），而不是显式立即动作。 */
+    private boolean retrying;
     /** 本轮"第一次变脏"的时刻 —— 上限从它算起，连续 touch 不会把它往后推。 */
     private long firstMs;
     /** "最近一次变脏"的时刻 —— 静默从它算起。 */
@@ -68,6 +72,7 @@ public final class WriteSchedule {
         }
         pending = true;
         forced = false;
+        retrying = false;
         lastMs = nowMs;
     }
 
@@ -78,6 +83,7 @@ public final class WriteSchedule {
         }
         pending = true;
         forced = true;
+        retrying = false;
         lastMs = nowMs;
     }
 
@@ -90,6 +96,7 @@ public final class WriteSchedule {
     public void retry(long nowMs, long delayMs) {
         pending = true;
         forced = true;
+        retrying = true;
         firstMs = nowMs + delayMs;
         lastMs = nowMs + delayMs;
     }
@@ -120,10 +127,16 @@ public final class WriteSchedule {
     public void take() {
         pending = false;
         forced = false;
+        retrying = false;
     }
 
     public boolean isPending() {
         return pending;
+    }
+
+    /** 当前是否处于 {@link #retry} 的失败重试等待期（不含 {@link #touchNow} 的显式立即动作）。 */
+    public boolean isRetrying() {
+        return pending && retrying;
     }
 
     /** 静默时长（排障/日志用）。 */

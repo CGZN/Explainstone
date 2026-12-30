@@ -10,6 +10,7 @@ import org.lwjgl.openal.AL11;
 
 import com.ginka.explainstone.audio.AudioException;
 import com.ginka.explainstone.audio.AudioTrack;
+import com.ginka.explainstone.audio.PcmPlaybackScale;
 import com.ginka.explainstone.audio.PcmSource;
 import com.ginka.explainstone.playback.SkipBudget;
 
@@ -38,7 +39,7 @@ public final class OpenAlTrack implements AudioTrack {
      * 所以深缓冲不会让暂停拖泥带水。
      */
     private static final int BUFFER_COUNT = 8;
-    /** 兜底上限，防止预算算错把耳朵炸掉。 */
+    /** 逻辑增益的兜底上限，防止预算算错把耳朵炸掉；写入 AL 前再乘回解码余量（{@link PcmPlaybackScale}）。 */
     private static final float MAX_GAIN = 8.0F;
 
     private final int source;
@@ -60,6 +61,8 @@ public final class OpenAlTrack implements AudioTrack {
 
     /** 已经"走过"的帧数：回收的 buffer + 解码丢弃的部分。 */
     private long playedFrames;
+    /** 解码侧写 PCM 时使用的余量系数（未实现 {@link PcmPlaybackScale} 的源为 1.0）。 */
+    private final float pcmScale;
     private float gain = Float.NaN;
     private boolean paused;
     private boolean disposed;
@@ -72,43 +75,72 @@ public final class OpenAlTrack implements AudioTrack {
                 "只支持单声道或立体声，收到 " + sourceChannels + " 声道");
         }
         this.channels = sourceChannels;
+        this.pcmScale = playbackScaleOf(pcm);
         this.sampleRate = Math.max(1, pcm.sampleRate());
         this.bytesPerFrame = channels * 2;
         this.format = channels == 1 ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16;
 
         int sourceId = 0;
         IntBuffer ids = null;
-        ChunkProducer started = null;
+        ChunkProducer producer = null;
         try {
+            // 先清掉之前遗留的错误状态：下面只认这两次分配产生的错误
+            AL10.alGetError();
             sourceId = AL10.alGenSources();
             ids = BufferUtils.createIntBuffer(BUFFER_COUNT);
             AL10.alGenBuffers(ids);
+            int[] generated = new int[BUFFER_COUNT];
             for (int i = 0; i < BUFFER_COUNT; i++) {
-                bufferIds[i] = ids.get(i);
+                generated[i] = ids.get(i);
+            }
+            // AL 分配失败不抛异常而是返回 / 留下 0：不拦住的话后续播放会静默失效（A-3）
+            requireAllocated(sourceId, generated, AL10.alGetError());
+            for (int i = 0; i < BUFFER_COUNT; i++) {
+                bufferIds[i] = generated[i];
             }
             AL10.alSourcei(sourceId, AL10.AL_SOURCE_RELATIVE, AL10.AL_FALSE);
             // 距离衰减归上层自己算：这里把引擎的衰减关掉，只保留方位
             AL10.alSourcef(sourceId, AL10.AL_ROLLOFF_FACTOR, 0.0F);
             AL10.alSourcef(sourceId, AL10.AL_GAIN, 0.0F);
             // 解码线程也在这里起：起不来（线程创建失败等）与 AL 失败走同一个出口，
-            // 否则 AL source / buffer 会漏，pcm 也没人关
-            started = new ChunkProducer(pcm, startMs);
+            // 否则 AL source / buffer 会漏，pcm 也没人关。
+            // ChunkProducer 构造器只在最后一步启动线程：构造抛异常时没有已启动的线程，
+            // 由这里统一释放 AL 对象与 pcm。
+            producer = new ChunkProducer(pcm, startMs);
         } catch (RuntimeException e) {
             // 生成到一半失败：source 与已生成的 buffer 都要还回去。AL 对象不归 GC 管，
             // 每失败一次泄漏一份，攒够就是"打着打着没声音"。
             releaseQuietly(sourceId, ids);
-            if (started != null) {
-                try {
-                    started.close();
-                } catch (RuntimeException ignored) {
-                    // 线程已经在退出，没什么可做的
-                }
-            }
             pcm.close();
             throw new AudioException(AudioException.Kind.UNAVAILABLE, "创建 OpenAL 声源失败：" + e, e);
         }
         this.source = sourceId;
-        this.producer = started;
+        this.producer = producer;
+    }
+
+    /**
+     * 校验 AL 对象确实分配成功：分配失败时 AL 不抛异常，而是返回 / 留下 0。
+     *
+     * <p>零 ID 继续传给 {@code alSourcei} / {@code alBufferData} 不会立刻报错，
+     * 但后续播放会静默失效；这里统一按创建失败处理，交给构造函数的
+     * {@code catch (RuntimeException)} 释放并转成 {@code UNAVAILABLE}。
+     * 包级可见：单测直接核对零 ID 与错误码判定。
+     */
+    static void requireAllocated(int sourceId, int[] bufferIds, int alError) {
+        if (alError != AL10.AL_NO_ERROR) {
+            throw new IllegalStateException("OpenAL 分配对象时出错：" + alError);
+        }
+        if (sourceId == 0) {
+            throw new IllegalStateException("OpenAL 未分配声源（ID 为 0）");
+        }
+        if (bufferIds == null) {
+            throw new IllegalStateException("OpenAL 缓冲区列表为空");
+        }
+        for (int i = 0; i < bufferIds.length; i++) {
+            if (bufferIds[i] == 0) {
+                throw new IllegalStateException("OpenAL 未分配第 " + i + " 个缓冲区（ID 为 0）");
+            }
+        }
     }
 
     // ------------------------------------------------------------------ 播放
@@ -181,7 +213,7 @@ public final class OpenAlTrack implements AudioTrack {
         }
         this.gain = safe;
         try {
-            AL10.alSourcef(source, AL10.AL_GAIN, safe);
+            AL10.alSourcef(source, AL10.AL_GAIN, scaledAlGain(safe, pcmScale));
         } catch (RuntimeException e) {
             loseContext();
         }
@@ -401,6 +433,22 @@ public final class OpenAlTrack implements AudioTrack {
         }
     }
 
+    /** 解码源的 PCM 余量系数：非有限或小于 1 的值按 1.0 兜底。 */
+    static float playbackScaleOf(PcmSource pcm) {
+        if (pcm instanceof PcmPlaybackScale) {
+            float scale = ((PcmPlaybackScale) pcm).playbackScale();
+            if (Float.isFinite(scale) && scale >= 1.0F) {
+                return scale;
+            }
+        }
+        return 1.0F;
+    }
+
+    /** 逻辑增益换算成 AL_GAIN：乘回解码余量，使线性幅度与原始浮点一致。 */
+    static float scaledAlGain(float clampedGain, float scale) {
+        return clampedGain * scale;
+    }
+
     /** 收掉解码线程；重复调用无害。 */
     private void disposeProducer() {        try {
             producer.close();
@@ -413,8 +461,24 @@ public final class OpenAlTrack implements AudioTrack {
     private static void releaseQuietly(int sourceId, IntBuffer ids) {
         try {
             if (ids != null) {
-                ids.rewind();
-                AL10.alDeleteBuffers(ids);
+                // 分配失败的槽位是 0：把 0 传给 alDeleteBuffers 会报 AL_INVALID_NAME 且可能整批删不掉
+                int count = 0;
+                for (int i = 0; i < ids.capacity(); i++) {
+                    if (ids.get(i) != 0) {
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    IntBuffer live = BufferUtils.createIntBuffer(count);
+                    for (int i = 0; i < ids.capacity(); i++) {
+                        int id = ids.get(i);
+                        if (id != 0) {
+                            live.put(id);
+                        }
+                    }
+                    live.rewind();
+                    AL10.alDeleteBuffers(live);
+                }
             }
         } catch (RuntimeException ignored) {
             // context 已销毁

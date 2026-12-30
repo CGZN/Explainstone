@@ -17,7 +17,7 @@ import net.minecraft.util.math.BlockPos;
 
 /**
  * Esc 挂起的集合口径：已建声源的组要暂停并记进 {@link ClientSuspension}；
- * 还在后台打开中（没有声源、但有 {@code pendingOpen}）的组同样要记——否则恢复时不会为它重取快照。
+ * 还在后台打开中（没有声源、但有 {@code pendingOpen}）的组同样要记——恢复时要为它补发状态请求并取消过期打开。
  */
 public class SpeakerSuspendTest {
 
