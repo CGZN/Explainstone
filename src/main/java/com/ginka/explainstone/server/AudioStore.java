@@ -123,12 +123,12 @@ public final class AudioStore {
         // 只回落不重建的话，"管理员后来删掉投放口原件"就会让这首彻底消失。
         // 重建按 id 限速（见 RESTORE_COOLDOWN_MS）：这条路径挂在每个分片请求上，不限制
         // 就是"每片排一次整文件复制"。
-        String name = CatalogStore.nameOf(id);
+        String name = CatalogStore.nameOfForReader(id);
         if (!ServerSessionEpoch.isCurrent(epoch)) {
             return null;
         }
         if (canRestoreNow(id) && ServerSessionEpoch.isCurrent(epoch)
-            && CatalogStore.ensureEntity(id, name) && isServable(canonical)) {
+            && CatalogStore.ensureEntityForReader(id, name) && isServable(canonical)) {
             return canonical;
         }
         if (!ServerSessionEpoch.isCurrent(epoch)) {
@@ -161,7 +161,7 @@ public final class AudioStore {
         }
         // **内容寻址的实体优先**（决策 AF）：同一份内容只存一份，名字只是别名。
         // 投放口里的原件被删掉也不影响已登记的曲目——服务端只从 `store/` 发数据。
-        TrackId id = CatalogStore.idOf(safe);
+        TrackId id = CatalogStore.idOfForReader(safe);
         if (id != null) {
             File canonical = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
             if (isServable(canonical)) {
@@ -335,11 +335,11 @@ public final class AudioStore {
         if (!ServerSessionEpoch.isCurrent(epoch)) {
             return null;
         }
-        CatalogStore.requestEnsureScannedAsync();
+        CatalogStore.requestEnsureScannedAsyncForReader();
         if (!ServerSessionEpoch.isCurrent(epoch)) {
             return null;
         }
-        if (!CatalogStore.containsId(id)) {
+        if (!CatalogStore.containsIdForReader(id)) {
             RESOLVED.put(id, MISSING);
             return null;
         }

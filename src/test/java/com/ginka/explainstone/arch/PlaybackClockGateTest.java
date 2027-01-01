@@ -189,7 +189,7 @@ public class PlaybackClockGateTest {
         assertTrue("包年龄按单调毫秒往返算", acceptSync.contains("syncAgeMs(sentAt.longValue(), nowMs)"));
         assertTrue("只有 PLAYING 才加包年龄",
             acceptSync.contains("message.state() == PlaybackState.PLAYING")
-                && acceptSync.contains("message.elapsedMs() + ageMs"));
+                && acceptSync.contains("saturatedAdd(message.elapsedMs(), ageMs)"));
         assertTrue("目标不超过曲目时长",
             acceptSync.contains("Math.min(target, message.durationMs())"));
         assertTrue("RESTART 目标记单调毫秒", acceptSync.contains("group.requestSeek(target, nowMs)"));

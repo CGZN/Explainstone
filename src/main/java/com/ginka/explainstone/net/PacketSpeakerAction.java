@@ -142,8 +142,21 @@ public class PacketSpeakerAction implements IMessage {
      * {@code ByteBufUtils.writeUTF8String}**：它的长度前缀是 ≤2 字节的 varint，**16383 字节**封顶，
      * 超了直接抛 {@code IllegalArgumentException}（"too long for this encoding"）——收包侧表现为
      * 整包读失败，玩家只看到"提交没反应"。两侧都用 int 前缀，并在这里做一次显式边界校验。
+     *
+     * <p><b>G15-1：128 KB 超过 1.12.2 Forge C→S 自定义载荷的 32 767 字节上限</b>。整包发送
+     * （18 字节开销 + 文本）超过 {@link #MAX_WIRE_BYTES} 时，客户端 {@code ModNetwork.sendToServer}
+     * 按 {@link SpeakerActionFragments#CHUNK_BYTES} 切成 {@link SpeakerActionFragment}（判别器 29，
+     * 单片 ≤ 28 689 字节）发出；服务端按玩家/传输号重组后解码成 {@code PacketSpeakerAction}，
+     * 再走同一条 {@link SpeakerActionDispatch#handle} 路径（整包校验、23 拒收、8 条/tick 额度不变）。
+     * 未超限的包与旧客户端仍发单包，线格式与语义不变。
      */
-    private static final int MAX_TEXT_BYTES = 128 * 1024;
+    static final int MAX_TEXT_BYTES = 128 * 1024;
+    /** 线上固定字段开销：pos(8) + action(1) + value(4) + 名单 int 长度前缀(4) = 17 字节。 */
+    static final int FIXED_BYTES = 17;
+    /** {@code SimpleNetworkWrapper} 写在消息正文最前面的判别器长度。 */
+    static final int DISCRIMINATOR_BYTES = 1;
+    /** 1.12.2 {@code CPacketCustomPayload}（C→S）的硬上限：超过直接发不出去。 */
+    static final int MAX_WIRE_BYTES = 32_767;
     /**
      * 上报时长单独放宽到 48 格（= 客户端扫描半径）。
      *
@@ -340,9 +353,48 @@ public class PacketSpeakerAction implements IMessage {
         buffer.writeLong(pos.toLong());
         buffer.writeByte(action);
         buffer.writeInt(value);
-        byte[] bytes = (text == null ? "" : text).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] bytes = textBytes();
         buffer.writeInt(bytes.length);
         buffer.writeBytes(bytes);
+    }
+
+    private byte[] textBytes() {
+        return (text == null ? "" : text).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** 本包正文按 {@link #toBytes} 编码后的字节数（不含判别器）。 */
+    int payloadBytes() {
+        return FIXED_BYTES + textBytes().length;
+    }
+
+    /** Forge C→S 自定义载荷字节数：判别器 1 + 正文（18 字节固定开销 + 文本）。 */
+    int wireBytes() {
+        return DISCRIMINATOR_BYTES + payloadBytes();
+    }
+
+    /** 把本包编码成一份完整正文（{@code toBytes} 的字节），供分片与重组使用。 */
+    byte[] encodePayload() {
+        io.netty.buffer.ByteBuf buffer = io.netty.buffer.Unpooled.buffer();
+        try {
+            toBytes(buffer);
+            byte[] bytes = new byte[buffer.readableBytes()];
+            buffer.readBytes(bytes);
+            return bytes;
+        } finally {
+            buffer.release();
+        }
+    }
+
+    /** 从重组后的完整正文解码（与网络读端同一条 {@link #fromBytes}，畸形照旧记在 {@code malformed}）。 */
+    static PacketSpeakerAction decodePayload(byte[] payload) {
+        PacketSpeakerAction decoded = new PacketSpeakerAction();
+        io.netty.buffer.ByteBuf buffer = io.netty.buffer.Unpooled.wrappedBuffer(payload);
+        try {
+            decoded.fromBytes(buffer);
+        } finally {
+            buffer.release();
+        }
+        return decoded;
     }
 
     // ------------------------------------------------------------------ 处理

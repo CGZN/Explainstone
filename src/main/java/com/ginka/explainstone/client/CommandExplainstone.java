@@ -283,22 +283,27 @@ public class CommandExplainstone implements ICommand {
     }
 
     private void cmdTarget(EntityPlayer player, String[] args) {
-        if (args.length >= 4) {
-            try {
-                BlockPos pos = new BlockPos(Integer.parseInt(args[1]), Integer.parseInt(args[2]),
-                    Integer.parseInt(args[3]));
-                if (!(player.world.getBlockState(pos).getBlock() instanceof SpeakerBlock)) {
-                    reply(player, "msg.explainstone.target.not_speaker", fmt(pos));
-                    return;
-                }
-                STATE.target = pos;
-                reply(player, "msg.explainstone.target.set", fmt(pos));
-                printStatus(player);
-                return;
-            } catch (NumberFormatException e) {
+        int kind = targetArgKind(args.length);
+        if (kind == TARGET_ARGS_MISSING) {
+            // 给了坐标却只给 1–2 个整数（AUD-C1-5）：回用法，不静默改选最近的方块
+            reply(player, "msg.explainstone.target.need_three_ints");
+            return;
+        }
+        if (kind == TARGET_ARGS_COORDS) {
+            int[] xyz = parseTargetCoords(args);
+            if (xyz == null) {
                 reply(player, "msg.explainstone.target.need_three_ints");
                 return;
             }
+            BlockPos pos = new BlockPos(xyz[0], xyz[1], xyz[2]);
+            if (!(player.world.getBlockState(pos).getBlock() instanceof SpeakerBlock)) {
+                reply(player, "msg.explainstone.target.not_speaker", fmt(pos));
+                return;
+            }
+            STATE.target = pos;
+            reply(player, "msg.explainstone.target.set", fmt(pos));
+            printStatus(player);
+            return;
         }
         BlockPos found = resolveTarget(player);
         if (found == null) {
@@ -308,6 +313,35 @@ public class CommandExplainstone implements ICommand {
         STATE.target = found;
         reply(player, "msg.explainstone.target.set", fmt(found));
         printStatus(player);
+    }
+
+    /** {@code /es target} 的参数形态：只有子命令 → 选最近；2–3 个 token → 缺坐标；4 个及以上 → 按坐标解析。 */
+    static final int TARGET_ARGS_NEAREST = 0;
+    static final int TARGET_ARGS_MISSING = 1;
+    static final int TARGET_ARGS_COORDS = 2;
+
+    static int targetArgKind(int argCount) {
+        if (argCount <= 1) {
+            return TARGET_ARGS_NEAREST;
+        }
+        if (argCount < 4) {
+            return TARGET_ARGS_MISSING;
+        }
+        return TARGET_ARGS_COORDS;
+    }
+
+    /** 解析 {@code args[1..3]} 为三个整数；token 不足或不是整数返回 null。 */
+    static int[] parseTargetCoords(String[] args) {
+        if (args == null || args.length < 4) {
+            return null;
+        }
+        try {
+            return new int[] {
+                Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3])
+            };
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private void cmdList(EntityPlayer player, String[] args) {
@@ -501,17 +535,32 @@ public class CommandExplainstone implements ICommand {
             reply(player, "msg.explainstone.mode.usage");
             return;
         }
-        PlayMode mode;
-        switch (args[1].toLowerCase(Locale.ROOT)) {
-            case "repeat":
-            case "one":
-                mode = PlayMode.REPEAT_ONE;
-                break;
-            default:
-                mode = PlayMode.SEQUENCE;
-                break;
+        PlayMode mode = parseMode(args[1]);
+        if (mode == null) {
+            // 拼错不再静默回落顺序播放（AUD-C1-4）：回用法，让玩家知道没生效
+            reply(player, "msg.explainstone.mode.usage");
+            return;
         }
         send(player, "mode", PacketSpeakerAction.mode(pos, mode));
+    }
+
+    /**
+     * {@code /es mode} 的 token 解析：seq / repeat / one（忽略大小写），认不出返回 null。
+     *
+     * <p>与 lang 的 {@code msg.explainstone.mode.usage} 同一份 token 表（AUD-C1-4）。
+     */
+    static PlayMode parseMode(String token) {
+        if (token == null) {
+            return null;
+        }
+        String lower = token.toLowerCase(Locale.ROOT);
+        if ("seq".equals(lower)) {
+            return PlayMode.SEQUENCE;
+        }
+        if ("repeat".equals(lower) || "one".equals(lower)) {
+            return PlayMode.REPEAT_ONE;
+        }
+        return null;
     }
 
     private void cmdStatus(EntityPlayer player) {
@@ -565,15 +614,12 @@ public class CommandExplainstone implements ICommand {
      * 上传完谁都能点。传完由服务端涨版本、广播，其他客户端 2 秒内就能看见。
      */
     private void cmdUpload(EntityPlayer player, String[] args) {
-        if (args.length < 2) {
+        UploadArgs parsed = parseUploadArgs(args);
+        if (parsed == null) {
             reply(player, "msg.explainstone.upload.usage");
             return;
         }
-        // 末尾的 confirm 是"服务端删过这首，我确认要传回去"：由确认提示里那条可点的命令带过来。
-        // 不带它时先按删除账本比对，命中了只问一句、不发包（见 Uploader 的确认流程）。
-        boolean confirmed = args.length >= 3 && "confirm".equalsIgnoreCase(args[args.length - 1]);
-        // 允许 `/es upload 歌名`（自动补 .ogg）与 `/es upload 歌名.ogg` 两种写法
-        String name = args[1].toLowerCase(Locale.ROOT).endsWith(".ogg") ? args[1] : args[1] + ".ogg";
+        String name = parsed.name;
         // **先用同一套名字规则过一遍再拼路径**：`..` 与路径分隔符在这里就必须挡住，
         // 否则 `new File(musicDir, "../x.ogg")` 会读到音频文件目录之外的东西。
         String safe = TrackNames.sanitize(name);
@@ -584,11 +630,49 @@ public class CommandExplainstone implements ICommand {
         // 命令通道也用同一份账本镜像：起手先让它在后台更新一次，免得用的是十分钟前那份
         DeletedMirror.request(false);
         File file = new File(musicDir, name);
-        if (confirmed) {
+        if (parsed.confirmed) {
             Uploader.startConfirmed(file, name);
         } else {
             Uploader.start(file, name);
         }
+    }
+
+    /** {@code /es upload} 的参数解析结果：完整文件名（自动补 .ogg）与是否带 confirm。 */
+    static final class UploadArgs {
+        final String name;
+        final boolean confirmed;
+
+        UploadArgs(String name, boolean confirmed) {
+            this.name = name;
+            this.confirmed = confirmed;
+        }
+    }
+
+    /**
+     * 解析 {@code /es upload <文件名> [confirm]}（AUD-C1-3）：文件名可以带空格，
+     * 按空格把子命令之后的 token 拼回去；只有**末尾独立的** {@code confirm} 当确认标记。
+     * 这样 `/es upload my song.ogg` 与 `/es upload my song.ogg confirm` 都得到完整名字
+     * {@code my song.ogg}，不会截成 {@code my.ogg}。
+     *
+     * @return args 不足（只有子命令）返回 null
+     */
+    static UploadArgs parseUploadArgs(String[] args) {
+        if (args == null || args.length < 2) {
+            return null;
+        }
+        boolean confirmed = args.length >= 3 && "confirm".equalsIgnoreCase(args[args.length - 1]);
+        int end = confirmed ? args.length - 1 : args.length;
+        StringBuilder raw = new StringBuilder();
+        for (int i = 1; i < end; i++) {
+            if (raw.length() > 0) {
+                raw.append(' ');
+            }
+            raw.append(args[i]);
+        }
+        String token = raw.toString();
+        // 允许 `/es upload 歌名`（自动补 .ogg）与 `/es upload 歌名.ogg` 两种写法
+        String name = token.toLowerCase(Locale.ROOT).endsWith(".ogg") ? token : token + ".ogg";
+        return new UploadArgs(name, confirmed);
     }
 
     /**
@@ -779,6 +863,25 @@ public class CommandExplainstone implements ICommand {
         return reportDuration(track, analysis, pos);
     }
 
+    /**
+     * 补报前判据（AUD-C1-2，纯函数）：等待表里记的曲目必须还是方块当前曲目才补报。
+     */
+    static boolean durationStillApplies(String pendingTrack, String currentTrack) {
+        return pendingTrack != null && pendingTrack.equals(currentTrack);
+    }
+
+    /** 目标方块当前曲目：优先服务端快照，没有快照才回落当前世界的方块实体。 */
+    private static String currentTrackOf(BlockPos pos) {
+        ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
+        if (snapshot != null) {
+            return snapshot.currentTrack();
+        }
+        Minecraft minecraft = Minecraft.getMinecraft();
+        EntityPlayer player = minecraft == null ? null : minecraft.player;
+        SpeakerTileEntity tile = player == null ? null : tileAt(player.world, pos);
+        return tile == null ? null : tile.currentTrack();
+    }
+
     /** 把本设备测到的时长补报给服务端，返回毫秒。 */
     private long reportDuration(String track, TrackAnalysis analysis, BlockPos pos) {
         long ms = Math.round(analysis.seconds() * 1000f);
@@ -824,6 +927,14 @@ public class CommandExplainstone implements ICommand {
             TrackAnalysis analysis = TrackAnalysisCache.get(pending.track, pendingFile);
             if (analysis != null) {
                 STATE.DEFERRED_DURATION.remove(i);
+                String currentTrack = currentTrackOf(pending.pos);
+                if (!durationStillApplies(pending.track, currentTrack)) {
+                    // 等结果的这段时间方块换了曲（AUD-C1-2）：把旧曲的时长报给新曲会污染进度/同步
+                    Log.debug("deferred duration dropped: pos=" + fmt(pending.pos)
+                        + " expected=" + pending.track + " current="
+                        + (currentTrack == null ? "-" : currentTrack));
+                    continue;
+                }
                 EntityPlayer current = Minecraft.getMinecraft().player;
                 long ms = reportDuration(pending.track, analysis, pending.pos);
                 if (current != null && ms > 0L && pending.pos.equals(STATE.target)) {

@@ -40,8 +40,9 @@ import com.ginka.explainstone.util.Threads;
  * <p><b>落盘安全</b>：片号必须严格连续（0、1、2、…），非末片必须是完整 28 KiB，末片不超过
  * 28 KiB；摘要只在严格连续片序上 {@code update}，收齐后不重读整文件。摘要与 id 一致才替换旧成品：
  * 旧目标先改名为 {@code <sha1>.ogg.old} 备份，新文件改名成功后再删备份；任何一步失败都删掉
- * {@code .part} 并恢复旧目标，不留下内容不符的成品，也不删除原本有效的缓存。启动清理只处理
- * {@code *.ogg.part}，已完成文件不动。
+ * {@code .part} 并恢复旧目标，不留下内容不符的成品，也不删除原本有效的缓存。启动清理处理
+ * {@code *.ogg.part}（删除遗留半成品）与 {@code *.ogg.old}（成品存在则删备份，成品缺失则把备份
+ * 恢复为成品；AUD-C2-6），已完成文件不动。
  */
 public final class CacheStore {
 
@@ -276,14 +277,27 @@ public final class CacheStore {
     }
 
     /**
-     * 主线程：缓存判坏重新取回。递增缓存代次、撤销占用并排一次清理（关闭旧对话并删除未被新任务
-     * 接管的 {@code .part}）；已存在的坏成品由 {@code CacheVerifier} 负责删除后再调用这里。
+     * 主线程：缓存判坏重新取回（只动这一首，AUD-C2-1）。只撤销该 id 的所有权与持有令牌、
+     * 排一次该 id 的现场清理（关闭旧句柄并删除未被新任务接管的 {@code .part}）；其它曲目的任务与
+     * 全局缓存代次不受影响，正在下载的别的曲目照常继续。已存在的坏成品由 {@code CacheVerifier}
+     * 负责删除后再调用这里。
      */
-    public static void refetch(TrackId id) {
+    public static void refetch(final TrackId id) {
         if (id == null) {
             return;
         }
-        invalidateAll();
+        synchronized (LOCK) {
+            Long owner = OWNERS.remove(id);
+            if (owner != null) {
+                REVOKED.add(owner);
+            }
+        }
+        submitCleanup(new Runnable() {
+            @Override
+            public void run() {
+                cleanupForId(id);
+            }
+        });
     }
 
     /**
@@ -308,6 +322,21 @@ public final class CacheStore {
                         continue;
                     }
                     String name = file.getName();
+                    if (name.endsWith(BACKUP_SUFFIX)) {
+                        // AUD-C2-6：替换旧成品的瞬间被杀留下的 .ogg.old——成品在就删备份，
+                        // 成品不在就把备份恢复回成品，避免永久残留要重下。
+                        String base = name.substring(0, name.length() - BACKUP_SUFFIX.length());
+                        if (TrackId.parseOrNull(base) == null) {
+                            continue;
+                        }
+                        File target = new File(file.getParentFile(), base + ".ogg");
+                        if (target.exists()) {
+                            file.delete();
+                        } else if (!file.renameTo(target)) {
+                            Log.warn("恢复缓存旧成品失败： " + name);
+                        }
+                        continue;
+                    }
                     if (!name.endsWith(PART_SUFFIX)) {
                         continue;
                     }
@@ -590,6 +619,17 @@ public final class CacheStore {
         if (session.id.equals(id)) {
             deletePartIfSafe(token, id, session.part);
         }
+    }
+
+    /** 单曲 refetch 的现场清理：关掉该 id 的旧会话，并在没有新持有者时删掉它的 .part。 */
+    private static void cleanupForId(TrackId id) {
+        closeSessionsForIdExcept(id, Long.MIN_VALUE);
+        File target = TrackLibrary.cachedFileOf(id);
+        if (target == null || target.getParentFile() == null) {
+            return;
+        }
+        File part = new File(target.getParentFile(), id.hex() + PART_SUFFIX);
+        deletePartIfSafe(Long.MIN_VALUE, id, part);
     }
 
     private static void cleanupForToken(long token, TrackId id) {

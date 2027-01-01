@@ -58,6 +58,23 @@ final class VorbisPcmSource implements PcmSource, TruePeakSource, PcmPlaybackSca
     /** 全部 codebook lookup 量化值总数上限（quantlist 数组元素数）。 */
     private static final long MAX_TOTAL_QUANT_VALUES = 1L << 22;
 
+    /**
+     * 注释头里的评论条数上限。
+     *
+     * <p>0.0.17 的 Comment.unpack 先按声明的条数分配 String[]，再逐条按长度分配数组；畸形注释头
+     * 可以把每条长度写成 0、条数写成约 (包长 - 16) / 4（1 MiB 的包就是 26 万条），仅按包长比例
+     * 预检挡不住。正常素材只有几条到几十条评论（内嵌大封面也算一条），这里用常数卡住。
+     */
+    static final int MAX_COMMENT_COUNT = 1024;
+
+    /**
+     * 注释头里 vendor 与全部评论内容的总字节上限（按头里声明的字符串字节数累计，不含 4 字节长度字段）。
+     *
+     * <p>整首曲目上限 32 MiB，8 MiB 足够容纳常见的内嵌大封面（METADATA_BLOCK_PICTURE 的 base64
+     * 通常为 1–4 MiB），同时把 JOrbis 逐条 new byte[] / String 的拷贝总量封在常数内。
+     */
+    static final long MAX_COMMENT_TOTAL_BYTES = 8L * 1024 * 1024;
+
     private final byte[] ogg;
     private final SyncState syncState = new SyncState();
     private final StreamState streamState = new StreamState();
@@ -282,12 +299,19 @@ final class VorbisPcmSource implements PcmSource, TruePeakSource, PcmPlaybackSca
         }
     }
 
-    /** 注释头：vendor / 每条评论的长度都必须落在包内，评论条数不能脱离剩余字节。 */
+    /**
+     * 注释头：vendor / 每条评论的长度都必须落在包内，评论条数不能脱离剩余字节；
+     * 条数与总字节还有常数上限（见 {@link #MAX_COMMENT_COUNT} / {@link #MAX_COMMENT_TOTAL_BYTES}），
+     * 不让畸形包把 JOrbis 的逐条分配放大到不可控。
+     */
     private static void checkCommentHeader(byte[] data, int offset, int end) throws AudioException {
         int pos = offset;
         requireRemaining(pos, 4, end);
         long vendorLength = readU32(data, pos);
         pos += 4;
+        if (vendorLength > MAX_COMMENT_TOTAL_BYTES) {
+            throw corruptHeader("Vorbis 注释头的注释总字节超过上限");
+        }
         if (vendorLength > (long) (end - pos) - 5L) {
             throw corruptHeader("Vorbis 注释头的 vendor 长度越界");
         }
@@ -295,15 +319,23 @@ final class VorbisPcmSource implements PcmSource, TruePeakSource, PcmPlaybackSca
         requireRemaining(pos, 5, end);
         long comments = readU32(data, pos);
         pos += 4;
+        if (comments > MAX_COMMENT_COUNT) {
+            throw corruptHeader("Vorbis 注释头的评论条数超过上限");
+        }
         if (comments > (long) (end - pos - 1) / 4L) {
             throw corruptHeader("Vorbis 注释头的评论条数越界");
         }
+        long totalBytes = vendorLength;
         for (long i = 0; i < comments; i++) {
             requireRemaining(pos, 4, end);
             long commentLength = readU32(data, pos);
             pos += 4;
             if (commentLength > (long) (end - pos) - 1L) {
                 throw corruptHeader("Vorbis 注释头的评论长度越界");
+            }
+            totalBytes += commentLength;
+            if (totalBytes > MAX_COMMENT_TOTAL_BYTES) {
+                throw corruptHeader("Vorbis 注释头的注释总字节超过上限");
             }
             pos += (int) commentLength;
         }

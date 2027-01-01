@@ -7,6 +7,7 @@ import com.ginka.explainstone.audio.PcmPlaybackScale;
 import com.ginka.explainstone.audio.PcmSoftClip;
 import com.ginka.explainstone.audio.PcmSource;
 import com.ginka.explainstone.audio.TruePeakSource;
+import com.ginka.explainstone.logic.TransferLimits;
 import com.ginka.explainstone.media.OggDuration;
 import com.ginka.explainstone.audio.jcraft.jogg.Packet;
 import com.ginka.explainstone.audio.jcraft.jogg.Page;
@@ -55,8 +56,17 @@ final class OpusPcmSource implements PcmSource, TruePeakSource, PcmPlaybackScale
     /** 已解出但还没被取走的样本缓冲：单包上限（5760 帧立体声 16bit = 23KB）的两倍多。 */
     private static final int PENDING_CAPACITY = 64 * 1024;
 
-    /** OpusTags 包的最大合理长度：超过就说明这个包不是标签（免得为畸形文件分配巨量内存）。 */
-    private static final int MAX_TAGS_BYTES = 4 * 1024 * 1024;
+    /**
+     * OpusTags 包的长度上限：与整文件单曲上限同源（{@link TransferLimits#MAX_TRACK_BYTES}）。
+     *
+     * <p>合法的大标签（内嵌大封面等）可以让 OpusTags 远大于 4 MiB，只要整份文件仍在单曲上限内；
+     * 给 OpusTags 单独定一个更小的阈值会把这类文件在分析与播放两条路上都判成 CORRUPT。
+     *
+     * <p>这个检查发生在 jogg 已经把整包拼好之后（包缓冲已经按页大小分配），这里只作与整文件
+     * 上限同口径的兜底，不承担“防畸形文件分配巨量内存”的职责——那由 {@code OggFile.open}
+     * 读盘前的文件长度检查负责。
+     */
+    private static final long MAX_TAGS_BYTES = TransferLimits.MAX_TRACK_BYTES;
 
     private final byte[] ogg;
     private final SyncState syncState = new SyncState();

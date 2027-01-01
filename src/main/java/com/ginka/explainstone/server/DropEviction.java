@@ -188,9 +188,11 @@ final class DropEviction {
     /**
      * 超总量时把最老的挤掉（U3）。
      *
-     * <p>顺序由 {@link DropCapacity#plan} 决定（加入时间，最老先走）。**只删 `.ogg`**：
-     * `.ogg.copy` 是正在写的半成品，删它等于把一次复制搞坏，而它通常只存在几十毫秒。
-     * 所以统计包含它（{@link DropStore#usage()}），淘汰不选它——真被半成品撑爆时日志会说"没有可淘汰的"。
+     * <p>顺序由 {@link DropCapacity#plan} 决定（加入时间，最老先走）。**只统计并只删 `.ogg`**：
+     * `.ogg.copy` 是正在写的半成品，删它等于把一次复制搞坏，而它通常只存在几十毫秒，
+     * 因此不进入本方法的候选表；{@link DropStore#usage()} 的总量统计仍包含它（供管理员看盘）。
+     * 只有当 `.ogg` 候选本身超限却挤不掉时才会打"没有可淘汰的"WARN；仅 `.ogg.copy` 把总占用
+     * 撑过上限时不会出现该日志（行为正确：不打断进行中的复制）。
      *
      * @return 删掉的文件数与释放的字节
      */
@@ -201,8 +203,10 @@ final class DropEviction {
     /**
      * 同 {@link #enforceLimit()}，但用调用方已经列好的目录属性——不重新枚举、不逐文件 stat。
      *
-     * <p>调用方负责持有 {@code CatalogStore} 的类锁（登记时间 `addedAtOfName` 与索引是同一份状态）；
-     * 删除本身仍在这里做，且只在真的超限时发生。
+     * <p>调用方**不需要**持有 {@code CatalogStore} 类锁：登记时间由 `addedAtOfName` 自己在
+     * 类锁内读取索引（与索引查询同一口径），本方法的过滤与删文件都在锁外完成（决策 DN）；
+     * 两个调用点（{@code CatalogScanner.runDropGovernance} / {@code scanOnce}）也确实不持锁。
+     * 删除只在真的超限时发生。
      */
     static DropStore.Eviction enforceLimit(List<CatalogScan.FileInfo> files, long limit) {
         if (files == null) {

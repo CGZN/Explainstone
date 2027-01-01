@@ -54,7 +54,8 @@ import net.minecraft.util.math.BlockPos;
  * <p>职责范围（都在这一层，都不该下沉到音频层）：
  * <ul>
  *   <li>哪些方块在响、扫多大半径（{@link #scan}）；</li>
- *   <li>曲目从哪来——**优先服务端快照**，方块实体的 NBT 只作兜底（D.21 / D.28）；</li>
+ *   <li>曲目从哪来——**只认服务端快照**（D.21 / D.28）；客户端方块实体没有曲目名单
+ *       （{@code getUpdateTag} 去掉 Tracks），无快照时等快照并节流重发 REQUEST_STATE（AUD-G-3）；</li>
  *   <li>多块叠加的增益预算（{@link GainBudget}）与距离衰减；</li>
  *   <li>Esc 挂起与恢复（决策 AC）、5 秒对账（决策 W）、曲末自愈（决策 N）；</li>
  *   <li>与网络、界面、粒子的所有往来。</li>
@@ -90,6 +91,8 @@ public final class SpeakerPlayback {
     private static final float HEADROOM = 1.0F;
     /** 空组诊断的最小间隔（毫秒）。 */
     private static final long DIAG_INTERVAL_MS = 2000L;
+    /** 打开失败提示的扫描间隔（毫秒）：AUD-C2-3，避免每个失败组每 tick 做 2 次文件 stat。 */
+    private static final long OPEN_FAILURE_NOTICE_INTERVAL_MS = 1000L;
 
 
     /**
@@ -140,6 +143,8 @@ public final class SpeakerPlayback {
         /** 上一 tick 见到的客户端世界。用弱引用：维度切换会换实例，又不会把旧世界拖住不放。 */
         WeakReference<WorldClient> lastSyncWorld = new WeakReference<WorldClient>(null);
         long lastEmptyDiagMs = Long.MIN_VALUE;
+        /** 上次扫描打开失败提示的时刻（{@link #OPEN_FAILURE_NOTICE_INTERVAL_MS} 节流）。 */
+        long lastOpenFailureScanMs = Long.MIN_VALUE;
         /** 每块方块的"上次请求快照"的单调毫秒时刻，避免每 tick 都发。 */
         final Map<BlockPos, Long> STATE_REQUESTED_AT =
             new ConcurrentHashMap<BlockPos, Long>();
@@ -199,26 +204,24 @@ public final class SpeakerPlayback {
     // ------------------------------------------------------------------ 对外查询
 
     /**
-     * 这一块"现在该播哪一首"：**优先服务端快照**（D.28）；没有快照，或快照已到但名单还没拼出当前曲目时，退回方块实体。
+     * 这一块"现在该播哪一首"：**只认服务端快照**（D.28）；没有快照、或快照已到但名单还没拼出
+     * 当前曲目时返回 null（等下一份快照 / 名单）。
      *
-     * <p>为什么要统一走这里：{@link #tickGroups} 建源与查询类接口必须用同一个曲目来源，若查询类
-     * 接口直接读方块实体，两处就会对不上——TE 的 NBT 同步会整份重置 / 晚到（D.21），表现为
-     * "引擎明明在响、状态行却说正在起播"，而且 {@link #positionMsOf} 拿不到声源。取曲目只留这一个入口。
+     * <p>为什么要统一走这里：{@link #tickGroups} 建源与查询类接口必须用同一个曲目来源。方块实体
+     * 的 NBT 同步会整份重置 / 晚到（D.21），而且客户端方块实体的 {@code tracks} 永远是空的
+     * （{@code getUpdateTag} 去掉 Tracks，客户端 {@code readFromNBT} 没有别的来源）——拿它兜底
+     * 恒为 null，只是白写一段永远不生效的路径还误记空组诊断（AUD-G-3 / G9-C6）。
      */
-    private static String currentTrackOf(BlockPos pos, SpeakerTileEntity tile) {
-        ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
-        return trackFrom(snapshot, tile == null ? null : tile.currentTrack());
+    private static String currentTrackOf(BlockPos pos) {
+        return trackFrom(ClientSpeakerCache.get(pos));
     }
 
     /**
-     * 曲目来源判定（纯逻辑，单测用）：有快照时只认快照——名单还没拼出来（{@code currentTrack()==null}）
-     * 返回 null 等名单，不退回可能被 NBT 整份重置的方块实体（G9-C6）；没有快照时才退回实体。
+     * 曲目来源判定（纯逻辑，单测用）：只认服务端快照——没有快照、或快照已到但名单还没拼出来
+     * （{@code currentTrack()==null}）都返回 null 等快照 / 名单，不退回方块实体（G9-C6 / AUD-G-3）。
      */
-    static String trackFrom(ClientSpeakerCache.Snapshot snapshot, String tileTrack) {
-        if (snapshot != null) {
-            return snapshot.currentTrack();
-        }
-        return tileTrack;
+    static String trackFrom(ClientSpeakerCache.Snapshot snapshot) {
+        return snapshot == null ? null : snapshot.currentTrack();
     }
 
     /** 按坐标取本机轴结论（界面用：自己从客户端世界拿方块实体）。 */
@@ -249,7 +252,7 @@ public final class SpeakerPlayback {
         facts.suspendedEsc = ClientSuspension.isSuspended(pos);
         EntityPlayer player = Minecraft.getMinecraft().player;
         facts.outOfRange = player != null && player.getDistanceSq(pos) > range * range;
-        String track = currentTrackOf(pos, tile);
+        String track = currentTrackOf(pos);
         facts.track = track;
         boolean hasTrack = track != null && !track.isEmpty();
         facts.filePresent = hasTrack && trackFile(track) != null;
@@ -288,7 +291,7 @@ public final class SpeakerPlayback {
         if (group == null || group.audio == null) {
             return -1L;
         }
-        return group.track.equals(currentTrackOf(pos, (SpeakerTileEntity) tile))
+        return group.track.equals(currentTrackOf(pos))
             ? group.enginePositionMs() : -1L;
     }
 
@@ -536,8 +539,9 @@ public final class SpeakerPlayback {
                 resolved.skippedSuspended++;
                 continue;
             }
-            // 曲目**优先取服务端快照**（PacketSpeakerState）：方块实体的 NBT 同步出现过
-            // "整份状态被重置"，不能拿它当播放依据。TE 只作为快照还没到时的兜底。
+            // 曲目**只取服务端快照**（PacketSpeakerState）：方块实体的 NBT 同步出现过
+            // "整份状态被重置"，而且客户端方块实体的 tracks 永远为空（getUpdateTag 去掉 Tracks，
+            // D.28），拿它兜底恒为 null。没有快照时等快照并节流重发 REQUEST_STATE（AUD-G-3）。
             ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
             if (snapshot != null) {
                 STATE.RESUME_PENDING.remove(pos);
@@ -550,7 +554,8 @@ public final class SpeakerPlayback {
                 //
                 // 若先按方块实体的列表从 0 起播、指望快照晚到再纠正，结果没人纠正：建源之后只按
                 // 本地时钟往前跑，快照晚到也不会 seek，于是有几率从 0 一直放到曲末，暂停再播才对齐。
-                // 宁可晚 1 秒出声，也不要错位一整首。
+                // 宁可晚 1 秒出声，也不要错位一整首。超时后不再退回方块实体（它的 tracks 恒为空，
+                // 兜底从来建不出源），只保持节流重发 REQUEST_STATE 等快照到达。
                 armSnapshotWait(pos, nowMs);
                 requestStateThrottled(pos, nowMs);
                 if (waitingForSnapshot(pos, nowMs)) {
@@ -558,7 +563,7 @@ public final class SpeakerPlayback {
                     continue;
                 }
             }
-            String track = currentTrackOf(pos, speaker);
+            String track = currentTrackOf(pos);
             if (track == null) {
                 // 名字一时查不到（名单正在重拉、方块实体那份被重置）**不等于歌没了**：
                 // 这一块还在播，就把手上这一路留着。拆掉的话要等下一份名单回来才能重建，
@@ -589,8 +594,8 @@ public final class SpeakerPlayback {
             if (awaitingStart) {
                 resolved.skippedStarting++;
             }
-            // 已播位置：**只认快照**（快照 + 本设备时钟累加）。等不到快照（等待超时兜底）才从 0 起；
-            // 快照晚到不会主动改现有声源，偏差由后续 5 秒对账纠正。
+            // 已播位置：**只认快照**（快照 + 本设备时钟累加）。没有快照就没有曲目名、也不会走到这里
+            // 建源（AUD-G-3 去掉了死的方块实体兜底）；快照晚到不会主动改现有声源，偏差由后续 5 秒对账纠正。
             long elapsedMs = snapshot != null ? snapshot.elapsedMs(nowMs) : 0L;
             long serverDurationMs = snapshot != null ? snapshot.durationMs : 0L;
             PlayMode mode = snapshot != null ? snapshot.mode : speaker.getMode();
@@ -655,7 +660,7 @@ public final class SpeakerPlayback {
      */
     private static void finishTickGroups(TickResolution resolved, long nowMs) {
         // 驱动之后才看：打开失败是这一 tick 的驱动里发生的
-        notifyOpenFailures();
+        notifyOpenFailures(nowMs);
 
         // 诊断：有方块在播、却一个组都没建起来——这是"点了播放没声音且日志空白"的唯一形态，
         // 每 2 秒最多一行，避免刷屏
@@ -680,7 +685,15 @@ public final class SpeakerPlayback {
      * <p><b>同一首 + 同一原因只提示一次</b>（{@link OpenFailureNotice}）：打开失败会按退避反复重试，
      * 每次都提示就是刷屏；原因变了（文件被换掉、内容换了）才再报一次。
      */
-    private static void notifyOpenFailures() {
+    private static void notifyOpenFailures(long nowMs) {
+        // AUD-C2-3：提示只是给玩家看一行聊天，不必每 tick 对每个失败组 stat 文件指纹；
+        // 每秒最多扫一次（换文件 / 补全后的提示最多晚 1 秒）。
+        if (STATE.lastOpenFailureScanMs != Long.MIN_VALUE
+            && nowMs >= STATE.lastOpenFailureScanMs
+            && nowMs - STATE.lastOpenFailureScanMs < OPEN_FAILURE_NOTICE_INTERVAL_MS) {
+            return;
+        }
+        STATE.lastOpenFailureScanMs = nowMs;
         for (SourceGroup group : STATE.GROUPS.values()) {
             LocalPlayability.Failure failure = group.openFailure();
             if (failure == null) {
@@ -826,7 +839,7 @@ public final class SpeakerPlayback {
         Long sentAt = STATE.SYNC_SENT_AT.get(pos);
         long ageMs = sentAt == null ? 0L : syncAgeMs(sentAt.longValue(), nowMs);
         long target = message.state() == PlaybackState.PLAYING
-            ? message.elapsedMs() + ageMs
+            ? saturatedAdd(message.elapsedMs(), ageMs)
             : message.elapsedMs();
         if (message.durationMs() > 0L) {
             target = Math.min(target, message.durationMs());
@@ -840,7 +853,7 @@ public final class SpeakerPlayback {
         Log.debug("对账 曲目「" + group.track + "」本机 " + enginePos
             + "ms 服务端 " + target + "ms 差 " + (target - enginePos) + "ms → " + plan.action());
         if (plan.action() == SeekPlan.Action.SKIP_FORWARD) {
-            group.pendingSkipMs += plan.skipMs();
+            group.pendingSkipMs = saturatedAdd(group.pendingSkipMs, plan.skipMs());
             return;
         }
         group.dispose();
@@ -970,6 +983,18 @@ public final class SpeakerPlayback {
         }
         STATE.RESUME_PENDING.put(pos, Long.valueOf(WAIT_EXPIRED));
         return false;
+    }
+
+    /**
+     * 饱和加法：两个非负长整相加溢出时钉在 {@link Long#MAX_VALUE}，绝不回绕成负数
+     * （AUD-N-1：回绕成负目标会被 {@link SeekPlan} 判成"本机超前"→ 重开声源）。
+     */
+    static long saturatedAdd(long a, long b) {
+        long sum = a + b;
+        if (((a ^ sum) & (b ^ sum)) < 0L) {
+            return a < 0L ? Long.MIN_VALUE : Long.MAX_VALUE;
+        }
+        return sum;
     }
 
     /** 经过的毫秒数：时钟倒退按 0，差值溢出饱和到 {@link Long#MAX_VALUE}。 */

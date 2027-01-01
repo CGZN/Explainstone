@@ -73,7 +73,7 @@ msg.explainstone.select.cleared=已清空列表
 msg.explainstone.number.usage_volume=用法：/es vol <0-100>
 msg.explainstone.number.usage_range=用法：/es range <8-48>
 msg.explainstone.number.not_int=要一个整数
-msg.explainstone.mode.usage=用法：/es mode <seq|repeat>
+msg.explainstone.mode.usage=用法：/es mode <seq|repeat|one>
 
 msg.explainstone.show.empty=列表为空。用 /es add <编号> 添加，/es add all 全部加入
 msg.explainstone.show.header=列表 %1$s 首（当前 = 「%2$s」）：
@@ -346,5 +346,6 @@ gui.explainstone.upload.confirm.yes.sp=仍然添加
 gui.explainstone.upload.confirm.no=取消
 msg.explainstone.upload.deleted_confirm=曾经删过这首：%1$s。确认要上传回去吗？
 msg.explainstone.upload.deleted_confirm_yes=[确认上传]
+msg.explainstone.upload.deleted_confirm_hint=请手动输入：/es upload %1$s confirm
 msg.explainstone.upload.deleted_canceled=已取消上传：%1$s（服务端删过这首）
 msg.explainstone.upload.deleted_canceled.sp=已取消添加：%1$s（曾经删过这首）

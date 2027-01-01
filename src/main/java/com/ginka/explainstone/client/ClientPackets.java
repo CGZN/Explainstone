@@ -145,8 +145,12 @@ public final class ClientPackets {
             @Override
             public void accept(IMessage message) {
                 PacketDeletedList list = (PacketDeletedList) message;
+                // 畸形 / 超限（AUD-C3-3）：记一行 WARN 并整份丢弃，客户端保留手上那份（比"收半份"安全）
+                if (dropMalformed("丢弃一份畸形的删除账本：", list.malformed())) {
+                    return;
+                }
                 if (list.version() < 0) {
-                    // 版本 -1 = 解析时判定超限/畸形，客户端保留手上那份（比"收半份"安全）
+                    // 版本 -1 = 解析时判定超限/畸形（旧路径兜底），同样保留手上那份
                     return;
                 }
                 DeletedMirror.accept(list.version(), list.ids());

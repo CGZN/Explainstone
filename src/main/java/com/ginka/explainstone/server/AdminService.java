@@ -182,14 +182,15 @@ public final class AdminService {
                 if (!result.ok) {
                     if (result.busy) {
                         reply(sender, "msg.explainstone.admin.adopt_busy");
+                        AuditLog.record(actor, action, AdminResult.FAILED, "busy");
+                    } else if (result.unreadable) {
+                        reply(sender, "msg.explainstone.admin.adopt_failed");
+                        AuditLog.record(actor, action, AdminResult.FAILED, "store-unreadable");
                     } else {
-                        reply(sender, result.unreadable
-                            ? "msg.explainstone.admin.adopt_failed"
-                            : "msg.explainstone.admin.adopt_not_needed");
+                        reply(sender, "msg.explainstone.admin.adopt_not_needed");
+                        // 正常空跑不是失败（AUD-S3-5）：与 purge / delete 的无可做记同一档 NOTHING_TO_DO（info）
+                        AuditLog.record(actor, action, AdminResult.NOTHING_TO_DO, "not-applicable");
                     }
-                    AuditLog.record(actor, action, AdminResult.FAILED,
-                        result.busy ? "busy"
-                            : (result.unreadable ? "store-unreadable" : "not-applicable"));
                     return;
                 }
                 reply(sender, "msg.explainstone.admin.adopt", result.adopted, result.dropped,

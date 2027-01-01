@@ -1,6 +1,7 @@
 package com.ginka.explainstone.server;
 
 import com.ginka.explainstone.net.PacketSpeakerAction;
+import com.ginka.explainstone.net.SpeakerActionFragmentHandler;
 import com.ginka.explainstone.util.Log;
 
 /**
@@ -96,6 +97,13 @@ public final class ServerState {
             public void run() {
                 // 上一个世界点过重扫 / 认领的 10 秒冷却，不该拦新存档里的同一操作
                 PacketSpeakerAction.resetHeavyActionThrottle();
+            }
+        });
+        resetQuietly("speaker action fragments", new Runnable() {
+            @Override
+            public void run() {
+                // 上一个世界没收齐的动作分片（G15-1）不能带进新存档
+                SpeakerActionFragmentHandler.reset();
             }
         });
         Log.info("server state reset (stopping)");

@@ -17,8 +17,9 @@ import com.ginka.explainstone.media.TrackOwner;
  * 实体在但索引没更新）。这里只放四条路径共用的判定与补偿本体；各路径自己的结果码、
  * 日志关键字与落盘时机仍留在调用点，差异显式可见。
  *
- * <p>线程：全部在持有 {@code CatalogStore.class} 锁时调用（与 {@link CatalogRegistry} /
- * {@link CatalogAdoption} 同一前提）；后台哈希 / 上传收尾只把结果交回主线程，不在后台调本类。
+ * <p>线程：每个方法都在 {@code CatalogStore.class} 类锁内完成（调用方已持有时可重入），
+ * 与读线程的索引查询用同一把锁，避免读写并发；后台哈希 / 上传收尾只把结果交回主线程，
+ * 不在后台调本类。
  */
 final class CatalogWrites {
 
@@ -53,7 +54,9 @@ final class CatalogWrites {
 
     /** 目录里是否已有这个 id；只给认领这类先按 id 判存在性的路径用。 */
     static boolean known(TrackId id) {
-        return id != null && IndexLedger.CATALOG.entry(id) != null;
+        synchronized (CatalogStore.class) {
+            return id != null && IndexLedger.CATALOG.entry(id) != null;
+        }
     }
 
     /**
@@ -63,16 +66,18 @@ final class CatalogWrites {
      * 判定本身只有这一份；调用方只负责把自己的结果码翻译出来。
      */
     static State decide(TrackId id, String name) {
-        TrackEntry existing = id == null ? null : IndexLedger.CATALOG.entry(id);
-        if (existing != null) {
-            return existing.name().equals(name)
-                ? State.ALREADY_PRESENT : State.SAME_CONTENT_OTHER_NAME;
+        synchronized (CatalogStore.class) {
+            TrackEntry existing = id == null ? null : IndexLedger.CATALOG.entry(id);
+            if (existing != null) {
+                return existing.name().equals(name)
+                    ? State.ALREADY_PRESENT : State.SAME_CONTENT_OTHER_NAME;
+            }
+            TrackId owner = name == null ? null : IndexLedger.CATALOG.resolveName(name);
+            if (owner != null && !owner.equals(id)) {
+                return State.NAME_TAKEN;
+            }
+            return State.NEW;
         }
-        TrackId owner = name == null ? null : IndexLedger.CATALOG.resolveName(name);
-        if (owner != null && !owner.equals(id)) {
-            return State.NAME_TAKEN;
-        }
-        return State.NEW;
     }
 
     /**
@@ -85,20 +90,22 @@ final class CatalogWrites {
      * @param mayDelete 本次写入是否真的移出 / 落成了这份实体（例如上传收尾的 `movedTarget`）
      */
     static Rollback rollbackEntity(TrackId id, boolean mayDelete) {
-        if (id == null) {
-            return Rollback.ABSENT;
+        synchronized (CatalogStore.class) {
+            if (id == null) {
+                return Rollback.ABSENT;
+            }
+            File entity = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
+            if (!entity.isFile()) {
+                return Rollback.ABSENT;
+            }
+            if (IndexLedger.CATALOG.entry(id) != null) {
+                return Rollback.KEPT_REFERENCED;
+            }
+            if (!mayDelete) {
+                return Rollback.KEPT_NOT_OWNED;
+            }
+            return entity.delete() ? Rollback.DELETED : Rollback.FAILED;
         }
-        File entity = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
-        if (!entity.isFile()) {
-            return Rollback.ABSENT;
-        }
-        if (IndexLedger.CATALOG.entry(id) != null) {
-            return Rollback.KEPT_REFERENCED;
-        }
-        if (!mayDelete) {
-            return Rollback.KEPT_NOT_OWNED;
-        }
-        return entity.delete() ? Rollback.DELETED : Rollback.FAILED;
     }
 
     /**
@@ -109,25 +116,27 @@ final class CatalogWrites {
      * 仍由调用方显式处理（三条删除路径的记录口径不同）。
      */
     static void unlink(TrackId id, String primaryName) {
-        if (id == null) {
-            return;
+        synchronized (CatalogStore.class) {
+            if (id == null) {
+                return;
+            }
+            List<String> names = new ArrayList<String>(IndexLedger.namesOf(id));
+            TrackEntry existing = IndexLedger.CATALOG.entry(id);
+            if (existing != null && !names.contains(existing.name())) {
+                names.add(existing.name());
+            }
+            if (primaryName != null && !names.contains(primaryName)) {
+                names.add(primaryName);
+            }
+            IndexLedger.CATALOG.remove(id);
+            CatalogMediaProbe.SERVER_DURATIONS.remove(id);
+            for (int i = 0; i < names.size(); i++) {
+                String name = names.get(i);
+                IndexLedger.IDS.remove(name);
+                IndexLedger.MTIME.remove(name);
+            }
+            IndexLedger.OWNERS.remove(id);
         }
-        List<String> names = new ArrayList<String>(IndexLedger.namesOf(id));
-        TrackEntry existing = IndexLedger.CATALOG.entry(id);
-        if (existing != null && !names.contains(existing.name())) {
-            names.add(existing.name());
-        }
-        if (primaryName != null && !names.contains(primaryName)) {
-            names.add(primaryName);
-        }
-        IndexLedger.CATALOG.remove(id);
-        CatalogMediaProbe.SERVER_DURATIONS.remove(id);
-        for (int i = 0; i < names.size(); i++) {
-            String name = names.get(i);
-            IndexLedger.IDS.remove(name);
-            IndexLedger.MTIME.remove(name);
-        }
-        IndexLedger.OWNERS.remove(id);
     }
 
     /**
@@ -142,15 +151,17 @@ final class CatalogWrites {
      */
     static void commitAdded(String name, TrackId id, long mtimeMs, boolean writeMtime,
                             TrackOwner owner, boolean ownerIfAbsent) {
-        IndexLedger.IDS.put(name, id);
-        if (writeMtime) {
-            IndexLedger.MTIME.put(name, Long.valueOf(mtimeMs));
+        synchronized (CatalogStore.class) {
+            IndexLedger.IDS.put(name, id);
+            if (writeMtime) {
+                IndexLedger.MTIME.put(name, Long.valueOf(mtimeMs));
+            }
+            if (owner != null && (!ownerIfAbsent || !IndexLedger.OWNERS.containsKey(id))) {
+                IndexLedger.OWNERS.put(id, owner);
+            }
+            IndexLedger.bump();
+            CatalogPersistence.dirty = true;
+            IndexLedger.mark(id);
         }
-        if (owner != null && (!ownerIfAbsent || !IndexLedger.OWNERS.containsKey(id))) {
-            IndexLedger.OWNERS.put(id, owner);
-        }
-        IndexLedger.bump();
-        CatalogPersistence.dirty = true;
-        IndexLedger.mark(id);
     }
 }

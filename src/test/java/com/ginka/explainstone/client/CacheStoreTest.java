@@ -433,9 +433,14 @@ public class CacheStoreTest {
             e.io.remove(0).run();
             assertTrue(part.isFile());
             long before = CacheStore.epoch();
+            TrackId other = idOf(pattern(32, 9, 9));
+            long otherEpoch = CacheStore.begin(82L, other);
 
             CacheStore.refetch(id);
-            assertTrue(CacheStore.epoch() > before);
+            assertEquals("refetch 只撤销该 id，不推进全局代次（其它 id 的任务不受影响）",
+                before, CacheStore.epoch());
+            assertEquals(otherEpoch, CacheStore.epoch());
+            assertTrue("其它 id 的所有权保留", CacheStore.owns(82L, other));
             assertEquals(-1L, CacheStore.begin(81L, id));
             assertEquals(1, e.io.size());
             e.io.remove(0).run();

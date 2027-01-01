@@ -73,6 +73,15 @@ final class SourceGroup {
     private String openFailKey;
     private int openFailures;
     private long openRetryAtMs;
+    /**
+     * 冷却判定用的文件指纹缓存（AUD-C2-3）：每 tick 都调 {@link #openCoolingDown} 时，
+     * 同一秒内复用上次 stat 的指纹，避免失败组每 tick 2 次 {@code length()/lastModified()}。
+     * 调用方给的 {@code nowMs} 倒退（单测假时钟）时不复用、强制重取，保证"换文件立即失效"可断言。
+     */
+    private String openCoolKey;
+    private long openCoolAtMs;
+    /** 指纹缓存有效期（毫秒）。 */
+    private static final long OPEN_COOL_KEY_TTL_MS = 1000L;
 
     /**
      * 对账判了 {@code RESTART_AND_SKIP} 之后记下的"该从哪起播"（毫秒）。
@@ -137,6 +146,8 @@ final class SourceGroup {
         openFailKey = null;
         openFailures = 0;
         openRetryAtMs = 0L;
+        openCoolKey = null;
+        openCoolAtMs = 0L;
         elapsedMs = 0L;
         requestSeek(0L, nowMs);
     }
@@ -145,7 +156,19 @@ final class SourceGroup {
 
     /** 现在是不是还在"打开失败"的冷却里（同一份文件、未到重试时刻）。 */
     boolean openCoolingDown(long nowMs) {
-        if (openFailKey == null || !openFailKey.equals(fileKey())) {
+        if (openFailKey == null) {
+            return false;
+        }
+        String key;
+        if (openCoolKey != null && nowMs >= openCoolAtMs
+            && nowMs - openCoolAtMs < OPEN_COOL_KEY_TTL_MS) {
+            key = openCoolKey;
+        } else {
+            key = fileKey();
+            openCoolKey = key;
+            openCoolAtMs = nowMs;
+        }
+        if (!openFailKey.equals(key)) {
             return false;
         }
         return nowMs < openRetryAtMs;
@@ -158,6 +181,8 @@ final class SourceGroup {
             openFailKey = key;
             openFailures = 0;
         }
+        openCoolKey = key;
+        openCoolAtMs = nowMs;
         openFailures++;
         openRetryAtMs = nowMs + RetryBackoff.delayTicks(openFailures) * 50L;
     }
@@ -198,6 +223,8 @@ final class SourceGroup {
         openFailKey = null;
         openFailures = 0;
         openRetryAtMs = 0L;
+        openCoolKey = null;
+        openCoolAtMs = 0L;
         clearOpenFailure();
     }
 

@@ -313,6 +313,50 @@ public final class TrackLibrary {
         }
     }
 
+    /** 后台复查一批 id 后回主线程的回调（AUD-C2-2 的周期性复查）。 */
+    interface PlayableIdSink {
+        void accept(TrackId id, boolean playable);
+    }
+
+    /**
+     * 后台复查一批 id 的可播性（只读磁盘，跑在 {@code explainstone-stat} 线程），
+     * 结果逐项回客户端主线程交给 {@code sink}；调用方（{@link FileFetcher}）不在主线程做 stat。
+     */
+    static void recheckPlayableIds(Collection<TrackId> ids, final PlayableIdSink sink) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        final List<TrackId> snapshot = new ArrayList<TrackId>(ids);
+        ClientThreads.execute(STATE.statter, new Runnable() {
+            @Override
+            public void run() {
+                final List<TrackId> yes = new ArrayList<TrackId>();
+                final List<TrackId> no = new ArrayList<TrackId>();
+                for (TrackId id : snapshot) {
+                    if (hasPlayable(id)) {
+                        yes.add(id);
+                    } else {
+                        no.add(id);
+                    }
+                }
+                if (sink == null) {
+                    return;
+                }
+                ClientThreads.postToMain(new Runnable() {
+                    @Override
+                    public void run() {
+                        for (TrackId id : yes) {
+                            sink.accept(id, true);
+                        }
+                        for (TrackId id : no) {
+                            sink.accept(id, false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     /** 一次"能不能播"的结果。 */
     private static final class Playable {
         final boolean playable;

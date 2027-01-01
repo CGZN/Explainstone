@@ -205,7 +205,10 @@ final class CatalogAdmission {
 
         /** 含本次新增后的预计已用字节（日志 / 回执的 bytes= 同口径）。 */
         final long usedBytes;
-        /** 含本次新增后的预计曲目数（日志 / 回执的 tracks= 同口径）。 */
+        /**
+         * 含本次新增后的预计曲目数（日志 tracks= 同口径）；
+         * 回执 {@code QUOTA_TRACKS} 的 firstNumber 按协议传<b>已有数量</b>（即 {@code usedTracks - 1}）。
+         */
         final int usedTracks;
         private final UploadQuota.Verdict verdict;
 

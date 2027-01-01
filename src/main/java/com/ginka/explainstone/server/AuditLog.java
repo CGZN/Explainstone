@@ -1,5 +1,7 @@
 package com.ginka.explainstone.server;
 
+import java.util.Locale;
+
 import com.ginka.explainstone.logic.AdminAction;
 import com.ginka.explainstone.logic.AdminResult;
 import com.ginka.explainstone.util.Log;
@@ -33,7 +35,7 @@ public final class AuditLog {
     public static void record(String actor, AdminAction action, AdminResult result, String detail) {
         String line = "admin actor=" + clean(actor, 40)
             + " action=" + (action == null ? "unknown" : action.id())
-            + " result=" + (result == null ? "unknown" : result.name().toLowerCase())
+            + " result=" + (result == null ? "unknown" : result.name().toLowerCase(Locale.ROOT))
             + " detail=" + clean(detail, MAX_DETAIL);
         // 拒绝了谁 / 失败了 → warn（与 Log 的级别口径一致：拒绝是"请求没做成"，要能一眼筛出来）；
         // 正常完成与"要再确认" → info

@@ -664,7 +664,10 @@ public final class LocalAudioIndex {
                 if (putRelation(server, name, next)) {
                     changed = true;
                 }
-            } else if (freshAnswer && existing.state() == State.PENDING) {
+            } else if (freshAnswer && (existing.state() == State.PENDING
+                || existing.state() == State.NEED_RENAME)) {
+                // 冲突已消失（freshAnswer 完整快照里既无同名也无同 sha）：PENDING 与 NEED_RENAME
+                // 都回落 UNSENT（AUD-C1-1 / L-1），不再长期卡在「需改名」。
                 Relation next = new Relation(server, name, sha1, State.UNSENT, "", false, "");
                 if (putRelation(server, name, next)) {
                     changed = true;

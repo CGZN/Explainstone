@@ -252,102 +252,109 @@ final class CatalogRegistry {
      * 一次导入的目录次序确定（理由见 {@link HashPipeline}）。
      */
     private static void applyHashed(HashPipeline.Result done) {
-        if (done.sourceChanged) {
-            // 读取期间 / 落成后源文件就变了：结果可能是旧内容或半截内容，不能登记
-            if (CatalogWrites.rollbackEntity(done.id, true) == CatalogWrites.Rollback.FAILED) {
-                Log.warn("orphan entity kept (locked): " + done.id.hex() + ".ogg");
+        synchronized (CatalogStore.class) {
+            if (done.sourceChanged) {
+                // 读取期间 / 落成后源文件就变了：结果可能是旧内容或半截内容，不能登记。
+                // 只回滚本次哈希真正落成的实体：目标本来就有别的在途路径放好的同内容时不能删（AUD-S1-1）
+                if (CatalogWrites.rollbackEntity(done.id, done.ownedEntity) == CatalogWrites.Rollback.FAILED) {
+                    Log.warn("orphan entity kept (locked): " + done.id.hex() + ".ogg");
+                }
+                IndexLedger.MTIME.remove(done.name);
+                CatalogStore.HASH.enqueue(done.name);
+                Log.warn("hash source changed name=" + done.name
+                    + " id=" + (done.id == null ? "-" : done.id.shortHex())
+                    + " bytes=" + done.lengthBytes + " mtime=" + done.mtimeMs);
+                return;
             }
-            IndexLedger.MTIME.remove(done.name);
-            CatalogStore.HASH.enqueue(done.name);
-            Log.warn("hash source changed name=" + done.name
-                + " id=" + (done.id == null ? "-" : done.id.shortHex())
-                + " bytes=" + done.lengthBytes + " mtime=" + done.mtimeMs);
-            return;
-        }
-        if (done.error != null) {
-            // 还没算出 id 的失败才记时间防重复重试；已经算出内容 id（实体可能已落盘）的失败不记，
-            // 否则之后扫描会因 "大小与 mtime 没变" 永远跳过这首，条目永远登记不上（G.8 A2）
+            if (done.error != null) {
+                // 还没算出 id 的失败才记时间防重复重试；已经算出内容 id（实体可能已落盘）的失败不记，
+                // 否则之后扫描会因 "大小与 mtime 没变" 永远跳过这首，条目永远登记不上（G.8 A2）
+                if (done.id == null) {
+                    IndexLedger.MTIME.put(done.name, Long.valueOf(done.mtimeMs));
+                }
+                Log.error("hash failed name=" + done.name, done.error);
+                return;
+            }
             if (done.id == null) {
-                IndexLedger.MTIME.put(done.name, Long.valueOf(done.mtimeMs));
+                // 文件在排队与读取之间消失了：当它没出现过，等下一轮扫描重新发现
+                IndexLedger.MTIME.remove(done.name);
+                return;
             }
-            Log.error("hash failed name=" + done.name, done.error);
-            return;
-        }
-        if (done.id == null) {
-            // 文件在排队与读取之间消失了：当它没出现过，等下一轮扫描重新发现
-            IndexLedger.MTIME.remove(done.name);
-            return;
-        }
-        if (done.notAudio) {
-            // 内容**确定**不是可播音频（页头里没有 Vorbis / Opus）：不登记，也不留实体。
-            // 判据与上传、认领同一条（投放口策略收在 CatalogAdmission，判据在 {@code logic/AdmissionRules}）：
-            // 三处口径一致，坏内容才不会从投放口溜进共享曲库，让每个客户端都白等一次。
-            //
-            // **原件留在投放口里**：服务端不替人删文件；要挪走或删掉由管理员自己决定。
-            // 也不写 MTIME：文件没变的话下一轮扫描的指纹不变，不会再排一遍队。
-            if (CatalogWrites.rollbackEntity(done.id, true) == CatalogWrites.Rollback.FAILED) {
-                Log.warn("orphan entity kept (locked): " + done.id.hex() + ".ogg");
+            if (done.notAudio) {
+                // 内容**确定**不是可播音频（页头里没有 Vorbis / Opus）：不登记，也不留实体。
+                // 判据与上传、认领同一条（投放口策略收在 CatalogAdmission，判据在 {@code logic/AdmissionRules}）：
+                // 三处口径一致，坏内容才不会从投放口溜进共享曲库，让每个客户端都白等一次。
+                //
+                // **原件留在投放口里**：服务端不替人删文件；要挪走或删掉由管理员自己决定。
+                // 也不写 MTIME：文件没变的话下一轮扫描的指纹不变，不会再排一遍队。
+                if (CatalogWrites.rollbackEntity(done.id, done.ownedEntity) == CatalogWrites.Rollback.FAILED) {
+                    Log.warn("orphan entity kept (locked): " + done.id.hex() + ".ogg");
+                }
+                Log.warn("catalog reject name=" + done.name + " id=" + done.id.shortHex()
+                    + " why=not-ogg bytes=" + done.lengthBytes
+                    + "（内容不是可播的 Ogg 音频；投放口原件保留，请自行处理）");
+                return;
             }
-            Log.warn("catalog reject name=" + done.name + " id=" + done.id.shortHex()
-                + " why=not-ogg bytes=" + done.lengthBytes
-                + "（内容不是可播的 Ogg 音频；投放口原件保留，请自行处理）");
-            return;
+            register(done.name, new File(CatalogStore.musicDir(), done.name), done.id,
+                done.lengthBytes, done.mtimeMs, done.codec, done.durationMs, done.ownedEntity);
         }
-        register(done.name, new File(CatalogStore.musicDir(), done.name), done.id,
-            done.lengthBytes, done.mtimeMs, done.codec, done.durationMs);
     }
 
     private static void register(String name, File source, TrackId id, long lengthBytes,
-                                 long mtimeMs, Codec codec, long durationMs) {
-        if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs)) {
+                                 long mtimeMs, Codec codec, long durationMs, boolean ownedEntity) {
+        if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs, ownedEntity)) {
             return;
         }
         File target = new File(CatalogStore.audioDir(), id.hex() + ".ogg");
         if (!target.isFile()) {
             // settle 与登记之间实体被移走 / 删掉了：不在 tick 线程同步整文件复制（最长 32 MiB 会阻塞
             // tick 与所有 CatalogStore 同步入口），清掉旧时间戳后重新排队由后台哈希线程再落实体（G9-S11）
-            IndexLedger.MTIME.remove(name);
-            CatalogStore.HASH.enqueue(name);
+            synchronized (CatalogStore.class) {
+                IndexLedger.MTIME.remove(name);
+                CatalogStore.HASH.enqueue(name);
+            }
             Log.warn("catalog register entity missing name=" + name
                 + " id=" + id.shortHex() + " (requeued)");
             return;
         }
         // 登记前再复核一次源文件快照：不一致就回滚实体并重新入队
-        if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs)) {
+        if (!sourceMatchesSnapshot(name, source, id, lengthBytes, mtimeMs, ownedEntity)) {
             return;
         }
-        // **同一份内容换个名字出现：扫描不替玩家改名**（实测踩到过：把一首歌拷成副本，
-        // 目录里原本那首会被"改名"成副本名，引用旧名字的方块全变"缺失"）。
-        // 改名只由上传触发（那是玩家的显式声明）；扫描只负责"发现新文件"。
-        if (sameContentOtherName(name, id, mtimeMs)) {
-            return;
-        }
-        evictSameName(name, id);
-        // 编码 / 时长由哈希线程从落好的实体页头解析（{@link HashPipeline}），主线程不再为每首新曲目读盘；
-        // 时长仍从同一份文件的 Ogg 页头/granule 算出来，不依赖客户端上报。
-        CatalogMediaProbe.SERVER_DURATIONS.put(id, Long.valueOf(durationMs));
-        long parsedDuration = durationMs;
-        TrackEntry entry = new TrackEntry(id, name, lengthBytes,
-            parsedDuration > 0L ? parsedDuration : durationOf(id), codec);
-        TrackCatalog.AddResult result = IndexLedger.CATALOG.add(entry);
-        switch (result) {
-            case ADDED:
-            case RENAMED:
-                settleAdded(entry, name, id, mtimeMs);
-                break;
-            case ALREADY_PRESENT:
-                settleAlreadyPresent(name, id, mtimeMs);
-                // 旧索引里可能留着客户端写坏的时长（例如 30 分钟上限）：重扫到这份文件时
-                // 用页头算出的权威值改正（涨版本号与落盘由 correctDuration 处理）
-                CatalogMediaProbe.correctDuration(id, name, parsedDuration, false);
-                break;
-            case NAME_TAKEN:
-                // 两个不同内容抢同一个名字：保留先来的，拒后来的（决策 O：名字全局唯一）
-                Log.warn("catalog reject name=" + name
-                    + " id=" + id.shortHex() + " (name taken)");
-                break;
-            default:
-                break;
+        synchronized (CatalogStore.class) {
+            // **同一份内容换个名字出现：扫描不替玩家改名**（实测踩到过：把一首歌拷成副本，
+            // 目录里原本那首会被"改名"成副本名，引用旧名字的方块全变"缺失"）。
+            // 改名只由上传触发（那是玩家的显式声明）；扫描只负责"发现新文件"。
+            if (sameContentOtherName(name, id, mtimeMs)) {
+                return;
+            }
+            evictSameName(name, id);
+            // 编码 / 时长由哈希线程从落好的实体页头解析（{@link HashPipeline}），主线程不再为每首新曲目读盘；
+            // 时长仍从同一份文件的 Ogg 页头/granule 算出来，不依赖客户端上报。
+            CatalogMediaProbe.SERVER_DURATIONS.put(id, Long.valueOf(durationMs));
+            long parsedDuration = durationMs;
+            TrackEntry entry = new TrackEntry(id, name, lengthBytes,
+                parsedDuration > 0L ? parsedDuration : durationOf(id), codec);
+            TrackCatalog.AddResult result = IndexLedger.CATALOG.add(entry);
+            switch (result) {
+                case ADDED:
+                case RENAMED:
+                    settleAdded(entry, name, id, mtimeMs);
+                    break;
+                case ALREADY_PRESENT:
+                    settleAlreadyPresent(name, id, mtimeMs);
+                    // 旧索引里可能留着客户端写坏的时长（例如 30 分钟上限）：重扫到这份文件时
+                    // 用页头算出的权威值改正（涨版本号与落盘由 correctDuration 处理）
+                    CatalogMediaProbe.correctDuration(id, name, parsedDuration, false);
+                    break;
+                case NAME_TAKEN:
+                    // 两个不同内容抢同一个名字：保留先来的，拒后来的（决策 O：名字全局唯一）
+                    Log.warn("catalog reject name=" + name
+                        + " id=" + id.shortHex() + " (name taken)");
+                    break;
+                default:
+                    break;
+            }
         }
     }
 
@@ -396,56 +403,58 @@ final class CatalogRegistry {
                                                                String ownerUuid, long addedAt,
                                                                boolean freshContent, boolean known,
                                                                Codec codec, long knownDurationMs) {
-        if (id == null || name == null) {
-            return TrackCatalog.AddResult.NAME_TAKEN;
+        synchronized (CatalogStore.class) {
+            if (id == null || name == null) {
+                return TrackCatalog.AddResult.NAME_TAKEN;
+            }
+            CatalogWrites.State state = CatalogWrites.decide(id, name);
+            if (state == CatalogWrites.State.ALREADY_PRESENT
+                || state == CatalogWrites.State.SAME_CONTENT_OTHER_NAME) {
+                TrackEntry existing = IndexLedger.CATALOG.entry(id);
+                Log.debug("catalog upload dup id=" + id.shortHex()
+                    + " name=" + name + " already known as " + existing.name());
+                return TrackCatalog.AddResult.ALREADY_PRESENT;
+            }
+            if (state == CatalogWrites.State.NAME_TAKEN) {
+                Log.warn("catalog upload reject name=" + name
+                    + " id=" + id.shortHex() + " (name taken)");
+                return TrackCatalog.AddResult.NAME_TAKEN;
+            }
+            // 时长从刚落到 store/ 的实体页头算（不是客户端在 DONE 里声明的）；
+            // 上传通道不信任客户端的任何声明，和编码一样只认磁盘上的字节。
+            long parsedDuration;
+            Codec usedCodec;
+            if (known) {
+                parsedDuration = knownDurationMs;
+                usedCodec = codec == null ? Codec.UNKNOWN : codec;
+                // 后台已读过实体页头：把结果放进同一份缓存，后续 REPORT_DURATION / 同步入口不再读盘
+                CatalogMediaProbe.SERVER_DURATIONS.put(id, Long.valueOf(parsedDuration));
+            } else {
+                parsedDuration = serverDurationOf(id, new File(CatalogStore.audioDir(), id.hex() + ".ogg"));
+                usedCodec = codecOf(id);
+            }
+            TrackCatalog.AddResult result = IndexLedger.CATALOG.add(new TrackEntry(id, name, sizeBytes,
+                parsedDuration, usedCodec));
+            if (result == TrackCatalog.AddResult.ADDED || result == TrackCatalog.AddResult.RENAMED) {
+                // 上传历史从这里开始记（U12）：latest.log 会轮转，旧账留不住，历史文件不会。
+                // 先记 uploaded，再让 forgetDeleted 补 reregistered（这份内容删过又回来时才有）
+                HistoryLog.record(id, History.Kind.UPLOADED, name, ownerName);
+                // 只有"三处都为空"的提交才写归属：盘上还有残留时，这份内容不是他带来的，
+                // 写了他的名字就会把别人的内容算进他的配额（见 SubmissionRule）
+                CatalogWrites.commitAdded(name, id, 0L, false,
+                    freshContent ? new TrackOwner(ownerName, ownerUuid, addedAt) : null, false);
+                forgetDeleted(id, name, ownerName, true);
+                CatalogStore.saveHistoryNow();
+                CatalogStore.saveIndexNow();
+                // 字段名一律 ASCII：控制台是平台编码（中文 Windows = GBK），中文 grep 不到（附录 C.34）
+                Log.info("catalog upload name=" + name + " id=" + id.shortHex()
+                    + " by=" + ownerName + " bytes=" + sizeBytes
+                    + " owner=" + (freshContent ? "new" : "kept")
+                    + " codec=" + IndexLedger.CATALOG.entry(id).codec().name() + " version=" + IndexLedger.version()
+                    + " tracks=" + IndexLedger.CATALOG.size());
+            }
+            return result;
         }
-        CatalogWrites.State state = CatalogWrites.decide(id, name);
-        if (state == CatalogWrites.State.ALREADY_PRESENT
-            || state == CatalogWrites.State.SAME_CONTENT_OTHER_NAME) {
-            TrackEntry existing = IndexLedger.CATALOG.entry(id);
-            Log.debug("catalog upload dup id=" + id.shortHex()
-                + " name=" + name + " already known as " + existing.name());
-            return TrackCatalog.AddResult.ALREADY_PRESENT;
-        }
-        if (state == CatalogWrites.State.NAME_TAKEN) {
-            Log.warn("catalog upload reject name=" + name
-                + " id=" + id.shortHex() + " (name taken)");
-            return TrackCatalog.AddResult.NAME_TAKEN;
-        }
-        // 时长从刚落到 store/ 的实体页头算（不是客户端在 DONE 里声明的）；
-        // 上传通道不信任客户端的任何声明，和编码一样只认磁盘上的字节。
-        long parsedDuration;
-        Codec usedCodec;
-        if (known) {
-            parsedDuration = knownDurationMs;
-            usedCodec = codec == null ? Codec.UNKNOWN : codec;
-            // 后台已读过实体页头：把结果放进同一份缓存，后续 REPORT_DURATION / 同步入口不再读盘
-            CatalogMediaProbe.SERVER_DURATIONS.put(id, Long.valueOf(parsedDuration));
-        } else {
-            parsedDuration = serverDurationOf(id, new File(CatalogStore.audioDir(), id.hex() + ".ogg"));
-            usedCodec = codecOf(id);
-        }
-        TrackCatalog.AddResult result = IndexLedger.CATALOG.add(new TrackEntry(id, name, sizeBytes,
-            parsedDuration, usedCodec));
-        if (result == TrackCatalog.AddResult.ADDED || result == TrackCatalog.AddResult.RENAMED) {
-            // 上传历史从这里开始记（U12）：latest.log 会轮转，旧账留不住，历史文件不会。
-            // 先记 uploaded，再让 forgetDeleted 补 reregistered（这份内容删过又回来时才有）
-            HistoryLog.record(id, History.Kind.UPLOADED, name, ownerName);
-            // 只有"三处都为空"的提交才写归属：盘上还有残留时，这份内容不是他带来的，
-            // 写了他的名字就会把别人的内容算进他的配额（见 SubmissionRule）
-            CatalogWrites.commitAdded(name, id, 0L, false,
-                freshContent ? new TrackOwner(ownerName, ownerUuid, addedAt) : null, false);
-            forgetDeleted(id, name, ownerName, true);
-            CatalogStore.saveHistoryNow();
-            CatalogStore.saveIndexNow();
-            // 字段名一律 ASCII：控制台是平台编码（中文 Windows = GBK），中文 grep 不到（附录 C.34）
-            Log.info("catalog upload name=" + name + " id=" + id.shortHex()
-                + " by=" + ownerName + " bytes=" + sizeBytes
-                + " owner=" + (freshContent ? "new" : "kept")
-                + " codec=" + IndexLedger.CATALOG.entry(id).codec().name() + " version=" + IndexLedger.version()
-                + " tracks=" + IndexLedger.CATALOG.size());
-        }
-        return result;
     }
 
     /**
@@ -456,16 +465,19 @@ final class CatalogRegistry {
      * 这里统一回滚未登记实体、清掉旧 MTIME 并把名字重新排入哈希队列。
      */
     private static boolean sourceMatchesSnapshot(String name, File source, TrackId id,
-                                                 long lengthBytes, long mtimeMs) {
+                                                 long lengthBytes, long mtimeMs,
+                                                 boolean ownedEntity) {
         if (source.isFile() && source.length() == lengthBytes
             && source.lastModified() == mtimeMs) {
             return true;
         }
-        if (CatalogWrites.rollbackEntity(id, true) == CatalogWrites.Rollback.FAILED) {
+        if (CatalogWrites.rollbackEntity(id, ownedEntity) == CatalogWrites.Rollback.FAILED) {
             Log.warn("orphan entity kept (locked): " + id.hex() + ".ogg");
         }
-        IndexLedger.MTIME.remove(name);
-        CatalogStore.HASH.enqueue(name);
+        synchronized (CatalogStore.class) {
+            IndexLedger.MTIME.remove(name);
+            CatalogStore.HASH.enqueue(name);
+        }
         Log.warn("hash source changed before register name=" + name
             + " id=" + id.shortHex()
             + " snapshot=" + lengthBytes + "/" + mtimeMs
@@ -520,15 +532,17 @@ final class CatalogRegistry {
      * 这样引用新名字的方块也能解析到同一个 id；列表里显示的仍是第一次登记的那个名字。
      */
     static boolean sameContentOtherName(String name, TrackId id, long mtimeMs) {
-        if (CatalogWrites.decide(id, name) != CatalogWrites.State.SAME_CONTENT_OTHER_NAME) {
-            return false;
+        synchronized (CatalogStore.class) {
+            if (CatalogWrites.decide(id, name) != CatalogWrites.State.SAME_CONTENT_OTHER_NAME) {
+                return false;
+            }
+            TrackEntry sameContent = IndexLedger.CATALOG.entry(id);
+            IndexLedger.IDS.put(name, id);
+            IndexLedger.MTIME.put(name, Long.valueOf(mtimeMs));
+            Log.debug("catalog dup name=" + name + " id=" + id.shortHex()
+                + " already known as " + sameContent.name() + " (ignored)");
+            return true;
         }
-        TrackEntry sameContent = IndexLedger.CATALOG.entry(id);
-        IndexLedger.IDS.put(name, id);
-        IndexLedger.MTIME.put(name, Long.valueOf(mtimeMs));
-        Log.debug("catalog dup name=" + name + " id=" + id.shortHex()
-            + " already known as " + sameContent.name() + " (ignored)");
-        return true;
     }
 
     /**
@@ -541,22 +555,24 @@ final class CatalogRegistry {
      * 不记的话这首的时间线就断在"上传"上，看不出它是被顶掉还是自己没的。
      */
     static void evictSameName(String name, TrackId id) {
-        TrackId previous = IndexLedger.CATALOG.resolveName(name);
-        if (previous == null || previous.equals(id)) {
-            return;
+        synchronized (CatalogStore.class) {
+            TrackId previous = IndexLedger.CATALOG.resolveName(name);
+            if (previous == null || previous.equals(id)) {
+                return;
+            }
+            CatalogWrites.unlink(previous, name);
+            // 旧 id 从列表里消失了：追加写要把它编成一条 `del`，否则重启后它会"复活"
+            IndexLedger.mark(previous);
+            // 一个 id 只对应一个名字，所以"名字被顶掉"之后这个 id 就成了孤儿。
+            // 不删的话，每次"修好文件再传一遍"都会在 store/ 里留一份几十兆的垃圾。
+            if (CatalogWrites.rollbackEntity(previous, true) == CatalogWrites.Rollback.FAILED) {
+                Log.warn("orphan entity kept (locked): " + previous.hex() + ".ogg");
+            }
+            // 旧内容从列表里消失了（同名换了内容），历史里记一条 deleted：
+            // 不记的话这首的时间线就断在"上传"上，看不出它是被顶掉还是自己没的
+            HistoryLog.record(previous, History.Kind.DELETED, name, "server");
+            CatalogStore.saveHistoryDeferred();
         }
-        CatalogWrites.unlink(previous, name);
-        // 旧 id 从列表里消失了：追加写要把它编成一条 `del`，否则重启后它会"复活"
-        IndexLedger.mark(previous);
-        // 一个 id 只对应一个名字，所以"名字被顶掉"之后这个 id 就成了孤儿。
-        // 不删的话，每次"修好文件再传一遍"都会在 store/ 里留一份几十兆的垃圾。
-        if (CatalogWrites.rollbackEntity(previous, true) == CatalogWrites.Rollback.FAILED) {
-            Log.warn("orphan entity kept (locked): " + previous.hex() + ".ogg");
-        }
-        // 旧内容从列表里消失了（同名换了内容），历史里记一条 deleted：
-        // 不记的话这首的时间线就断在"上传"上，看不出它是被顶掉还是自己没的
-        HistoryLog.record(previous, History.Kind.DELETED, name, "server");
-        CatalogStore.saveHistoryDeferred();
     }
 
     /** `ADDED` / `RENAMED`：新条目真的进列表了，补反查、涨版本、标脏、记首次见到、落盘。 */
@@ -901,18 +917,20 @@ final class CatalogRegistry {
      * （条目确实没了，重传也不会被静默吞掉）。
      */
     private static void dropEntry(String name, TrackId id, String actor) {
-        CatalogWrites.unlink(id, name);
-        IndexLedger.bump();
-        CatalogPersistence.dirty = true;
-        IndexLedger.mark(id);
-        CatalogStore.saveIndexNow();
-        // 账本要记：同名内容再传回来时，客户端会问一句"这首服务端删过"（决策 AR）
-        DeletedLedger.record(id, name);
-        markDeleted(id);
-        bumpDeletedVersion();
-        CatalogStore.saveDeletedNow();
-        HistoryLog.record(id, History.Kind.DELETED, name, actor);
-        CatalogStore.saveHistoryNow();
+        synchronized (CatalogStore.class) {
+            CatalogWrites.unlink(id, name);
+            IndexLedger.bump();
+            CatalogPersistence.dirty = true;
+            IndexLedger.mark(id);
+            CatalogStore.saveIndexNow();
+            // 账本要记：同名内容再传回来时，客户端会问一句"这首服务端删过"（决策 AR）
+            DeletedLedger.record(id, name);
+            markDeleted(id);
+            bumpDeletedVersion();
+            CatalogStore.saveDeletedNow();
+            HistoryLog.record(id, History.Kind.DELETED, name, actor);
+            CatalogStore.saveHistoryNow();
+        }
     }
 
     /** 下架时那几笔账：删除账本（客户端提交前的比对）、账本版本、内容历史、一行警告。 */
@@ -956,6 +974,18 @@ final class CatalogRegistry {
      */
     static boolean ensureEntity(TrackId id, String name) {
         CatalogStore.bootstrap();
+        return ensureEntityCore(id, name);
+    }
+
+    /**
+     * 读线程版实体补拷贝（{@code AudioStore} 读线程专用）：**不触发 bootstrap / loadFrom**，
+     * 只做 stat、在途登记与把复制任务排进后台队列（AUD-S1-5）。
+     */
+    static boolean ensureEntityForReader(TrackId id, String name) {
+        return ensureEntityCore(id, name);
+    }
+
+    private static boolean ensureEntityCore(TrackId id, String name) {
         if (id == null) {
             return false;
         }
@@ -1059,27 +1089,29 @@ final class CatalogRegistry {
      * </ul>
      */
     static void applyRestoredEntities() {
-        Restored restored;
-        while ((restored = RESTORED.poll()) != null) {
-            if (!ServerSessionEpoch.isCurrent(restored.epoch)) {
-                continue;
-            }
-            // 共享时长缓存只在主线程清（后台不再写共享缓存，决策 DN）
-            CatalogMediaProbe.SERVER_DURATIONS.remove(restored.id);
-            TrackEntry existing = IndexLedger.CATALOG.entry(restored.id);
-            if (existing == null) {
-                CatalogWrites.Rollback rollback = CatalogWrites.rollbackEntity(restored.id, true);
-                if (rollback == CatalogWrites.Rollback.DELETED
-                    || rollback == CatalogWrites.Rollback.FAILED) {
-                    Log.warn("entity restore orphan "
-                        + (rollback == CatalogWrites.Rollback.DELETED ? "removed" : "delete failed")
-                        + " id=" + restored.id.shortHex() + " name=" + restored.name);
+        synchronized (CatalogStore.class) {
+            Restored restored;
+            while ((restored = RESTORED.poll()) != null) {
+                if (!ServerSessionEpoch.isCurrent(restored.epoch)) {
+                    continue;
                 }
-                continue;
-            }
-            if (restored.durationMs > 0L) {
-                CatalogMediaProbe.SERVER_DURATIONS.put(restored.id, Long.valueOf(restored.durationMs));
-                CatalogMediaProbe.correctDuration(restored.id, existing.name(), restored.durationMs, false);
+                // 共享时长缓存只在主线程清（后台不再写共享缓存，决策 DN）
+                CatalogMediaProbe.SERVER_DURATIONS.remove(restored.id);
+                TrackEntry existing = IndexLedger.CATALOG.entry(restored.id);
+                if (existing == null) {
+                    CatalogWrites.Rollback rollback = CatalogWrites.rollbackEntity(restored.id, true);
+                    if (rollback == CatalogWrites.Rollback.DELETED
+                        || rollback == CatalogWrites.Rollback.FAILED) {
+                        Log.warn("entity restore orphan "
+                            + (rollback == CatalogWrites.Rollback.DELETED ? "removed" : "delete failed")
+                            + " id=" + restored.id.shortHex() + " name=" + restored.name);
+                    }
+                    continue;
+                }
+                if (restored.durationMs > 0L) {
+                    CatalogMediaProbe.SERVER_DURATIONS.put(restored.id, Long.valueOf(restored.durationMs));
+                    CatalogMediaProbe.correctDuration(restored.id, existing.name(), restored.durationMs, false);
+                }
             }
         }
     }
@@ -1276,18 +1308,21 @@ final class CatalogRegistry {
      * @return 是否真的摘掉了
      */
     private static boolean dropEntity(TrackId id, String name) {
-        String known = IndexLedger.CATALOG.nameOf(id);
-        if (known == null || !known.equals(name)) {
-            return false;
+        synchronized (CatalogStore.class) {
+            String known = IndexLedger.CATALOG.nameOf(id);
+            if (known == null || !known.equals(name)) {
+                return false;
+            }
+            CatalogWrites.unlink(id, name);
+            // **对外的版本号也要涨**：IndexLedger.CATALOG.remove 只涨它自己那份（索引语义），
+            // 而协议与日志用的是这里的 version。漏了这一行，客户端永远不会知道列表少了东西
+            // （条目没了而版本没变，客户端列表里就会挂着死条目）。
+            IndexLedger.bump();
+            CatalogPersistence.dirty = true;
+            CatalogPersistence.indexSaveDeferred = true;
+            IndexLedger.mark(id);
+            droppedLog(id, name);
+            return true;
         }
-        CatalogWrites.unlink(id, name);
-        // **对外的版本号也要涨**：IndexLedger.CATALOG.remove 只涨它自己那份（索引语义），
-        // 而协议与日志用的是这里的 version。漏了这一行，客户端永远不会知道列表少了东西
-        // （条目没了而版本没变，客户端列表里就会挂着死条目）。
-        IndexLedger.bump();
-        CatalogPersistence.dirty = true;
-        IndexLedger.mark(id);
-        droppedLog(id, name);
-        return true;
     }
 }

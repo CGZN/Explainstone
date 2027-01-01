@@ -22,8 +22,9 @@ import net.minecraftforge.fml.relauncher.SideOnly;
  *       （不静默丢任务；队列有上界，超出时记一行 WARN 再丢弃最旧的）；</li>
  *   <li>{@link #execute(ExecutorService, Runnable)} 是任务提交口子：默认交给各自线程池，单测可经
  *       {@code setSchedulerForTest} 换成手动队列 / 立即执行，不必靠真实线程与轮询 wait；</li>
- *   <li>{@link #reset()} 在换服 / 回主菜单时清掉待投队列里尚未投出的旧世界回调（由 {@code ClientSetup}
- *       的 tick 调用；已交给 {@code Minecraft.addScheduledTask} 的任务清不到，见附录 G.9）。</li>
+ *   <li>{@link #reset()} 在换服 / 回主菜单时推进会话代次并清空待投队列里尚未投出的旧世界回调
+ *        （由 {@code ClientSetup} 的 tick 调用）；已经交给 {@code Minecraft.addScheduledTask} 的
+ *        旧会话任务执行前按代次拦下（G9-C3，见附录 G.9）。</li>
  * </ul>
  */
 @SideOnly(Side.CLIENT)
@@ -169,7 +170,7 @@ public final class ClientThreads {
         }
     }
 
-    /** 换服 / 回主菜单：清掉待投队列里尚未投出的旧世界回调（已交给 Minecraft 调度或正在执行的不清）。 */
+    /** 换服 / 回主菜单：推进会话代次并清掉待投队列里尚未投出的旧世界回调（已交给 Minecraft 调度的旧任务执行前按代次拦下）。 */
     public static void reset() {
         synchronized (STATE.lock) {
             // 先推进代次再清排队：已经投到 Minecraft 调度队列的旧回调也会在运行时被代次检查拦下

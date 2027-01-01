@@ -12,8 +12,8 @@ import com.ginka.explainstone.playback.PlaybackState;
 import com.ginka.explainstone.speaker.PlayMode;
 
 /**
- * G9-C6：曲目来源一旦有服务端快照就只认快照——名单还没到（currentTrack() == null）
- * 时返回 null 等名单，不退回可能被 NBT 整份重置的方块实体；只有完全没有快照时才用 TE 兜底。
+ * G9-C6 / AUD-G-3：曲目来源只认服务端快照——没有快照、或名单还没到（currentTrack() == null）
+ * 都返回 null 等快照 / 名单；客户端方块实体的 tracks 恒为空，不作兜底。
  */
 public class SpeakerPlaybackTrackFromTest {
 
@@ -27,7 +27,7 @@ public class SpeakerPlaybackTrackFromTest {
     public void snapshotWithoutTracksWaitsInsteadOfFallingBackToTile() {
         ClientSpeakerCache.Snapshot waiting = snapshot(0);
         assertNull("快照已到但名单未到：不能退回方块实体的旧曲目",
-            SpeakerPlayback.trackFrom(waiting, "stale.ogg"));
+            SpeakerPlayback.trackFrom(waiting));
     }
 
     @Test
@@ -35,12 +35,13 @@ public class SpeakerPlaybackTrackFromTest {
         ClientSpeakerCache.Snapshot waiting = snapshot(1);
         ClientSpeakerCache.Snapshot ready =
             waiting.withTracks(Arrays.asList("first.ogg", "second.ogg"));
-        assertEquals("second.ogg", SpeakerPlayback.trackFrom(ready, "stale.ogg"));
+        assertEquals("second.ogg", SpeakerPlayback.trackFrom(ready));
     }
 
     @Test
-    public void withoutSnapshotFallsBackToTile() {
-        assertEquals("stale.ogg", SpeakerPlayback.trackFrom(null, "stale.ogg"));
-        assertNull(SpeakerPlayback.trackFrom(null, null));
+    public void withoutSnapshotReturnsNullInsteadOfTileFallback() {
+        // AUD-G-3：客户端方块实体的 tracks 恒为空（getUpdateTag 去掉 Tracks），
+        // 拿 TE 兜底永远拿不到曲目；没有快照就返回 null 等快照到达。
+        assertNull(SpeakerPlayback.trackFrom(null));
     }
 }

@@ -100,6 +100,8 @@ public final class WriteQueue {
     private static final long RETRY_MS = 5000L;
     /** 停服时等最后一次落盘的上限（毫秒）：等不到就放弃等待，别把关服卡死。 */
     private static final long FLUSH_TIMEOUT_MS = 5000L;
+    /** resetEpoch 等压缩提交改名的上限（毫秒）：等不到就放弃等待并推进代次（AUD-S2-4）。 */
+    private static final long RESET_WAIT_MS = 5000L;
     /**
      * {@link #write} 的第三种返回值：**编码失败**（内容本身坏），与 IO 失败要区别对待——
      * 前者重试同一份没有意义，后者值得重排；两者的"增量行放回"是一样的。
@@ -658,11 +660,20 @@ public final class WriteQueue {
         synchronized (LOCK) {
             // 正在提交改名的压缩任务：等它完成再推进代次（提交是磁盘 IO，不在锁里做；
             // 等的时候锁会释放，写完由写线程 notifyAll）。与旧实现持锁执行提交的可达顺序一致。
+            // 给等待加时限并支持中断退出（AUD-S2-4）：盘卡死时 commitInFlight 可能长期不归零，
+            // 无限 wait 会把 resetEpoch 的主线程永久挂住；超时/中断后照样推进代次，旧任务随之作废。
+            long deadline = System.currentTimeMillis() + RESET_WAIT_MS;
             while (commitInFlight > 0) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0L) {
+                    Log.warn("write reset wait timeout commits=" + commitInFlight);
+                    break;
+                }
                 try {
-                    LOCK.wait();
+                    LOCK.wait(remaining);
                 } catch (InterruptedException e) {
                     interrupted = true;
+                    break;
                 }
             }
             // 统一会话代次（决策 DN）：在清槽前推进，flush 超时后仍在写线程上的旧任务随之作废
@@ -1090,6 +1101,25 @@ public final class WriteQueue {
      * 把一次已经落盘的追加回滚到写前状态：原来不存在的文件删掉；原来存在就截回写前大小。
      * 失败只记一行，不回滚也不改基线。磁盘 IO，调用方不得持有 {@link #LOCK}。
      */
+    /** 追加写抛 IOException 后把半行截回写前状态（AUD-S2-1）；失败只记一行，不改基线。 */
+    private static void rollbackPartialAppend(File target, boolean existedBefore, long sizeBefore) {
+        try {
+            if (!target.isFile()) {
+                // 压根没写出文件（目标被目录占住 / 不存在等）：不能删掉盘上的占位目录
+                return;
+            }
+            if (!existedBefore) {
+                if (!target.delete()) {
+                    Ndjson.truncate(target, 0L);
+                }
+            } else {
+                Ndjson.truncate(target, sizeBefore);
+            }
+        } catch (IOException e) {
+            Log.error("write partial rollback failed file=" + target.getName(), e);
+        }
+    }
+
     private static void rollbackAppend(File target, boolean existedBefore, long sizeBefore) {
         try {
             if (!existedBefore) {
@@ -1205,8 +1235,8 @@ public final class WriteQueue {
                 task.observedSize = size;
                 return REBUILD_NEEDED;
             }
-            boolean existedBefore;
-            long beforeAppend;
+            boolean existedBefore = false;
+            long beforeAppend = 0L;
             try {
                 checkEpoch(task.epoch);
                 AppendHook hook = appendHook;
@@ -1222,6 +1252,10 @@ public final class WriteQueue {
             } catch (IOException e) {
                 Log.error("write failed file=" + task.kind.fileName
                     + " bytes=" + task.lines.length, e);
+                // 半行回滚（AUD-S2-1）：Files.write 可能写了一部分再抛 IOException。不截回写前大小
+                // 的话，5 秒后重试时 Ndjson.append 见末尾不是换行会先补 '\n'，把残行固化成文件
+                // 中部的坏行——下次启动 CatalogIndex.load 判 corrupt，触发 INDEX_MISSING 禁写。
+                rollbackPartialAppend(target, existedBefore, beforeAppend);
                 return -1L;
             }
             written = task.lines.length;

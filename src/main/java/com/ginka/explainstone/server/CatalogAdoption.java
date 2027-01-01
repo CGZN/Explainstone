@@ -221,15 +221,23 @@ final class CatalogAdoption {
         final boolean aborted;
         final List<StoreClaim> claims;
         final int dropped;
+        /** 扫描阶段被跳过的合规实体 / 无法规范命名的实体数（AUD-S1-3：存在跳过时不关闭索引缺口）。 */
+        final int skipped;
 
         StoreScan(int epoch, File store, boolean unreadable, boolean aborted,
                   List<StoreClaim> claims, int dropped) {
+            this(epoch, store, unreadable, aborted, claims, dropped, 0);
+        }
+
+        StoreScan(int epoch, File store, boolean unreadable, boolean aborted,
+                  List<StoreClaim> claims, int dropped, int skipped) {
             this.epoch = epoch;
             this.store = store;
             this.unreadable = unreadable;
             this.aborted = aborted;
             this.claims = claims;
             this.dropped = dropped;
+            this.skipped = skipped;
         }
     }
 
@@ -264,6 +272,7 @@ final class CatalogAdoption {
         }
         List<StoreClaim> claims = new ArrayList<StoreClaim>();
         int dropped = 0;
+        int skipped = 0;
         for (int i = 0; i < names.length; i++) {
             if (!ServerSessionEpoch.isCurrent(epoch)) {
                 return new StoreScan(epoch, store, false, true,
@@ -289,6 +298,7 @@ final class CatalogAdoption {
             if (verdict == AdoptRules.Verdict.SKIP_UNREADABLE) {
                 // **读不到 = 判不了，不是判不合格**：这一轮别动它（删掉就是删用户自己的一份好歌）
                 Log.info("catalog adopt skip file=" + fileName + " why=" + AdoptRules.reason(verdict));
+                skipped++;
                 continue;
             }
             if (verdict != AdoptRules.Verdict.CLAIM || id == null) {
@@ -309,6 +319,7 @@ final class CatalogAdoption {
             // **认领之前先把文件名规范成 `<小写 id>.ogg`**（理由见 StoreFiles#canonical）
             File canonical = StoreFiles.canonical(store, file, id);
             if (canonical == null) {
+                skipped++;
                 continue;
             }
             file = canonical;
@@ -316,11 +327,12 @@ final class CatalogAdoption {
             long mtimeMs = file.lastModified();
             claims.add(new StoreClaim(id, file, bytes, codec, durationMs, mtimeMs));
         }
-        return new StoreScan(epoch, store, false, false, claims, dropped);
+        return new StoreScan(epoch, store, false, false, claims, dropped, skipped);
     }
 
-    /** 主线程（持有类锁）：把后台扫描结果登记进索引、建基线并整份落盘。 */
+    /** 主线程：把后台扫描结果登记进索引、建基线并整份落盘（方法自身进入 CatalogStore 类锁）。 */
     private static CatalogStore.AdoptResult applyStoreScan(StoreScan scan) {
+        synchronized (CatalogStore.class) {
         File store = scan.store;
         if (scan.unreadable) {
             // 目录不在 / 读不出名单：**什么都不动**。认领一半再放弃，比不认领更难收拾
@@ -332,6 +344,7 @@ final class CatalogAdoption {
         }
         AdoptTally tally = new AdoptTally();
         tally.dropped = scan.dropped;
+        tally.skipped = scan.skipped;
         for (int i = 0; i < scan.claims.size(); i++) {
             StoreClaim claim = scan.claims.get(i);
             TrackId id = claim.id;
@@ -341,12 +354,14 @@ final class CatalogAdoption {
             if (name == null) {
                 // 连 `<sha1>.ogg` 都腾不出来（名字被别的条目占着）：留着文件、下次再说
                 Log.warn("catalog adopt skip name taken id=" + id.shortHex());
+                tally.skipped++;
                 continue;
             }
             if (CatalogWrites.decide(id, name) != CatalogWrites.State.NEW) {
                 // 同 id 已在目录里，或名字被别的内容占着：与 add 拒收同一句日志，跳过这条
                 Log.warn("catalog adopt skip add refused id=" + id.shortHex()
                     + " name=" + name);
+                tally.skipped++;
                 continue;
             }
             TrackEntry entry = buildAdoptedEntry(id, name, claim.bytes, claim.durationMs,
@@ -354,6 +369,7 @@ final class CatalogAdoption {
             if (IndexLedger.CATALOG.add(entry) != TrackCatalog.AddResult.ADDED) {
                 Log.warn("catalog adopt skip add refused id=" + id.shortHex()
                     + " name=" + name);
+                tally.skipped++;
                 continue;
             }
             tally.adopted++;
@@ -371,19 +387,28 @@ final class CatalogAdoption {
                 tally.cleared++;
             }
         }
-        setOldIndexAside();
-        CatalogPersistence.adoptBaseline(tally.adopted > 0 || tally.cleared > 0);
-        // 盘上还没有索引：只能整份写（追加出来的会是一份"只有增量"的文件，重启就空）
-        IndexLedger.compact(true);
+        if (tally.skipped == 0) {
+            setOldIndexAside();
+            CatalogPersistence.adoptBaseline(tally.adopted > 0 || tally.cleared > 0);
+            // 盘上还没有索引：只能整份写（追加出来的会是一份"只有增量"的文件，重启就空）
+            IndexLedger.compact(true);
+        } else {
+            // 有被跳过的合法实体（读不到页头 / 规范名失败 / 认领冲突）：不关闭缺口、不压缩索引，
+            // 否则被跳过的实体变成无引用，下一次孤儿清扫会把它挪进 rejected/ 再也找不回（AUD-S1-3）
+            Log.warn("catalog adopt incomplete adopted=" + tally.adopted + " skipped=" + tally.skipped
+                + " (index gap kept for next adopt)");
+        }
         if (tally.cleared > 0) {
             CatalogStore.saveDeletedNow();
         }
         CatalogStore.saveHistoryNow();
         Log.info("catalog adopt claimed=" + tally.adopted + " dropped=" + tally.dropped
+            + " skipped=" + tally.skipped
             + " cleared=" + tally.cleared + " named=" + tally.named + " version=" + IndexLedger.version()
             + " tracks=" + IndexLedger.CATALOG.size() + " dir=" + store.getAbsolutePath());
         return new CatalogStore.AdoptResult(true, false, tally.adopted, tally.dropped, tally.cleared,
             tally.named);
+        }
     }
 
     /**
@@ -502,7 +527,9 @@ final class CatalogAdoption {
         }
         CacheAdoptJob job = new CacheAdoptJob(epoch, 0L, cache, CatalogStore.audioDir(),
             scan.items, scan.invalidSkipped, null);
-        advanceCacheJob(job, false);
+        synchronized (CatalogStore.class) {
+            advanceCacheJob(job, false);
+        }
         return finishCacheJob(job);
     }
 
@@ -668,9 +695,6 @@ final class CatalogAdoption {
                 job.tally.failed++;
                 continue;
             }
-            if (name.equals(item.id.hex() + ".ogg")) {
-                job.tally.hashNamed++;
-            }
             File source = new File(job.cache, item.fileName);
             File target = new File(job.store, item.id.hex() + ".ogg");
             boolean copied = false;
@@ -714,13 +738,22 @@ final class CatalogAdoption {
             return;
         }
         long sourceMtimeMs = source.lastModified();
-        if (CatalogWrites.decide(id, name) == CatalogWrites.State.SAME_CONTENT_OTHER_NAME) {
+        CatalogWrites.State state = CatalogWrites.decide(id, name);
+        if (state == CatalogWrites.State.SAME_CONTENT_OTHER_NAME) {
             // 复制期间同一内容已被别的名字登记（极小竞态）：只补名字反查，缓存留着，别删
             CatalogRegistry.sameContentOtherName(name, id, sourceMtimeMs);
             job.tally.failed++;
             return;
         }
-        CatalogRegistry.evictSameName(name, id);
+        if (state == CatalogWrites.State.NAME_TAKEN) {
+            // 复制期间主线程用同名登记了另一首（AUD-S1-2）：按本次认领失败处理，只回滚本次复制，
+            // **不能** evictSameName 摘掉并删掉那首新条目（若它来自上传则不可恢复）
+            Log.warn("catalog adoptcache name taken name=" + name
+                + " id=" + id.shortHex() + " (claim skipped)");
+            rollbackCacheEntity(name, id, copied);
+            job.tally.failed++;
+            return;
+        }
         TrackEntry entry = buildAdoptedEntry(id, name, item.bytes, item.durationMs, item.codec);
         TrackCatalog.AddResult result = IndexLedger.CATALOG.add(entry);
         switch (result) {
@@ -745,6 +778,10 @@ final class CatalogAdoption {
             return;
         }
         job.tally.adopted++;
+        if (name != null && name.equals(id.hex() + ".ogg")) {
+            // 只有成功登记的哈希名才计入 hashNamed（AUD-S1-7：复制 / 登记失败不算运营数字）
+            job.tally.hashNamed++;
+        }
         HistoryLog.record(id, History.Kind.ADOPTED, name, "cache");
         File entity = new File(job.store, id.hex() + ".ogg");
         if (!entity.isFile() || entity.length() != item.bytes) {
@@ -907,10 +944,12 @@ final class CatalogAdoption {
      */
     static void applyAdoptions() {
         List<Runnable> callbacks = new ArrayList<Runnable>();
-        // 认领的磁盘动作（把旧索引挪到一边、删 cache 那份）都在 drainAdoptions 里：
-        // 按决策 DN 不持类锁执行，主线程本身是唯一调用方
+        // 认领的登记 / 清理统一在 CatalogStore 类锁内推进（drainAdoptions 注释的"调用方持有类锁"即此）；
+        // 回调在锁外统一执行，免得回调里再碰 CatalogStore 的其他同步入口时把锁嵌套出意外
         try {
-            drainAdoptions(callbacks);
+            synchronized (CatalogStore.class) {
+                drainAdoptions(callbacks);
+            }
         } catch (RuntimeException e) {
             Log.warn("catalog adopt apply failed", e);
         }
@@ -1010,12 +1049,9 @@ final class CatalogAdoption {
                 if (!copyDone.ok) {
                     job.tally.failed++;
                 } else if (CatalogWrites.known(item.id)) {
-                    // 复制期间这份内容已经以别的途径登记：按"已存在"计，缓存不删
+                    // 复制期间这份内容已经以别的途径登记：按"已存在"计，缓存不删；
+                    // 未走成功登记分支，不计 hashNamed（AUD-S1-7）
                     job.tally.already++;
-                    if (name != null && name.equals(item.id.hex() + ".ogg")
-                        && job.tally.hashNamed > 0) {
-                        job.tally.hashNamed--;
-                    }
                 } else {
                     finishCacheItem(job, item, name, source, copyDone.copied);
                 }
@@ -1108,6 +1144,7 @@ final class CatalogAdoption {
     private static final class AdoptTally {
         int adopted;
         int dropped;
+        int skipped;
         int cleared;
         int named;
     }

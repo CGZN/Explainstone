@@ -4,9 +4,9 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.ginka.explainstone.logic.EntityAudit;
 import com.ginka.explainstone.media.TrackEntry;
@@ -46,10 +46,10 @@ import com.ginka.explainstone.util.Log;
  * <p>这也是 2c-3 的判据：从 {@code CatalogStore} 拆出来之后，审计的结论只经由这几个动作回到
  * 账上——它不再回头摸 `CatalogStore` 的静态字段，也不参与"叫醒子系统"的顺序。
  *
- * <p><b>锁</b>：本类的方法全都只在 {@code CatalogStore} 的类锁里被调用（{@link #audit} 来自
- * `bootstrap` / `scanOnce` / `rescanNow` / `applyScanned`，{@link #suspect} 来自
- * `CatalogStore.suspectBrokenEntity`），所以 {@link #SUSPECT} 不必自己再加锁。
- * **别从没有那把锁的线程直接调这两个方法**——那会把这个前提悄悄破坏掉。
+ * <p><b>锁</b>：{@link #SUSPECT} 是并发集合（读线程登记不会与审计的快照 / 清空互丢）；
+ * {@link #audit}、{@link #reset} 与 {@link #suspect} 的"取快照 + 清空"及索引读写统一在
+ * {@code CatalogStore.class} 类锁内完成（audit 自己取锁，调用方无需已持有），
+ * 与读线程的查询使用同一把锁；{@link Ops} 的四个动作也是在持有该锁时被调用的。
  */
 final class EntityAuditor {
 
@@ -62,7 +62,8 @@ final class EntityAuditor {
      * <p>由 {@code AudioStore.resolveById} 记进来（见 {@link #suspect(TrackId)}）。
      * 存 hex 而不是 {@link TrackId}：这里只是"待复查名单"，不需要 id 的任何语义。
      */
-    private static final Set<String> SUSPECT = new LinkedHashSet<String>();
+    private static final Set<String> SUSPECT =
+        Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     /**
      * 最近一次审计的分项计数。
@@ -74,6 +75,10 @@ final class EntityAuditor {
     private static int lastMissing;
     /** 本轮受理的补拷贝数（复制在后台线程，不保证此刻已经落成）。 */
     private static int lastRestored;
+    /**
+     * 本轮实际下架的条目数：含常规缺实体通道与可疑实体通道（两个通道都是真的摘了条目），
+     * 供 rescan 回话与 `catalog audit` 日志共用口径（AUD-S2-6）。
+     */
     private static int lastDropped;
     private static int lastDeferred;
 
@@ -106,92 +111,117 @@ final class EntityAuditor {
      * （见 {@link #dropSuspected(Ops)}）。
      */
     static void suspect(TrackId id) {
-        if (id != null) {
-            SUSPECT.add(id.hex());
+        synchronized (CatalogStore.class) {
+            if (id != null) {
+                SUSPECT.add(id.hex());
+            }
         }
     }
 
     static int lastMissing() {
-        return lastMissing;
+        synchronized (CatalogStore.class) {
+            return lastMissing;
+        }
     }
 
     static int lastRestored() {
-        return lastRestored;
+        synchronized (CatalogStore.class) {
+            return lastRestored;
+        }
     }
 
     static int lastDropped() {
-        return lastDropped;
+        synchronized (CatalogStore.class) {
+            return lastDropped;
+        }
     }
 
     static int lastDeferred() {
-        return lastDeferred;
+        synchronized (CatalogStore.class) {
+            return lastDeferred;
+        }
     }
 
     /** 换存档 / 停服：待复查名单与计数一起归零。 */
     static void reset() {
-        SUSPECT.clear();
-        lastMissing = 0;
-        lastRestored = 0;
-        lastDropped = 0;
-        lastDeferred = 0;
+        synchronized (CatalogStore.class) {
+            SUSPECT.clear();
+            lastMissing = 0;
+            lastRestored = 0;
+            lastDropped = 0;
+            lastDeferred = 0;
+        }
     }
 
     /**
      * 跑一轮审计：先摘"确认两处都没有"的可疑份，再按名字集合判"补 / 摘 / 观望"。
      *
+     * <p>整个内存与 {@link Ops} 调用段都在 {@code CatalogStore.class} 类锁内：
+     * 读线程的索引查询、写路径的登记 / 摘除与这里互斥，不会读到清表中间态。
+     *
      * @param ops        三个动作；{@code null} 一律不许
-     * @param storeNames `store/` 当前的文件名集合；{@code null} = 读不出名单（记一行 WARN，一条结论都不下）。
+     * @param storeNames `store/` 当前的文件名集合；{@code null} = 读不出名单（记一行 WARN，不下结论）。
      *                   周期审计由后台扫描随投放口一起列好递进来，**不在 tick 线程再列一次目录**
      * @param sources    原件还在不在；周期审计用同一份扫描列出的名字集合判，不必逐条 `exists()`
      */
     static void audit(Ops ops, String[] storeNames, EntityAudit.Sources sources) {
-        // 计数每轮先清零：这是"这一次看到什么"，不是累计值（rescan 的回话直接读它）
-        lastMissing = 0;
-        lastRestored = 0;
-        lastDropped = 0;
-        lastDeferred = 0;
-        // 先处理"客户端要过、但发不出去"的那几份（实体 0 字节且没有原件）：它们不会出现在
-        // 下面的名字集合判据里（文件名在、所以"看起来在"），只能靠这条单独的通道摘掉
-        int suspected = dropSuspected(ops, sources);
-        // 目录不在 = 一个实体都没有（该补 / 该下架）；目录在但读不出名单 = 不下任何结论
-        File store = StoreFiles.dir();
-        if (storeNames == null) {
-            Log.warn("catalog audit cannot list dir=" + store.getAbsolutePath()
-                + " (entries kept)");
-            return;
-        }
-        Set<String> storeNamesSet = new HashSet<String>(Math.max(16, storeNames.length * 2));
-        Collections.addAll(storeNamesSet, storeNames);
-        List<EntityAudit.Item> items = new ArrayList<EntityAudit.Item>(IndexLedger.CATALOG.size());
-        for (TrackEntry entry : IndexLedger.CATALOG.entries()) {
-            items.add(new EntityAudit.Item(entry.id(), entry.name()));
-        }
-        EntityAudit.Plan plan = EntityAudit.plan(items, storeNamesSet, MAX_RESTORES_PER_AUDIT, sources);
-        lastMissing = plan.missing();
-        lastDeferred = plan.deferred();
-        int restored = 0;
-        for (EntityAudit.Item item : plan.restore()) {
-            if (ops.restore(item.id, item.name)) {
-                restored++;
+        synchronized (CatalogStore.class) {
+            // 计数每轮先清零：这是"这一次看到什么"，不是累计值（rescan 的回话直接读它）
+            lastMissing = 0;
+            lastRestored = 0;
+            lastDropped = 0;
+            lastDeferred = 0;
+            // 先处理"客户端要过、但发不出去"的那几份（实体 0 字节且没有原件）：它们不会出现在
+            // 下面的名字集合判据里（文件名在、所以"看起来在"），只能靠这条单独的通道摘掉
+            int suspected = dropSuspected(ops, sources);
+            // 目录不在 = 一个实体都没有（该补 / 该下架）；目录在但读不出名单 = 不下任何结论
+            File store = StoreFiles.dir();
+            if (storeNames == null) {
+                Log.warn("catalog audit cannot list dir=" + store.getAbsolutePath()
+                    + " (entries kept)");
+                // 可疑通道已经摘掉条目：即使这一轮列不出 store/ 名单也照样要落盘，
+                // 否则下架只留在内存里，重启后死条目复活（AUD-S2-3）
+                lastDropped = suspected;
+                if (suspected > 0) {
+                    Log.info("catalog audit missing=0 restored=0 dropped=0 suspected=" + suspected
+                        + " deferred=0 version=" + IndexLedger.version());
+                    ops.flush();
+                }
+                return;
             }
-        }
-        int dropped = 0;
-        for (EntityAudit.Item item : plan.drop()) {
-            if (ops.drop(item.id, item.name)) {
-                dropped++;
+            Set<String> storeNamesSet = new HashSet<String>(Math.max(16, storeNames.length * 2));
+            Collections.addAll(storeNamesSet, storeNames);
+            List<EntityAudit.Item> items = new ArrayList<EntityAudit.Item>(IndexLedger.CATALOG.size());
+            for (TrackEntry entry : IndexLedger.CATALOG.entries()) {
+                items.add(new EntityAudit.Item(entry.id(), entry.name()));
             }
-        }
-        lastRestored = restored;
-        lastDropped = dropped;
-        if (restored > 0 || dropped > 0 || suspected > 0 || plan.deferred() > 0) {
-            Log.info("catalog audit missing=" + plan.missing() + " restored=" + restored
-                + " dropped=" + dropped + " suspected=" + suspected
-                + " deferred=" + plan.deferred() + " version=" + IndexLedger.version());
-        }
-        if (dropped > 0 || suspected > 0) {
-            // 版本已经涨过：落盘，否则重启后又把死条目读回来。
-            // 这里一次性提交：上面是逐条改内存的，一条一交会把一次审计变成 N 份快照
-            ops.flush();
+            EntityAudit.Plan plan = EntityAudit.plan(items, storeNamesSet, MAX_RESTORES_PER_AUDIT, sources);
+            lastMissing = plan.missing();
+            lastDeferred = plan.deferred();
+            int restored = 0;
+            for (EntityAudit.Item item : plan.restore()) {
+                if (ops.restore(item.id, item.name)) {
+                    restored++;
+                }
+            }
+            int dropped = 0;
+            for (EntityAudit.Item item : plan.drop()) {
+                if (ops.drop(item.id, item.name)) {
+                    dropped++;
+                }
+            }
+            lastRestored = restored;
+            lastDropped = dropped + suspected;
+            if (restored > 0 || dropped > 0 || suspected > 0 || plan.deferred() > 0) {
+                Log.info("catalog audit missing=" + plan.missing() + " restored=" + restored
+                    + " dropped=" + dropped + " suspected=" + suspected
+                    + " deferred=" + plan.deferred() + " version=" + IndexLedger.version());
+            }
+            if (dropped > 0 || suspected > 0) {
+                // 版本已经涨过：落盘，否则重启后又把死条目读回来。
+                // 这里一次性提交：上面是逐条改内存的，一条一交会把一次审计变成 N 份快照
+                ops.flush();
+            }
         }
     }
 

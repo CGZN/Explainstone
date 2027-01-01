@@ -40,6 +40,14 @@ public final class TrackSelection {
      */
     private boolean catalogKnown;
     private boolean seeded;
+    /**
+     * 玩家是否改过手上的草稿（勾选 / 取消 / 全选 / 清除 / 反选 / 点掉缺失项）。
+     *
+     * <p>没改过时，新到的方块快照可以把勾选整份重种（AUD-C3-2）：旧快照先把勾选种满并置了
+     * {@code seeded}，新快照若因"只种一次"被拦下，界面就会拿着过期的勾选提交，把别人刚改的
+     * 列表覆盖回去。一旦玩家动过草稿，快照就不再覆盖它（仍以回执为准）。
+     */
+    private boolean edited;
 
     /** 换一份目录（服务端列表变了），并声明这份目录可不可信。 */
     public void updateCatalog(List<String> names, boolean trusted) {
@@ -122,9 +130,17 @@ public final class TrackSelection {
         }
         if (!checked.remove(name)) {
             checked.add(name);
+            edited = true;
+            if (!known.contains(name)) {
+                // 目录里没有这一首（目录不可信时尤其常见）：勾上后它要占一行，维持 rows 不变式
+                rebuildRows();
+            }
             return;
         }
-        if (missing.contains(name)) {
+        edited = true;
+        // 缺失项，或目录不可信/未到时的勾选项：取消勾选后它已没有理由占一行（AUD-C3-7）。
+        // 只看 missing 不够——目录不可信时勾选项不标缺失，会留下幽灵行。
+        if (missing.contains(name) || !known.contains(name)) {
             rebuildRows();
         }
     }
@@ -132,11 +148,13 @@ public final class TrackSelection {
     /** 全选：勾上当前列表里的每一行（目录 + 已有的缺失项）。 */
     public void selectAll() {
         checked.addAll(rows);
+        edited = true;
     }
 
     /** 清除选择：一首都不勾，缺失项也随之从列表里消失。 */
     public void clear() {
         checked.clear();
+        edited = true;
         rebuildRows();
     }
 
@@ -153,6 +171,7 @@ public final class TrackSelection {
     public void resetDraft() {
         checked.clear();
         seeded = false;
+        edited = false;
         rebuildRows();
     }
 
@@ -171,6 +190,7 @@ public final class TrackSelection {
                 checked.add(name);
             }
         }
+        edited = true;
         rebuildRows();
     }
 
@@ -187,6 +207,31 @@ public final class TrackSelection {
         }
         checked.addAll(tracks);
         seeded = true;
+        edited = false;
+        rebuildRows();
+        return true;
+    }
+
+    /**
+     * 用方块快照填 / 重种勾选（AUD-C3-2）：**未改过草稿时**接受新快照，改过就不覆盖。
+     *
+     * <p>与 {@link #seed(List)} 的分工：{@code seed} 是"打开界面只种一次"的老口径（单测与老调用点
+     * 仍钉着）；本方法给界面每 tick / 全局同步用——跨出广播范围期间方块列表可能被别人改过，
+     * 新快照到达后若玩家没动过草稿，就按新快照重种，避免拿着旧列表提交覆盖别人的改动。
+     *
+     * @return 这次是否真的替换了勾选（内容一样 / 玩家改过 / tracks 为 null 都返回 false）
+     */
+    public boolean seedFromSnapshot(List<String> tracks) {
+        if (tracks == null || edited) {
+            return false;
+        }
+        if (seeded && new ArrayList<String>(checked).equals(tracks)) {
+            return false;
+        }
+        checked.clear();
+        checked.addAll(tracks);
+        seeded = true;
+        edited = false;
         rebuildRows();
         return true;
     }
@@ -202,6 +247,7 @@ public final class TrackSelection {
             checked.addAll(tracks);
         }
         seeded = true;
+        edited = false;
         rebuildRows();
     }
 }

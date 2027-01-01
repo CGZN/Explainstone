@@ -70,6 +70,12 @@ public class SpeakerTileEntity extends TileEntity {
      * 而显示旧名单的情况。
      */
     private int listVersion = 1;
+    /**
+     * 列表版本读端上限：手改 NBT 把 {@code ListVersion} 写成 Integer.MAX_VALUE 后 {@code ++}
+     * 会溢出成负数，而负版本经 {@link PacketSpeakerState} 读端夹成 0，客户端就再也不会重拉名单。
+     * 读端夹到 [1, LIST_VERSION_MAX]，递增到顶回卷到 1（仍是变化后的版本号，客户端照样重拉）。
+     */
+    public static final int LIST_VERSION_MAX = 1_000_000_000;
     private int volume = VOLUME_DEFAULT;
     private int audibleRange = RANGE_DEFAULT;
     private PlayMode mode = PlayMode.SEQUENCE;
@@ -110,10 +116,7 @@ public class SpeakerTileEntity extends TileEntity {
      * 否则"谁最后碰了它"会被每隔几秒就来的对账请求刷成一个只是站在旁边听的人。
      */
     public void setLastOperator(String name) {
-        String safe = name == null ? "" : name.trim();
-        if (safe.length() > 32) {
-            safe = safe.substring(0, 32);
-        }
+        String safe = normalizeOperator(name);
         if (!safe.equals(lastOperator)) {
             // 只改字段，随后由 sync 广播：同值 setter 与提前 return 的分支不会自己 sync
             // （例如同值 SET_VOLUME 改了「由 X」却不改音量），所以操作者变化必须在这里收口。
@@ -121,6 +124,19 @@ public class SpeakerTileEntity extends TileEntity {
             lastOperator = safe;
             sync();
         }
+    }
+
+    /**
+     * 操作者名称的唯一归一化口径：去首尾空白并截到 32 字符。写入（{@link #setLastOperator}）与
+     * 读盘（{@link #readFromNBT}）共用——读端直接赋值会让手改 NBT 的超长名字经
+     * {@link PacketSpeakerState#toBytes} 的 writeUTF8String 抛出（AUD-G-2）。
+     */
+    private static String normalizeOperator(String name) {
+        String safe = name == null ? "" : name.trim();
+        if (safe.length() > 32) {
+            safe = safe.substring(0, 32);
+        }
+        return safe;
     }
 
     // ------------------------------------------------------------------ 曲目列表
@@ -216,7 +232,8 @@ public class SpeakerTileEntity extends TileEntity {
         // 名单不再在 sync 里主动推给附近所有玩家（那会把一条改名单的包放大成 N 份 ~98 KB）；
         // 客户端收到随后的状态快照发现版本不同，会按版本自己发 REQUEST_LIST 拉取。
         if (!tracks.equals(before)) {
-            listVersion++;
+            // 到顶回卷到 1：绝不能溢出成负版本（负版本会被读端夹成 0，客户端永不重拉名单）
+            listVersion = listVersion >= LIST_VERSION_MAX ? 1 : listVersion + 1;
         }
     }
 
@@ -253,8 +270,11 @@ public class SpeakerTileEntity extends TileEntity {
             timeline.selectTrack(currentIndex, now);
             timeline.setDurationMs(0L);
             timeline.play(now);
+            sync();
         }
-        sync();
+        // 列表放完（more == false）时**不在这里 sync**：advanceInternal 已把 currentIndex 归 0，
+        // 而此时时间轴还是 PLAYING/旧时长 + 旧进度，广播出去就是一份"PLAYING/current=0/已到曲末"
+        // 的矛盾快照（AUD-G-1）。放完由调用方调 {@link #finishPlaylist()} 一次写成 STOPPED。
         return more;
     }
 
@@ -567,11 +587,13 @@ public class SpeakerTileEntity extends TileEntity {
         mode = PlayMode.byId(compound.getString("Mode"));
         currentIndex = compound.hasKey("Current") ? compound.getInteger("Current") : 0;
         currentIndex = tracks.isEmpty() ? 0 : Math.max(0, Math.min(tracks.size() - 1, currentIndex));
-        // 旧存档没有这个键 → 1（第一次变化后就会递增到 2）
-        listVersion = Math.max(1, compound.getInteger("ListVersion"));
+        // 旧存档没有这个键 → 1（第一次变化后就会递增到 2）；手改的极大版本号夹到上限，
+        // 否则后续 ++ 溢出为负、客户端永不重拉名单（AUD-G-2）
+        listVersion = Math.max(1, Math.min(LIST_VERSION_MAX, compound.getInteger("ListVersion")));
         configured = compound.getBoolean("Configured");
-        // 旧存档没有这个键 → 空串（不知道谁动的），不是要迁移的东西
-        lastOperator = compound.getString("LastOperator");
+        // 旧存档没有这个键 → 空串（不知道谁动的），不是要迁移的东西；
+        // 与写入端共用同一套截断（trim + 32 字符），超长名字不能照单全收（AUD-G-2）
+        lastOperator = normalizeOperator(compound.getString("LastOperator"));
 
         // 没有 State 一律当停止：不猜 Paused/StartTick。宁可让方块显示"已停止"，
         // 也不要在两套语义之间做隐式转换。
@@ -579,7 +601,8 @@ public class SpeakerTileEntity extends TileEntity {
             ? PlaybackState.byOrdinal(compound.getInteger("State"))
             : PlaybackState.STOPPED;
 
-        long durationMs = compound.getLong("DurationMs");
+        // 时长夹到合法区间 [0, 30 分钟]：超上限的时长会让在播永远等不到曲末（AUD-G-2）
+        long durationMs = clampDurationMs(compound.getLong("DurationMs"));
         long baseMs = compound.getLong("ElapsedMs");
 
         if (isClientSide()) {
@@ -608,6 +631,10 @@ public class SpeakerTileEntity extends TileEntity {
      * <p><b>不含 {@code Tracks}</b>：名单走 {@code PacketSpeakerList}，按版本拉一次；
      * 而这条包每次 {@code sync()}（状态变化）都会发，带着满编 256 首 × 128 字符就是上百 KB。
      * 客户端不需要这份副本 —— 播放、界面、命令都读 {@code ClientSpeakerCache} 的快照。
+     *
+     * <p>因此客户端方块实体的 {@code tracks} **永远为空**（本方法去掉 Tracks，客户端
+     * {@link #readFromNBT} 也没有别的来源），播放曲目不能退回读方块实体（AUD-G-3 / D.28）；
+     * 不要把 Tracks 加回这条同步。
      */
     @Override
     public NBTTagCompound getUpdateTag() {
@@ -671,5 +698,14 @@ public class SpeakerTileEntity extends TileEntity {
 
     private static int clamp(int value, int min, int max) {
         return value < min ? min : (value > max ? max : value);
+    }
+
+    /** 读端时长限幅：0 = 未知，上限与上报/权威路径共用 {@link #DURATION_MAX_TICKS}。 */
+    private static long clampDurationMs(long value) {
+        long maxMs = (long) DURATION_MAX_TICKS * PlaybackTimeline.MILLIS_PER_TICK;
+        if (value <= 0L) {
+            return 0L;
+        }
+        return value > maxMs ? maxMs : value;
     }
 }

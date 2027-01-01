@@ -381,15 +381,16 @@ final class SpeakerActionDispatch {
     // ------------------------------------------------------------------ 只读查询
 
     /**
-     * {@code REQUEST_STATE}：只发给请求者，先名单后状态，让客户端处理状态时版本已经对得上。
+     * {@code REQUEST_STATE}：只发给请求者，先状态后名单，让客户端有快照后能直接收下名单。
      */
     private static void sendStateWithList(EntityPlayerMP player, SpeakerTileEntity tile) {
         // 只发给请求者：他自己看不到的方块没必要推送。
         // 附带一次名单：请求状态的都是"刚打开界面 / 刚进服 / 刚发现自己没快照"，
         // 这时客户端手上大概率也没有名单；一次给齐，省掉"先拿状态、再发现版本不对、再要列表"。
-        // 先名单后状态：客户端处理状态时版本已经对得上，不会再多发一次"要名单"
-        PacketSpeakerList.sendTo(player, tile);
+        // 先状态后名单（AUD-G-4）：客户端 acceptList 要求该坐标已有快照（G9-I2 防灌入），
+        // 先发名单会被整份丢弃、状态到达后再多花一个 RTT 重拉；放在状态之后一次到位。
         ModNetwork.sendTo(player, tile.statePacket());
+        PacketSpeakerList.sendTo(player, tile);
     }
 
     /** {@code REQUEST_LIST}：名单按需拉，只发给他，按 24 KB 分批（见 PacketSpeakerList）。 */

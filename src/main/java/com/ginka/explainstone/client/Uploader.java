@@ -485,8 +485,10 @@ public final class Uploader {
             return;
         }
         String name = file.getName();
-        // 与下发侧同一条规则：单层文件名、.ogg 结尾、不超过 128 字
-        if (TrackNames.sanitize(name) == null) {
+        // 与下发侧同一条规则：单层文件名、.ogg 结尾、不超过 128 字；原名必须与 sanitize 结果
+        // 完全一致（AUD-L-2），带首尾空白的名字服务端 validName 会拒 BAD_NAME。
+        String safeName = TrackNames.sanitize(name);
+        if (safeName == null || !safeName.equals(name)) {
             LocalMusicIndex.markUploadFailure(name, LocalAudioIndex.REASON_BAD_NAME);
             notify(quiet, GuiText.format("msg.explainstone.upload.bad_name", name));
             return;

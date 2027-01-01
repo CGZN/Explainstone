@@ -72,6 +72,13 @@ public final class HashPipeline {
          */
         public final boolean notAudio;
         public final long durationMs;
+        /**
+         * 本次哈希任务是否真的把 `store/<id>.ogg` 落成了（{@link StoreFiles#settle} 的返回值）。
+         *
+         * <p>目标本来就有完好同内容时为 {@code false}：实体可能是另一条在途写路径已经落好的，
+         * 回滚不能把它当本次产物删掉（AUD-S1-1）。
+         */
+        public final boolean ownedEntity;
         /** 投出时的会话代次；只有与 {@link ServerSessionEpoch#current()} 相同才认。 */
         final int epoch;
         /** 投出令牌（每次 start 递增）：同名字重新投出后旧结果也认不出来。 */
@@ -79,7 +86,7 @@ public final class HashPipeline {
 
         Result(String name, TrackId id, long lengthBytes, long mtimeMs, boolean sourceChanged,
                IOException error, int epoch, long token, Codec codec, long durationMs,
-               boolean notAudio) {
+               boolean notAudio, boolean ownedEntity) {
             this.name = name;
             this.id = id;
             this.lengthBytes = lengthBytes;
@@ -91,6 +98,7 @@ public final class HashPipeline {
             this.codec = codec;
             this.durationMs = durationMs;
             this.notAudio = notAudio;
+            this.ownedEntity = ownedEntity;
         }
     }
 
@@ -326,6 +334,7 @@ public final class HashPipeline {
             Codec codec = Codec.UNKNOWN;
             boolean notAudio = false;
             long durationMs = 0L;
+            boolean ownedEntity = false;
             try {
                 if (!ServerSessionEpoch.isCurrent(epoch)) {
                     // 旧会话：不再读盘 / 写临时副本，交一条旧代次结果让 drain 按代次丢弃
@@ -346,7 +355,7 @@ public final class HashPipeline {
                     error = new IOException("session epoch changed");
                 } else {
                     // 目标名要等哈希算完才知道：临时副本在这里落成 store/<id>.ogg（已有同内容就丢掉）
-                    StoreFiles.settle(id, tmp);
+                    ownedEntity = StoreFiles.settle(id, tmp);
                     tmp = null;   // 已经落成正式文件（或被判重合丢掉），finally 别再动它
                     // 编码与时长也从落好的实体读（8 KB 头 + 最多 256 KB 尾）：后台线程本来就在做文件 IO，
                     // 顺带读掉，主线程登记时不再为新曲目逐首碰盘（附录 G.1）。
@@ -400,7 +409,7 @@ public final class HashPipeline {
             }
             synchronized (RESULT_LOCK) {
                 results.add(new Result(name, id, length, mtime, changed, error, epoch, token,
-                    codec, durationMs, notAudio));
+                    codec, durationMs, notAudio, ownedEntity));
             }
         }
     }

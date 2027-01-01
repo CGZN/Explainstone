@@ -246,17 +246,23 @@ public final class PlaybackTimeline {
     }
 
     /**
-     * 曲末推进。
+     * 曲末推进（简化规格，供 {@code PlaybackTimelineTest} 锁定基本语义）。
      *
-     * <p><b>生产路径不用这个方法</b>：服务端的推进在 {@code tile/SpeakerTileEntity#advanceInternal}
+     * <p><b>生产路径不调用这个方法</b>：服务端的推进在 {@code tile/SpeakerTileEntity#advanceInternal}
      * （它还要顺带改方块实体里的列表下标、写 NBT、发快照），客户端的对账在
-     * {@code client/SpeakerPlayback}。这一份是**规格与回归基准**——{@code PlaybackTimelineTest}
-     * 拿它断言"曲末怎么走、循环怎么定位"，改动上面两处时应当同步这里，否则测试就不再代表行为。
-     * 别把它当成"改这里就改了线上行为"。
+     * {@code client/SpeakerPlayback}。本方法与生产对齐的部分：
+     * <ul>
+     *   <li>换下一首：锚点 {@code now + startDelayTicks}、进度归零、时长清 0（对应
+     *       {@code advanceAndBegin} 的 {@code selectTrack}）；</li>
+     *   <li>单曲循环：进度归零、锚点就是 {@code now}（**不加起播延迟**）、时长保留（对应
+     *       {@code restartTimeline} 的 {@code seekTo(0, now)}）。</li>
+     * </ul>
+     * 已知差异（AUD-N-2）：列表放完时本方法只把状态置 STOPPED、**下标保持不动**（测试锁住了这一点），
+     * 生产 {@code finishPlaylist} 额外把下标归 0。别把它当线上行为；生产改动时同步能对齐的部分。
      *
      * @param trackCount 当前列表长度；<=0 视为结束
      * @param repeatOne  单曲循环：留在本首从头再来
-     * @return true = 还在播（推进成功或循环），false = 列表放完了，状态已变 STOPPED
+     * @return true = 还在播（推进成功或循环），false = 列表放完了，状态已变 STOPPED（下标不变）
      */
     public boolean advance(long nowTick, int trackCount, boolean repeatOne) {
         if (state == PlaybackState.STOPPED) {
@@ -264,7 +270,8 @@ public final class PlaybackTimeline {
         }
         if (repeatOne) {
             baseElapsedMs = 0L;
-            anchorTick = Math.max(1L, nowTick + startDelayTicks);
+            // 与生产 restartTimeline -> seekTo(0L, now) 一致：单曲循环立刻起播，不留起播准备期
+            anchorTick = Math.max(1L, nowTick);
             state = PlaybackState.PLAYING;
             return true;
         }

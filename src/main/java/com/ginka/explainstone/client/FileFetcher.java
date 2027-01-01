@@ -1,6 +1,7 @@
 package com.ginka.explainstone.client;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -66,7 +67,16 @@ public final class FileFetcher {
         long tick;
         /** 发分片请求的出口；单测可换成记录器，不经过网络。 */
         RequestSender requestSender = DEFAULT_REQUEST_SENDER;
+        /** 名字 → id 映射的缓存（按 {@link ClientCatalog#version()}；目录替换时作废，AUD-C2-2）。 */
+        int catalogVersion = Integer.MIN_VALUE;
+        Map<String, TrackId> catalogIndex = Collections.<String, TrackId>emptyMap();
+        /** 可播集合缓存：只在 {@link TrackLibrary#resolution()} 变化时整体作废（AUD-C2-2）。 */
+        long playableResolution = Long.MIN_VALUE;
+        final Map<TrackId, Boolean> availableCache = new LinkedHashMap<TrackId, Boolean>();
     }
+
+    /** 后台复查可播集合的间隔（tick）：约 2 秒一次，主线程每 tick 不做 stat。 */
+    private static final long RECHECK_INTERVAL_TICKS = 40L;
 
     private static final State STATE = new State();
 
@@ -164,6 +174,7 @@ public final class FileFetcher {
         CacheStore.reset();
         STATE.CURRENT_REPORTS.clear();
         STATE.ANNOUNCED.clear();
+        clearAvailabilityCache();
     }
 
     /** {@code /es reload}：取消活动任务、清全部等待 / 冷却 / 连续失败计数，并作废缓存令牌。 */
@@ -172,22 +183,29 @@ public final class FileFetcher {
         CacheStore.clearState();
         STATE.CURRENT_REPORTS.clear();
         STATE.ANNOUNCED.clear();
+        clearAvailabilityCache();
     }
 
     /**
      * 缓存里的这份文件已判坏（决策 AQ）：取消同 id 的活动任务、清该 id 的失败 / 缺席 / 退避，
-     * 放进等待队列重新取回；文件本身由 {@code CacheVerifier} 先删，缓存代次在这里推进。
+     * 放进等待队列重新取回；文件本身由 {@code CacheVerifier} 先删。只撤销这一首（AUD-C2-1）。
      */
     public static void refetch(String track) {
         if (track == null) {
             return;
         }
         TrackId id = ClientCatalog.idOf(track);
-        if (id != null) {
-            applyActions(STATE.scheduler.refetch(id, track), null);
-            CacheStore.refetch(id);
-            STATE.ANNOUNCED.remove(id);
+        if (id == null) {
+            // 目录已无此曲（例如后台哈希完成前目录被替换）：没有 id 可索引，不谎报"重新取回"（AUD-C2-4）
+            invalidateAliases(null, track);
+            SpeakerPlayback.requestScan();
+            Log.info("目录已无此曲「" + track + "」，跳过取回");
+            return;
         }
+        applyActions(STATE.scheduler.refetch(id, track), null);
+        CacheStore.refetch(id);
+        STATE.ANNOUNCED.remove(id);
+        STATE.availableCache.put(id, Boolean.FALSE);
         // 缓存实体按 id 共享：作废这一首的所有别名，并让引擎立即重扫
         invalidateAliases(id, track);
         SpeakerPlayback.requestScan();
@@ -209,6 +227,9 @@ public final class FileFetcher {
         }
         STATE.scheduler.onCatalogReplaced(known, names);
         STATE.ANNOUNCED.retainAll(known);
+        // 目录换了：名字 → id 映射缓存作废（AUD-C2-2）
+        STATE.catalogVersion = Integer.MIN_VALUE;
+        STATE.catalogIndex = Collections.<String, TrackId>emptyMap();
     }
 
     /**
@@ -243,10 +264,7 @@ public final class FileFetcher {
                 state, snapshot.elapsedMs, snapshot.durationMs));
         }
 
-        Map<String, TrackId> catalog = new LinkedHashMap<String, TrackId>();
-        for (TrackEntry entry : ClientCatalog.entries()) {
-            catalog.put(entry.name(), entry.id());
-        }
+        Map<String, TrackId> catalog = catalogByName();
 
         Set<TrackId> candidates = new LinkedHashSet<TrackId>();
         addCandidates(candidates, current, catalog);
@@ -258,11 +276,61 @@ public final class FileFetcher {
         }
         Set<TrackId> available = new HashSet<TrackId>();
         for (TrackId id : candidates) {
-            if (TrackLibrary.hasPlayable(id)) {
+            if (isAvailable(id)) {
                 available.add(id);
             }
         }
+        if (!candidates.isEmpty() && STATE.tick % RECHECK_INTERVAL_TICKS == 0L) {
+            scheduleRecheck(candidates);
+        }
         return new FetchPlanner.Input(playlists, current, catalog, available);
+    }
+
+    /** 名字 → id 映射按目录版本缓存：版本不变时每 tick 不重建整表（AUD-C2-2）。 */
+    private static Map<String, TrackId> catalogByName() {
+        int version = ClientCatalog.version();
+        if (version != STATE.catalogVersion) {
+            Map<String, TrackId> catalog = new LinkedHashMap<String, TrackId>();
+            for (TrackEntry entry : ClientCatalog.entries()) {
+                catalog.put(entry.name(), entry.id());
+            }
+            STATE.catalogIndex = catalog;
+            STATE.catalogVersion = version;
+        }
+        return STATE.catalogIndex;
+    }
+
+    /**
+     * 这个 id 本设备能不能播：按 {@link TrackLibrary#resolution()} 缓存答案，首次遇到才同步
+     * stat 一次，之后每 tick 只读内存；后台周期复查会更新缓存（AUD-C2-2）。
+     */
+    private static boolean isAvailable(TrackId id) {
+        long resolution = TrackLibrary.resolution();
+        if (resolution != STATE.playableResolution) {
+            STATE.playableResolution = resolution;
+            STATE.availableCache.clear();
+        }
+        Boolean known = STATE.availableCache.get(id);
+        if (known != null) {
+            return known.booleanValue();
+        }
+        boolean playable = TrackLibrary.hasPlayable(id);
+        STATE.availableCache.put(id, Boolean.valueOf(playable));
+        return playable;
+    }
+
+    /** 后台复查这一批候选的可播性，结果回主线程更新缓存（不阻塞本 tick）。 */
+    private static void scheduleRecheck(Set<TrackId> candidates) {
+        final long resolution = TrackLibrary.resolution();
+        TrackLibrary.recheckPlayableIds(new ArrayList<TrackId>(candidates),
+            new TrackLibrary.PlayableIdSink() {
+                @Override
+                public void accept(TrackId id, boolean playable) {
+                    if (resolution == TrackLibrary.resolution()) {
+                        STATE.availableCache.put(id, Boolean.valueOf(playable));
+                    }
+                }
+            });
     }
 
     private static void addCandidates(Set<TrackId> candidates, List<String> names,
@@ -287,8 +355,9 @@ public final class FileFetcher {
         for (FetchAction action : actions) {
             switch (action.type()) {
                 case SEND_CHUNK:
-                    ensureStarted(action);
-                    STATE.requestSender.send(action.id(), action.index());
+                    if (ensureStarted(action)) {
+                        STATE.requestSender.send(action.id(), action.index());
+                    }
                     break;
                 case WRITE_CHUNK:
                     writeChunk(action, chunkData);
@@ -317,10 +386,18 @@ public final class FileFetcher {
         }
     }
 
-    /** 任务首次发请求时把该曲目的文件所有权交给任务令牌，并记一次"本设备没有曲目"日志（info 级，每首每会话一次）。 */
-    private static void ensureStarted(FetchAction action) {
+    /**
+     * 任务首次发请求时把该曲目的文件所有权交给任务令牌，并记一次"本设备没有曲目"日志
+     * （info 级，每首每会话一次）。
+     *
+     * @return false 表示任务令牌已被撤销（{@link CacheStore#begin} 返回 -1），本次不应再发请求
+     */
+    private static boolean ensureStarted(FetchAction action) {
         if (!CacheStore.owns(action.token(), action.id())) {
-            CacheStore.begin(action.token(), action.id());
+            if (CacheStore.begin(action.token(), action.id()) < 0L) {
+                Log.warn("取回任务令牌已作废，放弃本次请求 id=" + action.id().shortHex());
+                return false;
+            }
         }
         FetchTask active = STATE.scheduler.activeTask();
         if (active != null && active.token() == action.token() && active.id().equals(action.id())
@@ -330,6 +407,7 @@ public final class FileFetcher {
                     + "，向服务端请求");
             }
         }
+        return true;
     }
 
     private static void writeChunk(FetchAction action, byte[] data) {
@@ -416,6 +494,8 @@ public final class FileFetcher {
     }
 
     private static void finishSucceeded(FetchAction action) {
+        // 刚落地的是新文件：可播缓存立即标成可用，避免下一 tick 按旧答案重复请求
+        STATE.availableCache.put(action.id(), Boolean.TRUE);
         // 只作废这一首（含所有别名）：刚落地的是新文件，别的曲目没有变化（整表清空会让在播曲目全部重解码）
         invalidateAliases(action.id(), action.name());
         SpeakerPlayback.requestScan();
@@ -436,6 +516,15 @@ public final class FileFetcher {
         STATE.CURRENT_REPORTS.clear();
         STATE.ANNOUNCED.clear();
         STATE.requestSender = DEFAULT_REQUEST_SENDER;
+        clearAvailabilityCache();
         CacheStore.clearForTest();
+    }
+
+    /** 作废名字表与可播集合缓存（reset / clearState / 单测清理）。 */
+    private static void clearAvailabilityCache() {
+        STATE.catalogVersion = Integer.MIN_VALUE;
+        STATE.catalogIndex = Collections.<String, TrackId>emptyMap();
+        STATE.playableResolution = Long.MIN_VALUE;
+        STATE.availableCache.clear();
     }
 }

@@ -5,6 +5,7 @@ import com.ginka.explainstone.net.ModNetwork;
 import com.ginka.explainstone.net.PacketCatalogDigest;
 import com.ginka.explainstone.net.PacketServerHello;
 import com.ginka.explainstone.net.Protocol;
+import com.ginka.explainstone.net.SpeakerActionFragmentHandler;
 import com.ginka.explainstone.util.Log;
 
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -298,6 +299,8 @@ public final class CatalogTicker {
         if (event.player instanceof EntityPlayerMP) {
             // 分片额度跟着连接走：下次进服从满额度开始，不带着上一局的计数
             ChunkBudget.forget(event.player.getUniqueID());
+            // 未收齐的动作分片（G15-1）也随会话作废，不让下一位同 UUID 的玩家接到旧半截
+            SpeakerActionFragmentHandler.forget(event.player.getUniqueID());
             // 下线时清一次 `store/` 的孤儿。放在 cancel 之后：他正在传的那份 `.part`
             // 已经被删或至少不在写了，清扫不会撞上一个还开着的句柄
             CatalogStore.sweepOrphansAsync("logout");

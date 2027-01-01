@@ -45,7 +45,12 @@ public final class UploadNotice {
         return STATE.text;
     }
 
-    /** 界面关掉时清掉：同一条错误不该在下次打开时还挂着（那是上一次的事）。 */
+    /**
+     * 清掉上一条提示。
+     *
+     * <p>调用点是 {@code Uploader.startQuiet}（新的一次尝试开始前），**不是界面关闭时**：界面关掉后
+     * 再打开仍会看到上一次的结论（信箱设计），直到下一次上传开始或显式调用本方法才清。
+     */
     public static void clear() {
         STATE.text = null;
         STATE.sequence++;

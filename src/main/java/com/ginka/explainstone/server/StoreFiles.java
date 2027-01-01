@@ -264,12 +264,11 @@ public final class StoreFiles {
      * @param tmp {@link #incoming()} 给出的临时文件
      * @throws IOException 校验读盘、建目录或改名失败（校验读目标失败时临时文件保留）
      */
-    public static void settle(TrackId id, File tmp) throws IOException {
+    public static boolean settle(TrackId id, File tmp) throws IOException {
         File store = dir();
         File target = new File(store, id.hex() + ".ogg");
         if (target.isFile() && target.length() > 0L) {
-            settleExisting(id, target, tmp);
-            return;
+            return settleExisting(id, target, tmp);
         }
         if (!store.isDirectory() && !store.mkdirs()) {
             tmp.delete();
@@ -285,7 +284,7 @@ public final class StoreFiles {
         try {
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
             noteRosterChanged();
-            return;
+            return true;
         } catch (AtomicMoveNotSupportedException e) {
             // 跨卷 / 部分网络盘：退回普通改名（此时已经不是原子语义，但目标不存在，够用）
         } catch (IOException e) {
@@ -294,12 +293,12 @@ public final class StoreFiles {
                 tmp.delete();
                 throw e;
             }
-            settleExisting(id, target, tmp);
-            return;
+            return settleExisting(id, target, tmp);
         }
         try {
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
             noteRosterChanged();
+            return true;
         } catch (IOException e) {
             // 这条退路连"目标已就位"的兜底都没有：失败就是失败，但临时文件不能留下——
             // 它不以 `.ogg` 结尾，扫描看不见，只会白占一份几十兆的空间
@@ -309,13 +308,14 @@ public final class StoreFiles {
     }
 
     /**
-     * 目标已有非空内容：校验其 SHA-1 是否等于 id（内容寻址）。一致保留目标只删临时文件；
-     * 不一致（损坏半成品 / 截断）用临时文件原子替换并推进名册版本。
+     * 目标已有非空内容：校验其 SHA-1 是否等于 id（内容寻址）。一致保留目标只删临时文件，
+     * 返回 {@code false}（实体本来就在、不归本次写入）；不一致（损坏半成品 / 截断）用
+     * 临时文件原子替换并推进名册版本，返回 {@code true}。
      */
-    private static void settleExisting(TrackId id, File target, File tmp) throws IOException {
+    private static boolean settleExisting(TrackId id, File target, File tmp) throws IOException {
         if (id.equals(entityDigest.of(target))) {
             tmp.delete();
-            return;
+            return false;
         }
         try {
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING,
@@ -334,6 +334,7 @@ public final class StoreFiles {
         noteRosterChanged();
         Log.warn("catalog store replace mismatched entity id=" + id.shortHex()
             + " file=" + target.getName());
+        return true;
     }
 
     /**
@@ -422,8 +423,10 @@ public final class StoreFiles {
      * 索引被手工编辑过，都会在这里留下"没人认领"的字节。它们既不会被列表发出去、也不会被扫描看到，
      * 只是静静占盘，而下次 `adopt` 还要拿它们逐个判合规。
      *
-     * <p><b>什么算孤儿</b>：名字像实体（`<sha1>.ogg`）但没人引用；或半成品
-     * （`.ogg.copy` / `.ogg.part` / `.ogg.rename`）。**子目录、怪名字不动**——那些是人放的。
+     * <p><b>什么算孤儿</b>：半成品（`.ogg.copy` / `.ogg.part` / `.ogg.rename`）；索引可信时
+     * 还包括名字像实体（`<sha1>.ogg`）但没人引用的文件，以及 `store/` 里其他任何普通文件
+     * （例如管理员误放的 `backup.mp3`、改名残留）——都会被挪进 `rejected/`。
+     * **子目录与特殊文件不动**（非普通文件），那些不替管理员决定。
      *
      * <p><b>索引不可信时只清半成品</b>：那时"表里没有"不等于"没人要"，判实体等于把整个
      * `store/` 搬进拒收区。这条由调用方用 {@code judgeEntities} 表达。

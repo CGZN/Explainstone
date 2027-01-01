@@ -345,7 +345,6 @@ public final class CatalogStore {
         }
     }
 
-    /** id → 名字；没登记过返回 null。 */
     /**
      * 这个名字在投放口里是否已经有一份还没登记的文件（或正在哈希）（G9-S13）。
      * 上传询问用它占名：否则上传先完成、扫描随后登记投放口同名内容时会把刚登记的条目顶掉。
@@ -364,11 +363,41 @@ public final class CatalogStore {
         return dir != null && new File(dir, name).exists();
     }
 
+    /** id → 名字；没登记过返回 null。 */
     public static String nameOf(TrackId id) {
         bootstrap();
         synchronized (CatalogStore.class) {
             return id == null ? null : IndexLedger.CATALOG.nameOf(id);
         }
+    }
+
+    /**
+     * 读线程查询（{@code AudioStore} 读线程专用）：只读已加载的内存索引，**不触发 bootstrap / 读盘**；
+     * 未加载或读盘失败窗口内返回 {@code null}（AUD-S1-5）。
+     */
+    static String nameOfForReader(TrackId id) {
+        synchronized (CatalogStore.class) {
+            return id == null ? null : IndexLedger.CATALOG.nameOf(id);
+        }
+    }
+
+    /** 读线程版的 id 存在性查询（不触发 bootstrap / 读盘）。 */
+    static boolean containsIdForReader(TrackId id) {
+        synchronized (CatalogStore.class) {
+            return id != null && IndexLedger.CATALOG.entry(id) != null;
+        }
+    }
+
+    /** 读线程版的名字反查（不触发 bootstrap / 读盘）。 */
+    static TrackId idOfForReader(String name) {
+        synchronized (CatalogStore.class) {
+            return name == null ? null : IndexLedger.CATALOG.resolveName(name);
+        }
+    }
+
+    /** 读线程版 "保证首扫已提交"：不触发 bootstrap / 读盘（见 CatalogScanner 同名方法）。 */
+    static boolean requestEnsureScannedAsyncForReader() {
+        return CatalogScanner.requestEnsureScannedAsyncForReader();
     }
 
     /**
@@ -830,6 +859,11 @@ public final class CatalogStore {
      */
     public static boolean ensureEntity(TrackId id, String name) {
         return CatalogRegistry.ensureEntity(id, name);
+    }
+
+    /** 读线程版实体补拷贝：不触发 bootstrap / loadFrom（AUD-S1-5）。 */
+    static boolean ensureEntityForReader(TrackId id, String name) {
+        return CatalogRegistry.ensureEntityForReader(id, name);
     }
 
 

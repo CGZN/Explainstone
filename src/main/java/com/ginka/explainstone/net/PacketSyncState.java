@@ -5,6 +5,7 @@ import io.netty.buffer.ByteBuf;
 import net.minecraft.util.math.BlockPos;
 import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
 
+import com.ginka.explainstone.media.TrackEntry;
 import com.ginka.explainstone.playback.PlaybackState;
 
 /**
@@ -42,8 +43,8 @@ public class PacketSyncState implements IMessage {
         this.pos = pos.toLong();
         this.seq = seq;
         this.state = (byte) (state == null ? PlaybackState.STOPPED.ordinal() : state.ordinal());
-        this.elapsedMs = Math.max(0L, elapsedMs);
-        this.durationMs = Math.max(0L, durationMs);
+        this.elapsedMs = clampTime(elapsedMs);
+        this.durationMs = clampTime(durationMs);
         this.current = current;
         this.serverTick = Math.max(0L, serverTick);
         this.anchorTick = Math.max(0L, anchorTick);
@@ -98,12 +99,22 @@ public class PacketSyncState implements IMessage {
         pos = buffer.readLong();
         seq = buffer.readInt();
         state = buffer.readByte();
-        elapsedMs = buffer.readLong();
-        durationMs = buffer.readLong();
+        // 与 PacketSpeakerState 同口径限幅到 [0, 30 分钟]：异常/恶意服务端回 Long.MAX_VALUE
+        // 会让下游 elapsedMs + ageMs 溢出成负数，SeekPlan 误判 RESTART 把声源无端重开（AUD-N-1）
+        elapsedMs = clampTime(buffer.readLong());
+        durationMs = clampTime(buffer.readLong());
         current = buffer.readInt();
         serverTick = buffer.readLong();
         anchorTick = buffer.readLong();
         clientPosMs = buffer.readLong();
+    }
+
+    /** 时间字段限幅：0 = 未知，最大 30 分钟（与 TrackEntry / PacketSpeakerState 一致）。 */
+    private static long clampTime(long value) {
+        if (value <= 0L) {
+            return 0L;
+        }
+        return Math.min(value, TrackEntry.MAX_DURATION_MS);
     }
 
     /** 畸形原因；{@code null} = 正常。畸形包由客户端入口丢掉（下一拍 5 秒对账会重来）。 */

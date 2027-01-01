@@ -95,21 +95,29 @@ final class IndexLedger {
 
     /** 曲目变过了（新增 / 改名 / 补时长 / 换内容 / 被摘掉）。 */
     static void mark(TrackId id) {
-        if (id != null) {
-            DIRTY.add(id.hex());
+        synchronized (CatalogStore.class) {
+            if (id != null) {
+                DIRTY.add(id.hex());
+            }
         }
     }
 
     static int size() {
-        return DIRTY.size();
+        synchronized (CatalogStore.class) {
+            return DIRTY.size();
+        }
     }
 
     static boolean isEmpty() {
-        return DIRTY.isEmpty();
+        synchronized (CatalogStore.class) {
+            return DIRTY.isEmpty();
+        }
     }
 
     static void clearDirty() {
-        DIRTY.clear();
+        synchronized (CatalogStore.class) {
+            DIRTY.clear();
+        }
     }
 
     /**
@@ -120,13 +128,15 @@ final class IndexLedger {
      * 否则残留的别名会让"这个名字指向一个不存在的 id"活到下次重启。
      */
     static java.util.List<String> namesOf(TrackId id) {
-        java.util.List<String> names = new ArrayList<String>();
-        for (java.util.Map.Entry<String, TrackId> entry : IDS.entrySet()) {
-            if (entry.getValue().equals(id)) {
-                names.add(entry.getKey());
+        synchronized (CatalogStore.class) {
+            java.util.List<String> names = new ArrayList<String>();
+            for (java.util.Map.Entry<String, TrackId> entry : IDS.entrySet()) {
+                if (entry.getValue().equals(id)) {
+                    names.add(entry.getKey());
+                }
             }
+            return names;
         }
-        return names;
     }
 
     /**
@@ -136,40 +146,46 @@ final class IndexLedger {
      * @return {@code true} = 走了整份重写
      */
     static boolean put(boolean urgent) {
-        if (!CatalogStore.writesAllowed() || DIRTY.isEmpty()) {
+        synchronized (CatalogStore.class) {
+            if (!CatalogStore.writesAllowed() || DIRTY.isEmpty()) {
+                return false;
+            }
+            // 脏的超过全表一半（或一次改太多）：整份重写更省，也顺手把历史行清掉
+            if (DIRTY.size() > CatalogPersistence.MAX_DELTA_ROWS
+                || DIRTY.size() * 2 >= CATALOG.size()) {
+                compact(urgent);
+                return true;
+            }
+            boolean versionLine = version != persistedVersion;
+            byte[] lines = CatalogIndex.delta(CATALOG, version, versionLine,
+                MTIME, OWNERS, DIRTY);
+            // 提交即算"交出去了"：字节已经进了 WriteQueue 的累积器，写失败也会留在那里等下一次
+            DIRTY.clear();
+            persistedVersion = version;
+            WriteQueue.append(WriteQueue.Kind.INDEX, lines, urgent);
             return false;
         }
-        // 脏的超过全表一半（或一次改太多）：整份重写更省，也顺手把历史行清掉
-        if (DIRTY.size() > CatalogPersistence.MAX_DELTA_ROWS
-            || DIRTY.size() * 2 >= CATALOG.size()) {
-            compact(urgent);
-            return true;
-        }
-        boolean versionLine = version != persistedVersion;
-        byte[] lines = CatalogIndex.delta(CATALOG, version, versionLine,
-            MTIME, OWNERS, DIRTY);
-        // 提交即算"交出去了"：字节已经进了 WriteQueue 的累积器，写失败也会留在那里等下一次
-        DIRTY.clear();
-        persistedVersion = version;
-        WriteQueue.append(WriteQueue.Kind.INDEX, lines, urgent);
-        return false;
     }
 
     /** 索引整份重写：把同一 id 的历史记录并成一条，并把 {@code v} 行更新到当前版本。 */
     static void compact(boolean urgent) {
-        if (!CatalogStore.writesAllowed()) {
-            return;
+        synchronized (CatalogStore.class) {
+            if (!CatalogStore.writesAllowed()) {
+                return;
+            }
+            DIRTY.clear();
+            persistedVersion = version;
+            WriteQueue.compact(WriteQueue.Kind.INDEX,
+                CatalogIndex.compacted(CATALOG, version, MTIME,
+                    OWNERS), urgent);
         }
-        DIRTY.clear();
-        persistedVersion = version;
-        WriteQueue.compact(WriteQueue.Kind.INDEX,
-            CatalogIndex.compacted(CATALOG, version, MTIME,
-                OWNERS), urgent);
     }
 
     /** 读盘收尾：把"已提交版本"对齐到当前目录版本（迁移期间只可能在内存里提交过）。 */
     static void alignTo() {
-        persistedVersion = version;
+        synchronized (CatalogStore.class) {
+            persistedVersion = version;
+        }
     }
 
     /**
@@ -183,35 +199,45 @@ final class IndexLedger {
     private static int version;
 
     static int version() {
-        return version;
+        synchronized (CatalogStore.class) {
+            return version;
+        }
     }
 
     static void bump() {
-        version++;
+        synchronized (CatalogStore.class) {
+            version++;
+        }
     }
 
     /** 直接给版本赋值（读盘时按索引里记的版本对齐、换存档时归零）。 */
     static void set(int value) {
-        version = value;
+        synchronized (CatalogStore.class) {
+            version = value;
+        }
     }
 
     /** 已提交的版本（排障与"要不要写 v 行"的判断用）。 */
     static int persistedVersion() {
-        return persistedVersion;
+        synchronized (CatalogStore.class) {
+            return persistedVersion;
+        }
     }
 
     /** 停服 / 换存档：脏集合与已提交版本一起归零。 */
     static void reset() {
-        loaded = false;
-        trusted = false;
-        indexMissing = false;
-        CATALOG.clear();
-        DIRTY.clear();
-        MTIME.clear();
-        IDS.clear();
-        OWNERS.clear();
-        persistedVersion = 0;
-        version = 0;
+        synchronized (CatalogStore.class) {
+            loaded = false;
+            trusted = false;
+            indexMissing = false;
+            CATALOG.clear();
+            DIRTY.clear();
+            MTIME.clear();
+            IDS.clear();
+            OWNERS.clear();
+            persistedVersion = 0;
+            version = 0;
+        }
     }
 
     /**
@@ -281,6 +307,7 @@ final class IndexLedger {
      *         **不许**再往下叫醒任何子系统，直接 return 等下一次重试
      */
     static LoadResult loadFrom() {
+        synchronized (CatalogStore.class) {
         // **每次尝试都从零开始**：失败的那一轮里，扫描 / 上传仍然会被调用，它们会往这几张表里
         // 塞东西；不清的话，重试成功时会叠在真实数据上（名字冲突、来源串号）
         CATALOG.clear();
@@ -379,5 +406,6 @@ final class IndexLedger {
         alignTo();
         return new LoadResult(LoadResult.OK, 0,
             index.ok, index.fresh, deletedLoad.ok, historyLoad.ok, index.codecPending);
+        }
     }
 }

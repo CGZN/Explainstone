@@ -97,20 +97,36 @@ public final class DecodeAnalyzer implements TrackAnalyzer {
             @Override
             public void run() {
                 TrackAnalysis analysis = null;
-                Exception error = null;
+                Throwable error = null;
                 PcmSource source = null;
                 try {
                     source = backend.openPcm(file);
                     analysis = PeakScanner.scan(source);
-                } catch (Exception e) {
-                    error = e;
+                } catch (Throwable t) {
+                    // 连 Error（OOM、未转译的 AssertionError）也接住：只捕 Exception 的话，
+                    // 后台线程死掉后没人收尾——loading 永不释放、failed 不记、主线程也收不到
+                    // 失败回调，这一首本会话的分析就永久卡住（AUD-M-2）。
+                    error = t;
                 } finally {
                     if (source != null) {
-                        source.close();
+                        try {
+                            source.close();
+                        } catch (Throwable t) {
+                            // close() 抛运行时异常 / Error 同样不能逃出 worker：它一旦逃出，
+                            // 下面的 mainThread.execute 就不会执行，这一首照样永远卡在 loading。
+                            // 已有主因时保留主因，只有它才记成分析失败。
+                            if (error == null) {
+                                error = t;
+                            }
+                        }
                     }
                 }
+                if (error != null) {
+                    // 有关闭阶段的异常时不再把（可能没读完的）结果落表，统一走失败分支
+                    analysis = null;
+                }
                 final TrackAnalysis result = analysis;
-                final Exception failure = error;
+                final Throwable failure = error;
                 mainThread.execute(new Runnable() {
                     @Override
                     public void run() {
@@ -142,14 +158,19 @@ public final class DecodeAnalyzer implements TrackAnalyzer {
      * 只有"内容坏了"才值得让缓存校验去怀疑盘上那份文件（决策 AQ）。
      *
      * <p>运行时异常 = 解码器在流里撞到不认识的东西，也算内容坏了；{@link AudioException} 按它
-     * 自己带的类别判；剩下的（读盘失败）交给下载与校验那条线，别在这里删玩家的文件。
+     * 自己带的类别判；解码器内部断言（{@code AssertionError}，如 Concentus 的 OpusAssert）与
+     * 运行时异常同口径；剩下的（读盘失败、OOM 等资源类 Error）交给下载与校验那条线，
+     * 别在这里删玩家的文件。
      */
-    private static boolean isCorrupt(Exception error) {
+    private static boolean isCorrupt(Throwable error) {
         if (error == null) {
             return false;
         }
         if (error instanceof AudioException) {
             return ((AudioException) error).isCorrupt();
+        }
+        if (error instanceof AssertionError) {
+            return true;
         }
         return error instanceof RuntimeException;
     }

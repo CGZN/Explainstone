@@ -157,7 +157,8 @@ final class UploadConfirm {
      * 命令通道的确认提示：一句说明 + 一个可点的「确认上传」。
      *
      * <p>可点只在名字里没有空格时给：点击执行的是 `/es upload &lt;名字&gt; confirm`，
-     * 名字带空格会被解析成另一个文件名。带空格时只留文字说明，让人自己敲。
+     * 名字带空格会被解析成另一个文件名。带空格时不给可点，但补一句可敲写法
+     * （AUD-C1-3：带上完整名字与 confirm，玩家不用猜）。
      */
     static void replyDeletedPrompt(String name) {
         Minecraft minecraft = Minecraft.getMinecraft();
@@ -174,6 +175,9 @@ final class UploadConfirm {
                 "/es upload " + name + " confirm"));
             text.appendSibling(new TextComponentString(" "));
             text.appendSibling(yes);
+        } else {
+            text.appendSibling(new TextComponentString(" "
+                + GuiText.format("msg.explainstone.upload.deleted_confirm_hint", name)));
         }
         minecraft.player.sendMessage(text);
     }

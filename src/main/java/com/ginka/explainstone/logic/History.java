@@ -204,21 +204,36 @@ public final class History {
         if (id == null || events == null || events.isEmpty()) {
             return;
         }
-        detach(id);
-        List<Event> copy = new ArrayList<Event>(events.size());
+        // 先过滤再决定是否合并（AUD-L-3）：无效元素全部过滤后不能把旧组 detach 掉再直接 return。
+        List<Event> incoming = new ArrayList<Event>(events.size());
         for (Event event : events) {
             if (event != null && event.kind() != null) {
-                copy.add(event);
+                incoming.add(event);
             }
         }
-        if (copy.isEmpty()) {
+        if (incoming.isEmpty()) {
             return;
         }
+        // 同 id 两次 restore（旧版 JSON 迁移遇同 id 两组）合并保留前组事件（AUD-L-3）。
+        Group old = detach(id);
+        List<Event> copy;
         int dropped = Math.max(0, earlier);
+        if (old != null) {
+            copy = new ArrayList<Event>(old.events.size() + incoming.size());
+            copy.addAll(old.events);
+            copy.addAll(incoming);
+            dropped = Math.max(dropped, old.earlier);
+        } else {
+            copy = incoming;
+        }
+        // 裁剪量与文件里的 earlier 取最大值（AUD-S2-5）：replay 已把 earlier 记成含本次裁剪的累计值，
+        // 这里再自增会把 earlier 放大成 2k，每轮溢出+重启继续放大。
+        int trimmed = 0;
         while (copy.size() > MAX_EVENTS_PER_GROUP) {
             copy.remove(0);
-            dropped++;
+            trimmed++;
         }
+        dropped = Math.max(dropped, trimmed);
         groups.add(new Group(id, copy, dropped));
         while (groups.size() > MAX_GROUPS) {
             groups.remove(0);

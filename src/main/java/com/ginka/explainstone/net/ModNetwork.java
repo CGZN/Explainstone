@@ -1,9 +1,12 @@
 package com.ginka.explainstone.net;
 
 import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.ginka.explainstone.Explainstone;
 import com.ginka.explainstone.logic.InteractionRadius;
+import com.ginka.explainstone.util.Log;
 
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -28,12 +31,21 @@ import net.minecraftforge.fml.relauncher.Side;
  * <p><b>加一条新包要动的地方</b>：{@link PacketIds} 加一行（id 不许复用退役号）→ 写实现
  * {@code IMessage} 的类 → 在 {@code ClientPackets} 或 {@code ServerPackets} 里登记落点。
  * 漏了最后一步，{@code PacketWireTest} 与架构检查里那条"每个包都在表里"会当场红。
+ *
+ * <p><b>例外：判别器 29 的动作分片</b>（G15-1）：{@link SpeakerActionFragment} 是既有
+ * {@link PacketSpeakerAction} 的传输载体，不进 {@code PacketIds.ENTRIES}（那张表被
+ * {@code PacketWireTest} / {@code PacketRouterTest} 钉住），在 {@link #init()} 里单独注册给
+ * {@link SpeakerActionFragmentHandler}；{@link #sendToServer} 只在整条 Forge 载荷超过 32 767 字节时
+ * 才把动作包切片发出。
  */
 public final class ModNetwork {
 
     private static final String CHANNEL_NAME = Explainstone.MODID;
 
     private static SimpleNetworkWrapper channel;
+
+    /** 分片传输号（客户端）：每次超限发送递增，同一玩家下区分并发的多次提交。 */
+    private static final AtomicInteger NEXT_TRANSFER_ID = new AtomicInteger();
 
     private ModNetwork() {
     }
@@ -43,6 +55,9 @@ public final class ModNetwork {
         for (PacketIds.Entry entry : PacketIds.ENTRIES) {
             register(net, entry);
         }
+        // 判别器 29：动作分片专用入口（不属于 PacketIds.ENTRIES 的 21 条，见类注释）
+        net.registerMessage(SpeakerActionFragmentHandler.INSTANCE, SpeakerActionFragment.class,
+            SpeakerActionFragments.DISCRIMINATOR, Side.SERVER);
         channel = net;
     }
 
@@ -72,7 +87,33 @@ public final class ModNetwork {
         return channel;
     }
 
+    /**
+     * 发一条 C→S 消息。{@link PacketSpeakerAction} 整条 Forge 载荷超过 32 767 字节时按
+     * {@link SpeakerActionFragments} 切片走判别器 29（G15-1）；未超限仍是原来的单包、线格式不变。
+     */
     public static void sendToServer(IMessage message) {
+        if (message instanceof PacketSpeakerAction) {
+            PacketSpeakerAction action = (PacketSpeakerAction) message;
+            int wireBytes = action.wireBytes();
+            if (SpeakerActionFragments.needsFragmentation(wireBytes)) {
+                if (wireBytes > SpeakerActionFragments.MAX_ACTION_WIRE_BYTES) {
+                    Log.warn("动作包超过上限，已丢弃 bytes=" + wireBytes
+                        + " max=" + SpeakerActionFragments.MAX_ACTION_WIRE_BYTES);
+                    return;
+                }
+                int transferId = NEXT_TRANSFER_ID.getAndIncrement();
+                byte[] payload = action.encodePayload();
+                List<SpeakerActionFragment> fragments =
+                    SpeakerActionFragments.split(payload, transferId);
+                SimpleNetworkWrapper net = channel();
+                for (int i = 0; i < fragments.size(); i++) {
+                    net.sendToServer(fragments.get(i));
+                }
+                Log.debug("动作包超限分片 bytes=" + wireBytes + " transfer=" + transferId
+                    + " fragments=" + fragments.size());
+                return;
+            }
+        }
         channel().sendToServer(message);
     }
 

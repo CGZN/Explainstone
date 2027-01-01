@@ -90,9 +90,11 @@ public final class DropCapacity {
     }
 
     /**
-     * 拒收区上限的同一个收口：**下限与投放口不同**（{@link #MIN_REJECT_BYTES}），所以不能共用
-     * {@link #sanitizeLimit}——那会把"故意配成 8 MiB 的拒收区"悄悄抬到 1 MiB 以下看不出问题，
-     * 或者反过来把 512 MiB 当成未设置。
+     * 拒收区上限的同一个收口：**下限与默认值都与投放口不同**（{@link #MIN_REJECT_BYTES} /
+     * {@link #DEFAULT_REJECT_BYTES}），所以不能共用 {@link #sanitizeLimit}。真实差异只有两处：
+     * 0 < v < 1 MiB 时本方法抬到 16 MiB 而 {@link #sanitizeLimit} 抬到 1 MiB；
+     * v <= 0 时本方法回默认 512 MiB 而 {@link #sanitizeLimit} 回 1 GiB；
+     * 其余正值两边都原样返回（8 MiB、512 MiB 都不会被改写）。
      */
     public static long sanitizeRejectLimit(long bytes) {
         if (bytes <= 0L) {

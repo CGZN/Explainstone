@@ -104,15 +104,22 @@ public final class OpenAlTrack implements AudioTrack {
             AL10.alSourcef(sourceId, AL10.AL_GAIN, 0.0F);
             // 解码线程也在这里起：起不来（线程创建失败等）与 AL 失败走同一个出口，
             // 否则 AL source / buffer 会漏，pcm 也没人关。
-            // ChunkProducer 构造器只在最后一步启动线程：构造抛异常时没有已启动的线程，
-            // 由这里统一释放 AL 对象与 pcm。
+            // ChunkProducer 构造器只在最后一步启动线程：构造抛异常（含 Thread.start 抛的
+            // OutOfMemoryError 等 Error）时没有已启动的线程，由这里统一释放 AL 对象与 pcm。
             producer = new ChunkProducer(pcm, startMs);
         } catch (RuntimeException e) {
             // 生成到一半失败：source 与已生成的 buffer 都要还回去。AL 对象不归 GC 管，
             // 每失败一次泄漏一份，攒够就是"打着打着没声音"。
             releaseQuietly(sourceId, ids);
-            pcm.close();
+            closeQuietly(pcm);
             throw new AudioException(AudioException.Kind.UNAVAILABLE, "创建 OpenAL 声源失败：" + e, e);
+        } catch (Error e) {
+            // Thread.start / 内存分配抛的是 Error（不是 Exception）：只捕 RuntimeException 的话
+            // source 与 8 个 buffer 不回池、pcm 不关，也不转 UNAVAILABLE（AUD-M-4）。
+            // 释放干净后原样重抛：不把 Error 包成 AudioException（不吞掉 Error 语义）。
+            releaseQuietly(sourceId, ids);
+            closeQuietly(pcm);
+            throw e;
         }
         this.source = sourceId;
         this.producer = producer;
@@ -447,6 +454,15 @@ public final class OpenAlTrack implements AudioTrack {
     /** 逻辑增益换算成 AL_GAIN：乘回解码余量，使线性幅度与原始浮点一致。 */
     static float scaledAlGain(float clampedGain, float scale) {
         return clampedGain * scale;
+    }
+
+    /** 失败出口关解码源：close() 自己再抛异常也不能盖住最初的失败原因。 */
+    private static void closeQuietly(PcmSource pcm) {
+        try {
+            pcm.close();
+        } catch (RuntimeException ignored) {
+            // 收尾阶段的二次失败不覆盖主因
+        }
     }
 
     /** 收掉解码线程；重复调用无害。 */

@@ -35,11 +35,12 @@ final class RowList {
     /**
      * 鼠标在这一列的 {@code y} 落在第几个可见行上；不在任何一行返回 -1。
      *
-     * <p>{@code y < listTop} 时整数除法会给出负数，所以这里统一判 {@code [0, rowCount)}——
-     * 调用方不必再各写一遍上界。
+     * <p>{@code y < listTop} 直接判不在任何一行（先挡住再算，不靠整数除法的正负号——
+     * Java 向零截断会让 {@code listTop - 1} 落在第 0 个 12px 格里，返回 scroll 那一行）；
+     * 结果统一判 {@code [0, rowCount)}，调用方不必再各写一遍上界。
      */
     static int indexAt(int mouseY, int listTop, int scroll, int rowCount) {
-        if (rowCount <= 0) {
+        if (rowCount <= 0 || mouseY < listTop) {
             return -1;
         }
         int index = scroll + (mouseY - listTop) / Layout.ROW_H;

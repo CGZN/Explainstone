@@ -456,6 +456,26 @@ final class CatalogScanner {
     }
 
     /**
+     * 读线程（{@code explainstone-audio-read}）专用：同 {@link #requestEnsureScannedAsync()}，
+     * 但**不触发 {@code bootstrap()} / 读盘**（AUD-S1-5）。基线尚未可信时直接返回 false，
+     * 由主线程的启动 / 扫描节拍负责读盘与首扫。
+     */
+    static boolean requestEnsureScannedAsyncForReader() {
+        if (!CatalogPersistence.isBaselineTrusted()) {
+            return false;
+        }
+        synchronized (CatalogStore.class) {
+            if (lastFingerprint != Long.MIN_VALUE) {
+                return false;
+            }
+            if (scanInFlight || !CatalogPersistence.isTrustedForScan()) {
+                return false;
+            }
+            return submitScanLocked(null);
+        }
+    }
+
+    /**
      * 扫描本体。
      *
      * @param periodicAudit 到点要不要顺手做实体审计（自动节拍为 true；手动重扫为 false——

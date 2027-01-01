@@ -49,8 +49,8 @@ public class MalformedLandingGateTest {
         String source = read("client/ClientPackets.java");
         assertEquals("旧的逐分支模板必须清干净", 0,
             occurrences(source, ".malformed() != null"));
-        assertEquals("8 个畸形落点各调用一次", 8, occurrences(source, ".malformed()"));
-        assertEquals("6 个直接调用 + WithChat 内部 1 次 + 定义 1 次", 8,
+        assertEquals("9 个畸形落点各调用一次", 9, occurrences(source, ".malformed()"));
+        assertEquals("7 个直接调用 + WithChat 内部 1 次 + 定义 1 次", 9,
             occurrences(source, "dropMalformed("));
         assertEquals("2 个带聊天提示的调用 + 定义 1 次", 3,
             occurrences(source, "dropMalformedWithChat("));

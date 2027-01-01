@@ -782,8 +782,9 @@ public final class UploadStore {
                     String warn = "upload quota tracks name=" + finalName
                         + " id=" + id.shortHex() + " tracks=" + quota.usedTracks
                         + " by=" + job.playerName;
-                    rejectDone(job, warn, UploadReceipts.quotaTracks(quota.usedTracks,
-                        PER_PLAYER_TRACKS));
+                    // firstNumber 与 Query 同口径传已有数量（不含本次，AUD-S3-2 / C1-6）
+                    rejectDone(job, warn, UploadReceipts.quotaTracks(
+                        Math.max(0, quota.usedTracks - 1), PER_PLAYER_TRACKS));
                     return;
                 }
             }
@@ -834,6 +835,11 @@ public final class UploadStore {
                 JOBS.remove(job.uuid);
             }
             job.abandoned = true;
+            // 已在 Done 探测中的现场：探测任务见 abandoned 直接 return、不会产 DoneProbeEvent，
+            // 必须在这里幂等释放探测计数（AUD-S3-1），否则 probingBytes / 每人计数永不归零。
+            if (removeProbingJob(job)) {
+                endProbing(job.uuid, job.session.totalBytes());
+            }
             if (job.canceled) {
                 return;
             }
@@ -1190,8 +1196,9 @@ public final class UploadStore {
                 + (claimed == null ? message.rawId() : claimed.shortHex())
                 + " current=" + job.session.expected().shortHex()
                 + " name=" + job.session.name() + " by=" + job.playerName);
-            UploadReceipts.send(player, UploadReceipts.noSession(message.rawId()),
-                job.token);
+            // 旧会话（A 的 Done 在 B 活跃后到达）直接丢弃：不能拿当前活跃 job B 的 token 回
+            // noSession，否则客户端 B 会按 token==当前 把它当成自己的失败（AUD-S3-3）；也不回
+            // token=0（老客户端按「0 一律按当前」更糟）。A 早已不是当前任务，静默丢弃即可。
             return;
         }
         JOBS.remove(uuid);
@@ -1278,8 +1285,9 @@ public final class UploadStore {
                 Log.warn("upload finalized over quota name=" + job.name
                     + " id=" + job.id.shortHex() + " tracks=" + quota.usedTracks
                     + " by=" + job.playerName);
-                UploadReceipts.send(player, UploadReceipts.quotaTracks(quota.usedTracks,
-                    PER_PLAYER_TRACKS), job.token);
+                // firstNumber 与 Query 同口径传已有数量（不含本次，AUD-S3-2 / C1-6）
+                UploadReceipts.send(player, UploadReceipts.quotaTracks(
+                    Math.max(0, quota.usedTracks - 1), PER_PLAYER_TRACKS), job.token);
                 return;
             }
         }
@@ -1291,7 +1299,10 @@ public final class UploadStore {
             // 回滚只删**本次收尾移出**的实体：同一份内容已被别人登记时目录引用着它，
             // 盘上原本就有的那份（movedTarget=false）也不是我们带来的，都不能删。
             CatalogWrites.rollbackEntity(job.id, result.movedTarget);
-            UploadReceipts.send(player, UploadReceipts.nameTaken(job.name), job.token);
+            // 协议约定 NAME_TAKEN 的 text 是竞争条目 id 前 8 位（AUD-C1-7），不是曲名
+            TrackId takenBy = CatalogStore.idOf(job.name);
+            UploadReceipts.send(player, UploadReceipts.nameTaken(
+                takenBy == null ? job.name : takenBy.shortHex()), job.token);
             return;
         }
         if (added == TrackCatalog.AddResult.ALREADY_PRESENT) {
@@ -1408,13 +1419,15 @@ public final class UploadStore {
         }
     }
 
-    private static void removeProbingJob(Job job) {
+    /** 摘掉探测中的现场；返回是否真的在表里（调用方据此幂等释放探测计数）。 */
+    private static boolean removeProbingJob(Job job) {
         for (int i = 0; i < PROBING_JOBS.size(); i++) {
             if (PROBING_JOBS.get(i) == job) {
                 PROBING_JOBS.remove(i);
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     /**

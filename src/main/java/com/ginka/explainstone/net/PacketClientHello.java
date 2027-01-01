@@ -86,23 +86,24 @@ public class PacketClientHello implements IMessage {
     }
 
     /**
-     * 版本串只该是 {@code 5.2.5} 这种东西：截到 64 字符、丢掉控制字符。
+     * 版本串只该是 {@code 5.2.5} 这种东西：截到 64 字符、丢掉控制字符与 {@code §}（0xA7）。
      *
      * <p>它会被原样写进日志与"版本不一致"的聊天提示：换行能伪造日志行，{@code §} 能染色聊天。
-     * 门槛挡的是 mod 版本，挡不住有人在版本串里塞东西。
+     * 门槛挡的是 mod 版本，挡不住有人在版本串里塞东西（AUD-N-3：0xA7 与 {@code TrackNames.displaySafe}
+     * 同一口径一并过滤）。
      */
     private static String cleanVersion(String raw) {
         if (raw == null) {
             return "";
         }
-        StringBuilder out = new StringBuilder(Math.min(raw.length(), 64));
-        for (int i = 0; i < raw.length() && out.length() < 64; i++) {
+        StringBuilder cleaned = new StringBuilder(Math.min(raw.length(), 64));
+        for (int i = 0; i < raw.length() && cleaned.length() < 64; i++) {
             char c = raw.charAt(i);
-            if (c >= 0x20 && c != 0x7F) {
-                out.append(c);
+            if (c >= 0x20 && c != 0x7F && c != 0xA7) {
+                cleaned.append(c);
             }
         }
-        return out.toString();
+        return cleaned.toString();
     }
 
     @Override

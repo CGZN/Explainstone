@@ -155,14 +155,13 @@ final class CatalogMediaProbe {
         // 结果放进 SERVER_DURATIONS；只有重启后第一次碰到某个 id（或缓存被清除）时才会未命中——
         // 那一次交给后台 PROBE_EXECUTOR 解析，下一拍回填并改正索引（TimelineTicker 随后对齐方块）。
         Long cached = SERVER_DURATIONS.get(id);
-        if (cached == null) {
+        if (cached == null || cached.longValue() <= 0L) {
+            // 缓存未命中，或上次解析得到 0（当时实体还没补回 / 残缺）：允许带去重再排一次；
+            // 0 不是终局结论，不能让它把后续补拷贝写入的正时长永久挡住（AUD-S1-6）
             requestDurationParse(id, new File(CatalogStore.audioDir(), id.hex() + ".ogg"));
             return false;
         }
         long authoritative = cached.longValue();
-        if (authoritative <= 0L) {
-            return false;
-        }
         // 服务端能从文件页头算出时长：客户端报什么都不作数；若与索引里的旧值不同
         // （旧版本只增不减写坏的 / 客户端首报的估计值），以文件为准改正并落盘。
         if (indexedDurationMs != authoritative) {
@@ -223,7 +222,11 @@ final class CatalogMediaProbe {
                     continue;
                 }
                 DURATION_PENDING.remove(done.id.hex());
-                SERVER_DURATIONS.put(done.id, Long.valueOf(done.durationMs));
+                Long previousMs = SERVER_DURATIONS.get(done.id);
+                if (done.durationMs > 0L || previousMs == null || previousMs.longValue() <= 0L) {
+                    // 迟到的 0 结果不得覆盖已经写入的正时长（例如补拷贝先解析成功）
+                    SERVER_DURATIONS.put(done.id, Long.valueOf(done.durationMs));
+                }
                 if (done.durationMs > 0L) {
                     TrackEntry existing = IndexLedger.CATALOG.entry(done.id);
                     if (existing != null && existing.durationMs() != done.durationMs) {

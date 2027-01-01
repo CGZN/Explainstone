@@ -209,7 +209,16 @@ public class SpeakerScreen extends GuiScreen {
 
     @Override
     public void initGui() {
+        // 重入（关上传页回到同一实例 / 重开）时上一条提交的回执可能已被 onGuiClosed 丢弃（AUD-C3-4）：
+        // 清掉未决提交，别让旧截止时间变成假超时并拦截列表点击；窗口缩放（STATE.opened == this）保留它
+        boolean reopened = STATE.opened != this;
         STATE.opened = this;
+        if (reopened) {
+            submitting = false;
+            submitPlays = false;
+            removingName = null;
+            submitDeadline = 0L;
+        }
         buttonList.clear();
         // 窗口尺寸一变 initGui 会重跑：先摘掉旧引用，别让 updateScreen 去改一个已经不在列表里的按钮
         sendPlayButton = null;
@@ -405,14 +414,16 @@ public class SpeakerScreen extends GuiScreen {
         return fullFits() || pagedFits();
     }
 
-    /** 快照到了就把勾选填成方块的当前列表（只填一次，且只在玩家没动过时）。 */
+    /**
+     * 快照到了就按方块当前列表填 / 重种勾选：未改过草稿时接受新快照（AUD-C3-2），改过就不覆盖。
+     */
     private void seedCheckedFromSnapshot() {
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
         if (snapshot == null) {
             return;
         }
-        if (selection.seed(snapshot.tracks)) {
-            // 勾选刚有内容：缺失项要立刻补进列表，否则玩家看不到"这一首已经不在目录里"
+        if (selection.seedFromSnapshot(snapshot.tracks)) {
+            // 勾选刚有内容 / 刚换了一份：缺失项要立刻补进列表，否则玩家看不到"这一首已经不在目录里"
             refreshRows(true);
         }
     }
@@ -621,14 +632,14 @@ public class SpeakerScreen extends GuiScreen {
         volumeField.updateCursorCounter();
         rangeField.updateCursorCounter();
         long now = currentTick();
-        if (!selection.seeded()) {
-            // 快照可能比界面晚到一瞬：到了就补种，不然点提交会发空列表
-            seedCheckedFromSnapshot();
-        }
+        // 快照可能比界面晚到一瞬；未改过草稿时新快照也要能重种（AUD-C3-2）
+        seedCheckedFromSnapshot();
         if (now >= nextRefresh) {
             nextRefresh = now + REFRESH_TICKS;
             refreshRows(false);
         }
+        // 状态行折行变化会改变可见行数（AUD-C3-5）：每 tick 夹一次 scroll，避免越界出空行
+        scroll = RowList.clampScroll(scroll, selection.rows().size(), visibleRows());
         if (modeButton != null) {
             String label = modeLabel();
             if (!label.equals(modeButton.displayString)) {
@@ -667,14 +678,23 @@ public class SpeakerScreen extends GuiScreen {
                 setStatus(GuiText.format("gui.explainstone.status.stopped"));
                 break;
             case BTN_SELECT_ALL:
+                if (rejectWhileSubmitting()) {
+                    break;
+                }
                 selection.selectAll();
                 selectionChanged();
                 break;
             case BTN_SELECT_NONE:
+                if (rejectWhileSubmitting()) {
+                    break;
+                }
                 selection.clear();
                 selectionChanged();
                 break;
             case BTN_SELECT_INVERT:
+                if (rejectWhileSubmitting()) {
+                    break;
+                }
                 selection.invert();
                 selectionChanged();
                 break;
@@ -772,9 +792,22 @@ public class SpeakerScreen extends GuiScreen {
         com.ginka.explainstone.net.ModNetwork.sendToServer(message);
     }
 
+    /**
+     * 等回执期间不许改草稿（AUD-C3-6）：三个勾选键与两个提交键同一口径拦截并直说。
+     *
+     * @return 真 = 这次操作被拦下
+     */
+    private boolean rejectWhileSubmitting() {
+        if (!submitting) {
+            return false;
+        }
+        setStatus(GuiText.format("gui.explainstone.simple.submitting"));
+        return true;
+    }
+
     /** 提交：没改动就不发（决策 X：编辑不发服务端），否则发整份勾选并等回执。 */
     private void submit() {
-        if (submitting) {
+        if (rejectWhileSubmitting()) {
             return;
         }
         List<String> wanted = selection.list();
@@ -800,7 +833,7 @@ public class SpeakerScreen extends GuiScreen {
      * （{@code logic/SubmitAndPlay}），这里照发整份勾选。
      */
     private void submitAndPlay() {
-        if (submitting) {
+        if (rejectWhileSubmitting()) {
             return;
         }
         if (selection.isEmpty()) {
@@ -976,34 +1009,58 @@ public class SpeakerScreen extends GuiScreen {
         ClientSpeakerCache.Snapshot snapshot = ClientSpeakerCache.get(pos);
         if (volumeEdited) {
             volumeEdited = false;
-            int volume = parse(volumeField, snapshot == null
-                ? SpeakerTileEntity.VOLUME_DEFAULT : snapshot.volume,
-                SpeakerTileEntity.VOLUME_MIN, SpeakerTileEntity.VOLUME_MAX);
-            volumeField.setText(String.valueOf(volume));
-            send(PacketSpeakerAction.volume(pos, volume));
+            Integer volume = parseFieldValue(volumeField.getText(), SpeakerTileEntity.VOLUME_MIN, SpeakerTileEntity.VOLUME_MAX);
+            if (volume == null) {
+                // 空串 / 解析失败不发 SET（AUD-C3-1）；快照不为 null 才回填，null 时不同步默认值
+                restoreFieldText(volumeField, snapshot == null ? null : Integer.valueOf(snapshot.volume));
+            } else {
+                volumeField.setText(String.valueOf(volume.intValue()));
+                send(PacketSpeakerAction.volume(pos, volume.intValue()));
+            }
         }
         if (rangeEdited) {
             rangeEdited = false;
-            int range = parse(rangeField, snapshot == null
-                ? SpeakerTileEntity.RANGE_DEFAULT : snapshot.audibleRange,
-                SpeakerTileEntity.RANGE_MIN, SpeakerTileEntity.RANGE_MAX);
-            rangeField.setText(String.valueOf(range));
-            send(PacketSpeakerAction.range(pos, range));
+            Integer range = parseFieldValue(rangeField.getText(), SpeakerTileEntity.RANGE_MIN, SpeakerTileEntity.RANGE_MAX);
+            if (range == null) {
+                restoreFieldText(rangeField, snapshot == null ? null : Integer.valueOf(snapshot.audibleRange));
+            } else {
+                rangeField.setText(String.valueOf(range.intValue()));
+                send(PacketSpeakerAction.range(pos, range.intValue()));
+            }
         }
     }
 
-    private int parse(GuiTextField field, int fallback, int min, int max) {
-        if (field == null) {
-            return fallback;
+    /** 非法 / 空输入后的回填：只有拿到快照值才写框；快照为 null 时保持原样，不塞默认值（AUD-C3-1）。 */
+    private void restoreFieldText(GuiTextField field, Integer snapshotValue) {
+        if (snapshotValue != null) {
+            field.setText(String.valueOf(snapshotValue.intValue()));
         }
-        String text = field.getText();
+    }
+
+    /**
+     * 音量 / 范围输入框文本的纯解析：空串、只有空白、不是整数都返回 null（调用方据此不发包，
+     * AUD-C3-1）；合法整数夹到 [min, max]。
+     */
+    static Integer parseFieldValue(String text, int min, int max) {
+        if (text == null) {
+            return null;
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
         int value;
         try {
-            value = Integer.parseInt(text.trim());
+            value = Integer.parseInt(trimmed);
         } catch (NumberFormatException e) {
-            return fallback;
+            return null;
         }
-        return Math.max(min, Math.min(max, value));
+        return Integer.valueOf(Math.max(min, Math.min(max, value)));
+    }
+
+    private int parse(GuiTextField field, int fallback, int min, int max) {
+        Integer value = parseFieldValue(field == null ? null : field.getText(), min, max);
+        return value == null ? fallback : value.intValue();
     }
 
     private void setStatus(String text) {

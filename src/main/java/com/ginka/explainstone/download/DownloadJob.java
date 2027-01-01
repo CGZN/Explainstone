@@ -187,8 +187,12 @@ public final class DownloadJob {
     /**
      * 记一次失败。
      *
-     * <p>没到次数上限就退回 {@code QUEUED} 等自动重试（保留已收字节，续传）；到了就停在
-     * {@code FAILED}，等玩家点 Retry——**不无限重试**，否则坏文件会一直占着带宽。
+     * <p>没到次数上限就退回 {@code QUEUED} 等自动重试，到了就停在 {@code FAILED}，等玩家点
+     * Retry——**不无限重试**，否则坏文件会一直占着带宽。
+     *
+     * <p>状态机自身不清已收计数（单测可继续从 {@link #expectedChunkIndex()} 观察），但生产取回
+     * 调度器（{@code FetchScheduler}）在失败时直接丢弃任务与 {@code .part}（D.29 硬错误删现场），
+     * 下一次从第 0 片重新开始，**不会发生跨任务续传**（AUD-C2-5）。
      */
     public void fail(String reason) {
         attempts++;
@@ -196,7 +200,7 @@ public final class DownloadJob {
         state = attempts >= MAX_ATTEMPTS ? State.FAILED : State.QUEUED;
     }
 
-    /** 玩家点 Retry：清掉失败状态与错误，但**保留已收的字节**（续传）。 */
+    /** 玩家点 Retry：清掉失败状态与错误；已收计数在这里保留，但生产路径失败即删现场、从第 0 片重下（AUD-C2-5）。 */
     public boolean retry() {
         if (state != State.FAILED) {
             return false;

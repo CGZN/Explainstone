@@ -1,6 +1,7 @@
 package com.ginka.explainstone.client.gui;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 
 import net.minecraft.client.gui.GuiButton;
@@ -49,6 +50,9 @@ public class ConfirmScreen extends GuiScreen {
      */
     private final int token;
     private boolean answered;
+    /** 正文折行缓存（按宽度）：宽度不变就不重折（AUD-C3-8）。 */
+    private int linesWidth = -1;
+    private List<String> linesCache = Collections.emptyList();
 
     /**
      * @param parent  关掉之后回到哪一页；{@code null} = 回到游戏
@@ -157,9 +161,14 @@ public class ConfirmScreen extends GuiScreen {
         }
     }
 
-    /** 正文按当前宽度折行（缓存一帧，宽度不变就不重折）。 */
+    /** 正文按当前宽度折行（按宽度缓存，宽度不变就不重折；AUD-C3-8）。 */
     private List<String> messageLines() {
-        return fontRenderer.listFormattedStringToWidth(message, Math.max(40, width - 60));
+        int wrapWidth = Math.max(40, width - 60);
+        if (wrapWidth != linesWidth) {
+            linesWidth = wrapWidth;
+            linesCache = fontRenderer.listFormattedStringToWidth(message, wrapWidth);
+        }
+        return linesCache;
     }
 
     @Override

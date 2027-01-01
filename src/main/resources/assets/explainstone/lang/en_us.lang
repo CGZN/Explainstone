@@ -73,7 +73,7 @@ msg.explainstone.select.cleared=Cleared the list
 msg.explainstone.number.usage_volume=Usage: /es vol <0-100>
 msg.explainstone.number.usage_range=Usage: /es range <8-48>
 msg.explainstone.number.not_int=That needs to be a whole number
-msg.explainstone.mode.usage=Usage: /es mode <seq|repeat>
+msg.explainstone.mode.usage=Usage: /es mode <seq|repeat|one>
 
 msg.explainstone.show.empty=The list is empty. Add tracks with /es add <index>, or take everything with /es add all
 msg.explainstone.show.header=%1$s tracks selected (current: "%2$s"):
@@ -346,5 +346,6 @@ gui.explainstone.upload.confirm.yes.sp=Add anyway
 gui.explainstone.upload.confirm.no=Cancel
 msg.explainstone.upload.deleted_confirm=The server deleted this track: %1$s. Upload it back?
 msg.explainstone.upload.deleted_confirm_yes=[confirm upload]
+msg.explainstone.upload.deleted_confirm_hint=Type it manually: /es upload %1$s confirm
 msg.explainstone.upload.deleted_canceled=Upload canceled: %1$s (the server deleted this track)
 msg.explainstone.upload.deleted_canceled.sp=Add canceled: %1$s (this track was deleted before)

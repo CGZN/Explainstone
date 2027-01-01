@@ -142,7 +142,9 @@ public final class LocalTrackStatus {
                 continue;
             }
             String name = TrackNames.sanitize(raw);
-            if (name == null) {
+            if (name == null || !name.equals(raw)) {
+                // 原名带首尾空白等：服务端 validName 要求 sanitize(name)==name，必须按原名阻断
+                // （AUD-L-2），不能 trim 后判 READY——点击按 trim 名找文件 not_found、自动上传被拒。
                 rows.add(new Row(raw, size, State.BLOCKED, "bad_name"));
                 continue;
             }

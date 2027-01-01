@@ -246,7 +246,7 @@ public class LangCoverageTest {
     }
 
     /**
-     * 键的总数与变体数一起钉住：**321 键 = 256 兜底 + 65 {@code .sp}`**（本机轴 U54 文案在 {@code msg.explainstone.local.*}：可播性 7 条 + 失败原因 9 条 + 静音原因 6 条，另加状态 3 条（{@code status.local_playability} / {@code status.local_silence} / {@code status.device_position}）与界面 1 条（{@code gui.explainstone.simple.local}）；手动取回命令 5 条 {@code msg.explainstone.fetch.*}；主界面不设取回入口，未下载行复用 {@code gui.explainstone.status.pending}；左栏翻页 2 条 {@code gui.explainstone.sidebar.page_prev} / {@code .page_next}；U48 需改名文案 5 个基键（状态词 1 + 点击说明 2 + 全部上传提示 2）与 4 个 {@code .sp}），{@code .mp} 一条不剩。
+     * 键的总数与变体数一起钉住：**322 键 = 257 兜底 + 65 {@code .sp}`**（本机轴 U54 文案在 {@code msg.explainstone.local.*}：可播性 7 条 + 失败原因 9 条 + 静音原因 6 条，另加状态 3 条（{@code status.local_playability} / {@code status.local_silence} / {@code status.device_position}）与界面 1 条（{@code gui.explainstone.simple.local}）；手动取回命令 5 条 {@code msg.explainstone.fetch.*}；主界面不设取回入口，未下载行复用 {@code gui.explainstone.status.pending}；左栏翻页 2 条 {@code gui.explainstone.sidebar.page_prev} / {@code .page_next}；U48 需改名文案 5 个基键（状态词 1 + 点击说明 2 + 全部上传提示 2）与 4 个 {@code .sp}），{@code .mp} 一条不剩。
      *
      * <p>**两条文案各只回答一件事**：`edit.list_empty` 是"列表是空的"、`edit.unchanged` 是"列表里
      * 没有这首"。不要合成一句，也不要加 `edit.now`——它要报的是发送前本地算的数，与紧随其后的
@@ -272,7 +272,7 @@ public class LangCoverageTest {
                     mp++;
                 }
             }
-            assertEquals(lang + " 的总键数变了", 321, entries.size());
+            assertEquals(lang + " 的总键数变了", 322, entries.size());
             assertEquals(lang + " 的 .sp 条数变了", 65, sp);
             assertEquals(lang + " 出现了 .mp 变体（4.4.8 起并回兜底键）", 0, mp);
         }

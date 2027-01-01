@@ -6,7 +6,7 @@ Note: this mod was developed with the help of AI. This README has been reviewed 
 
 Drop Ogg music onto your server and let everyone listen together through a placeable **speaker block**.
 
-> Current release: 6.7.4. Since 6.4 the fetching experience for missing tracks was reworked; 6.5 upgraded and hardened the audio decoding stack (Concentus 1.2 / JOrbis 0.0.17); 6.6 improved the GUI; 6.7 focuses on bug fixes and technical debt cleanup.
+> Current release: 6.7.5. Since 6.4 the fetching experience for missing tracks was reworked; 6.5 upgraded and hardened the audio decoding stack (Concentus 1.2 / JOrbis 0.0.17); 6.6 improved the GUI; 6.7 focuses on bug fixes and technical debt cleanup (6.7.5 fixes 61 issues from the module audit and porting review, including automatic chunked transfer for very large playlists).
 > Some known limitations remain — see "Known Limitations" at the end. Back up your world before upgrading or installing.
 
 ---

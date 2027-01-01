@@ -98,7 +98,7 @@ public class SpeakerTickSplitTest {
 
         String finish = methodBody(source, "private\\s+static\\s+void\\s+finishTickGroups\\s*\\(");
         assertNotNull("找不到阶段四 finishTickGroups", finish);
-        assertTrue(finish.contains("notifyOpenFailures()"));
+        assertTrue(finish.contains("notifyOpenFailures(nowMs)"));
         assertTrue(finish.contains("Log.warn("));
 
         assertPrivateStatic("resolveTargets", Minecraft.class, long.class);
